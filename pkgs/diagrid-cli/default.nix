@@ -6,11 +6,11 @@
 }:
 
 let
-  version = "1.118.0";
+  version = "1.120.0";
   bucket = "bkt-p-cli-common-us-central1-95640";
   sysMap = {
-    x86_64-linux = { os = "linux"; arch = "amd64"; hash = "sha256-XGPCve7xXwEQqJYcIPs1F3YMOrJV2yiJDHQ5uUXsrkg="; };
-    aarch64-linux = { os = "linux"; arch = "arm64"; hash = "sha256-v81vTECYxzmdVZQDBThPRNkDSTN7f4NK8QJ+8m04W34="; };
+    x86_64-linux = { os = "linux"; arch = "amd64"; hash = "sha256-ioLJBH/n+aHZIo4TuB2cNWn0Du56OYLFVZ+eFcTFsQE="; };
+    aarch64-linux = { os = "linux"; arch = "arm64"; hash = "sha256-CoLIgaCfV9fZnO+srqqC1JVQdEIQISIdp9kqfHYfypA="; };
   };
   plat = sysMap.${stdenv.hostPlatform.system};
   name = "diagrid_${plat.os}_${plat.arch}";
