@@ -3,7 +3,7 @@ module github.com/joshvanl/catalyst-cron
 go 1.26.10
 
 require (
-	github.com/dapr/durabletask-go v0.15.1
+	github.com/dapr/durabletask-go v0.16.0
 	github.com/dapr/go-sdk v1.16.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.10.2

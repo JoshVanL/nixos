@@ -9,7 +9,7 @@
   version = "0.1.0";
 
   src = ./.;
-  vendorHash = "sha256-1RhiF4tUnNqWoRwJJ6P0jWG6FLGaoABJQnarfaefxGI=";
+  vendorHash = "sha256-8hE+FQ1M/uYKZ+afKJobJmxwr6mO3qu9CwN+29Yu3JM=";
 
   nativeBuildInputs = [ installShellFiles ];
   postInstall = ''
