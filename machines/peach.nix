@@ -10,7 +10,12 @@
       boot = {
         loader = "systemd-boot";
         initrd.availableKernelModules = [ "xhci_pci" "usbhid" "sr_mod" ];
-        kernelParams = [ "transparent_hugepage=madvise" ];
+        kernelParams = [
+          "transparent_hugepage=madvise"
+          # Ensure boot and encryption prompts appear on the virtual display
+          # rather than the Parallels serial console.
+          "console=tty0"
+        ];
       };
       parallels.enable = true;
       hardware = {
