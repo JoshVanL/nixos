@@ -36,7 +36,7 @@ in {
 
     cron = mkOption {
       type = types.str;
-      default = "0 13 * * *";
+      default = "0 13 * * 1-5";
       description = "Backup schedule when me.data.catalyst is enabled. Otherwise the cron in configPath is used.";
     };
   };
