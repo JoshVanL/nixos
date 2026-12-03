@@ -34,7 +34,6 @@ with lib;
       arrowKeysMap60 = true;
       xMouseSpeedDeceleration = {
         enable = true;
-        prop = 8;
         deceleration = 5.0;
       };
     };

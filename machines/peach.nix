@@ -46,7 +46,6 @@
       '';
       xMouseSpeedDeceleration = {
         enable = true;
-        prop = 8;
         deceleration = 1.0;
       };
     };

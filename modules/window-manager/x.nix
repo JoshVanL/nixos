@@ -35,7 +35,10 @@ let
       xset s off -dpms
       setxkbmap -option caps:escape
     '' + optionalString cfg.xMouseSpeedDeceleration.enable ''
-      xinput --set-prop ${toString cfg.xMouseSpeedDeceleration.prop} "Device Accel Constant Deceleration" ${toString cfg.xMouseSpeedDeceleration.deceleration}
+      # Device IDs differ between machines, so set it on every device that has it.
+      for id in $(xinput list --id-only); do
+        xinput --set-prop "$id" "Device Accel Constant Deceleration" ${toString cfg.xMouseSpeedDeceleration.deceleration} 2>/dev/null || true
+      done
     '' + ''
       xmodmap ${xmodmapF}
     '';
@@ -124,10 +127,6 @@ in {
 
     xMouseSpeedDeceleration = {
       enable = mkEnableOption "xinput-mouse-speed-deceleration";
-      prop = mkOption {
-        type = types.int;
-        description = "Property ID of the mouse speed deceleration property";
-      };
       deceleration = mkOption {
         type = types.float;
         description = "Mouse speed deceleration factor";
@@ -136,13 +135,6 @@ in {
   };
 
   config = mkIf cfg.enable {
-    assertions = with cfg; [
-      {
-        assertion = !xMouseSpeedDeceleration.enable || (xMouseSpeedDeceleration.prop != null && xMouseSpeedDeceleration.deceleration != null);
-        message = "xMouseSpeedDeceleration: prop and deceleration must be set";
-      }
-    ];
-
     me.base.nix.specialisation.postCommands = [
       "systemctl --user start xconf.service"
     ];
