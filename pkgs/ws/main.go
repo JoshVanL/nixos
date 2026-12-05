@@ -139,6 +139,13 @@ activity.`,
 					names = append(names, e.Name())
 				}
 			}
+			if c, ok := loadGitHub(); ok {
+				for _, it := range c.Items {
+					if _, parked := st.Parked[it.PR]; !parked && !slices.Contains(args, it.PR) {
+						names = append(names, it.PR+"\t"+it.Reason)
+					}
+				}
+			}
 			return names, cobra.ShellCompDirectiveNoFileComp
 		},
 		RunE: func(_ *cobra.Command, args []string) error {

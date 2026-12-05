@@ -52,7 +52,7 @@ and a `state`:
 
 | state | meaning |
 | :- | :- |
-| waiting | shows a question or permission prompt and cannot continue until Josh answers |
+| waiting | shows a question, permission prompt or menu and cannot continue until Josh answers; `ws peek` shows which |
 | blocked | a background session stopped for Josh's input |
 | idle | finished its turn |
 | idle+shell | finished its turn, with a background command it started still running, often a watcher |

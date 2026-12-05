@@ -287,7 +287,7 @@ func TestMoveText(t *testing.T) {
 	if got := moveText(msgs, "idle"); got != "push the branch to your fork" {
 		t.Errorf("Next line: got %q", got)
 	}
-	if got := moveText(msgs, "waiting"); got != "Approve a permission prompt" {
+	if got := moveText(msgs, "waiting"); got != "Waiting on a prompt or menu on its screen" {
 		t.Errorf("permission: got %q", got)
 	}
 
@@ -300,7 +300,7 @@ func TestMoveText(t *testing.T) {
 	// needs approval, without writing anything.
 	answered := ask + "\n" + `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"main"}]}}` +
 		"\n" + `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}`
-	if got := moveText(parseMessages([]byte(answered)), "waiting"); got != "Approve a permission prompt" {
+	if got := moveText(parseMessages([]byte(answered)), "waiting"); got != "Waiting on a prompt or menu on its screen" {
 		t.Errorf("answered question: got %q", got)
 	}
 
