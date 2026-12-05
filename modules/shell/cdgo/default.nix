@@ -71,6 +71,8 @@ in {
     systemd.tmpfiles.rules = [
       "d /keep/home/sandbox 0755 ${config.me.username} wheel - -"
       "L+ /home/${config.me.username}/sandbox - - - - /keep/home/sandbox"
+      # Where the control Claude of `ws ask` and `ws brief` runs (pkgs/ws).
+      "d /keep/home/sandbox/control 0755 ${config.me.username} wheel - -"
     ];
 
     home-manager.users.${config.me.username} = {

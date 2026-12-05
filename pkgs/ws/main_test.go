@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +56,7 @@ func TestHandover(t *testing.T) {
 
 func TestRows(t *testing.T) {
 	root := t.TempDir()
-	for _, ws := range []string{"busy-ws", "waiting-ws", "shell-ws", "quiet-ws", "parked-ws", "old-ws"} {
+	for _, ws := range []string{"busy-ws", "waiting-ws", "shell-ws", "cold-ws", "snoozed-ws", "quiet-ws", "parked-ws", "old-ws"} {
 		if err := os.Mkdir(filepath.Join(root, ws), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -65,49 +66,98 @@ func TestRows(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(root, "old-ws"), old, old); err != nil {
 		t.Fatal(err)
 	}
+	ago := func(d time.Duration) int64 { return now.Add(-d).UnixMilli() }
+	sess := func(id, ws, name, status string, d time.Duration) session {
+		return session{SessionID: id, Cwd: filepath.Join(root, ws), Name: name, Status: status, StatusUpdatedAt: ago(d)}
+	}
+	busy := sess("a", "busy-ws", "busy-ws", "busy", 5*time.Minute)
+	busy.PidDomain = "linux::pid:[7]"
 
 	got := rows(root,
 		[]session{
-			{SessionID: "a", Cwd: filepath.Join(root, "busy-ws", "repo"), Name: "busy-ws", Status: "busy", PidDomain: "linux::pid:[7]"},
-			{SessionID: "b", Cwd: filepath.Join(root, "waiting-ws"), Name: "ask", Status: "waiting"},
-			{SessionID: "g", Cwd: filepath.Join(root, "shell-ws"), Name: "shell-ws", Status: "shell"},
+			busy,
+			sess("b", "waiting-ws", "ask", "waiting", 2*time.Minute),
+			sess("g", "shell-ws", "shell-ws", "shell", 10*time.Minute),
+			sess("h", "cold-ws", "cold-ws", "idle", 2*time.Hour),
+			sess("z", "snoozed-ws", "snoozed-ws", "idle", 3*time.Hour),
 		},
 		[]job{
 			{SessionID: "b", Cwd: filepath.Join(root, "waiting-ws"), State: "blocked"}, // already a live session
-			{SessionID: "c", Cwd: "/elsewhere", Name: "bg", State: "blocked"},
-			{SessionID: "d", Cwd: "/dismissed", Name: "old", State: "blocked", StartedAt: 100},
-			{SessionID: "e", Cwd: "/dismissed", Name: "new", State: "blocked", StartedAt: 300},
-			{SessionID: "f", Cwd: filepath.Join(root, "parked-ws"), Name: "old", State: "blocked", StartedAt: 100},
+			{SessionID: "c", Cwd: "/elsewhere", Name: "bg", State: "blocked", StartedAt: ago(72 * time.Hour)},
+			{SessionID: "d", Cwd: "/dismissed", Name: "old", State: "blocked", StartedAt: ago(48 * time.Hour)},
+			{SessionID: "e", Cwd: "/dismissed", Name: "new", State: "blocked", StartedAt: ago(12 * time.Hour)},
+			{SessionID: "f", Cwd: filepath.Join(root, "parked-ws"), Name: "old", State: "blocked", StartedAt: ago(48 * time.Hour)},
 		},
 		[]holder{
 			{Name: "busy-ws", NS: "pid:[7]", Dir: filepath.Join(root, "busy-ws")},
 			{Name: "quiet-ws", NS: "pid:[8]", Dir: filepath.Join(root, "quiet-ws"), Attached: true},
 		},
-		state{Parked: map[string]int64{"parked-ws": 200, "/dismissed": 200}}, now)
+		[]ghItem{
+			{PR: "dapr/dapr#1", State: "review", Since: now.Add(-30 * time.Hour)},
+			{PR: "dapr/dapr#2", State: "reply", Since: now.Add(-time.Hour)},
+			{PR: "dapr/dapr#3", State: "reply", Since: now.Add(-48 * time.Hour)}, // done since
+		},
+		state{
+			Parked:  map[string]int64{"parked-ws": ago(24 * time.Hour), "/dismissed": ago(24 * time.Hour), "dapr/dapr#3": ago(24 * time.Hour)},
+			Snoozed: map[string]int64{"snoozed-ws": now.Add(time.Hour).UnixMilli()},
+		}, now)
 
 	want := []row{
-		{State: "waiting", Workspace: "waiting-ws", Session: "ask"},
-		{State: "blocked", Workspace: "/dismissed", Session: "new"},
-		{State: "blocked", Workspace: "/elsewhere", Session: "bg"},
-		{State: "idle+shell", Workspace: "shell-ws"},
-		{State: "busy", Workspace: "busy-ws", Sandbox: "busy-ws"},
-		{State: "no-claude", Workspace: "quiet-ws", Sandbox: "quiet-ws"},
+		// NEEDS YOU NOW, longest waiting first.
+		{Level: act, State: "blocked", Workspace: "/elsewhere", Session: "bg"},
+		{Level: act, State: "review", PR: "dapr/dapr#1"},
+		{Level: act, State: "blocked", Workspace: "/dismissed", Session: "new"},
+		{Level: act, State: "idle", Workspace: "cold-ws"},
+		{Level: act, State: "waiting", Workspace: "waiting-ws", Session: "ask"},
+		{Level: turn, State: "reply", PR: "dapr/dapr#2"},
+		{Level: turn, State: "idle+shell", Workspace: "shell-ws"},
+		{Level: working, State: "busy", Workspace: "busy-ws", Sandbox: "busy-ws"},
+		// QUIET, newest first.
+		{Level: quiet, State: "no-claude", Workspace: "quiet-ws", Sandbox: "quiet-ws"},
+		{Level: quiet, State: "idle", Workspace: "snoozed-ws"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d rows, want %d: %+v", len(got), len(want), got)
 	}
 	for i := range want {
-		if got[i].State != want[i].State || got[i].Workspace != want[i].Workspace || got[i].Session != want[i].Session || got[i].Sandbox != want[i].Sandbox ||
-			got[i].Attached != (want[i].Sandbox == "quiet-ws") {
-			t.Errorf("row %d: got %+v, want %+v", i, got[i], want[i])
+		g := got[i]
+		if g.Level != want[i].Level || g.State != want[i].State || g.Workspace != want[i].Workspace || g.PR != want[i].PR ||
+			g.Session != want[i].Session || g.Sandbox != want[i].Sandbox || g.Attached != (want[i].Sandbox == "quiet-ws") {
+			t.Errorf("row %d: got %+v, want %+v", i, g, want[i])
+		}
+	}
+	if got[len(got)-1].SnoozedUntil.IsZero() {
+		t.Errorf("snoozed row has no end time")
+	}
+}
+
+func TestLevels(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		state  string
+		waited time.Duration
+		want   string
+	}{
+		{"waiting", time.Minute, act},
+		{"blocked", time.Minute, act},
+		{"idle", 59 * time.Minute, turn},
+		{"idle", 61 * time.Minute, act},
+		{"idle+shell", 61 * time.Minute, act},
+		{"review", 23 * time.Hour, turn},
+		{"reply", 25 * time.Hour, act},
+		{"busy", 48 * time.Hour, working},
+		{"no-claude", 0, quiet},
+		{"-", 0, quiet},
+	} {
+		if got := levelOf(row{State: tc.state, Since: now.Add(-tc.waited)}, now); got != tc.want {
+			t.Errorf("%s after %s: got %s, want %s", tc.state, tc.waited, got, tc.want)
 		}
 	}
 }
 
 func TestWatcher(t *testing.T) {
 	root := t.TempDir()
-	w := &watcher{root: root, status: map[string]string{}, unseen: map[string]bool{}}
-	now := time.Date(2026, 12, 5, 14, 2, 0, 0, time.UTC)
+	w := &watcher{root: root, status: map[string]string{}, level: map[string]string{}}
 	sess := func(id, ws, status string) session {
 		return session{SessionID: id, Cwd: filepath.Join(root, ws), Name: ws, Status: status}
 	}
@@ -116,33 +166,45 @@ func TestWatcher(t *testing.T) {
 	if notes := w.step([]session{sess("a", "one", "idle"), sess("b", "two", "busy"), sess("c", "three", "busy")}, ""); len(notes) != 0 {
 		t.Fatalf("got %v", notes)
 	}
-	if got := w.bar(now); got != "Saturday 2026/12/05 14:02" {
-		t.Errorf("got %q", got)
-	}
-
 	// Two stops, but the user is looking at one of them.
 	notes := w.step([]session{sess("a", "one", "idle"), sess("b", "two", "waiting"), sess("c", "three", "idle")}, "three")
 	if len(notes) != 1 || notes[0] != "two needs input" {
 		t.Errorf("got %v", notes)
 	}
-	if got := w.bar(now); got != "1 waiting | Saturday 2026/12/05 14:02" {
-		t.Errorf("got %q", got)
-	}
-
-	// No repeat while it stays stopped; focusing its window clears it.
+	// No repeat while it stays stopped.
 	if notes := w.step([]session{sess("b", "two", "waiting")}, ""); len(notes) != 0 {
 		t.Errorf("got %v", notes)
 	}
-	w.step([]session{sess("b", "two", "waiting")}, "two")
-	if got := w.bar(now); got != "Saturday 2026/12/05 14:02" {
-		t.Errorf("got %q", got)
-	}
-
 	// Unnamed sessions, in a workspace and outside the workspaces.
 	w.step([]session{{SessionID: "d", Cwd: filepath.Join(root, "four"), Status: "busy"}, {SessionID: "e", Cwd: "/tmp/x", Status: "busy"}}, "")
 	notes = w.step([]session{{SessionID: "d", Cwd: filepath.Join(root, "four"), Status: "idle"}, {SessionID: "e", Cwd: "/tmp/x", Status: "idle"}}, "")
 	if len(notes) != 2 || notes[0] != "four finished" || notes[1] != "/tmp/x finished" {
 		t.Errorf("got %q", notes)
+	}
+
+	// Going cold: once, when a row moves from YOUR TURN to NEEDS YOU NOW.
+	now := time.Now()
+	r := row{SessionID: "x", Workspace: "five", Since: now.Add(-61 * time.Minute)}
+	r.Level = act
+	if notes := w.cold([]row{r}, now); len(notes) != 0 {
+		t.Errorf("first look: got %q", notes)
+	}
+	r.Level = turn
+	w.cold([]row{r}, now)
+	r.Level = act
+	if notes := w.cold([]row{r}, now); len(notes) != 1 || notes[0] != "Going cold: five has waited 1h" {
+		t.Errorf("got %q", notes)
+	}
+	if notes := w.cold([]row{r}, now); len(notes) != 0 {
+		t.Errorf("repeat: got %q", notes)
+	}
+
+	day := time.Date(2026, 12, 5, 14, 2, 0, 0, time.UTC)
+	if got := bar(map[string]int{}, day); got != "Saturday 2026/12/05 14:02" {
+		t.Errorf("got %q", got)
+	}
+	if got := bar(map[string]int{act: 2, turn: 3, working: 4}, day); got != "2 need you · 3 your turn | Saturday 2026/12/05 14:02" {
+		t.Errorf("got %q", got)
 	}
 }
 
@@ -167,32 +229,295 @@ func TestParkKey(t *testing.T) {
 	}
 }
 
-func TestPrintTable(t *testing.T) {
+func TestScreen(t *testing.T) {
 	now := time.Now()
 	rs := []row{
-		{State: "idle", Workspace: "ws1", Sandbox: "ws1-2", Task: strings.Repeat("t", 80), Branches: "dapr:x", Last: now},
-		{State: "-", Workspace: "ws2", Session: "named", Last: now},
+		{Level: act, State: "waiting", Workspace: "ws1", Sandbox: "ws1-2", Move: "Answer: " + strings.Repeat("q", 80), Branches: "dapr:x", Since: now.Add(-12 * time.Minute)},
+		{Level: turn, State: "idle", Workspace: "ws2", Move: "Review the diff", Since: now.Add(-20 * time.Minute)},
+		{Level: quiet, State: "-", Workspace: "ws3", Since: now},
 	}
 	var b strings.Builder
-	printTable(&b, rs, false, 50, now)
-	lines := strings.Split(strings.TrimSpace(b.String()), "\n")
-	if !strings.HasPrefix(lines[0], "STATE") || strings.Contains(lines[0], "NEXT") || strings.Contains(lines[0], "BRANCH") {
-		t.Errorf("header: %q", lines[0])
+	screen{width: 60, now: now}.print(&b, rs, nil)
+	out := b.String()
+	for _, want := range []string{"1 need you now · 1 your turn · 1 quiet", "NEEDS YOU NOW", "YOUR TURN", "ws1-2", "12m"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
 	}
-	for _, l := range lines {
-		if n := len([]rune(l)); n > 50 {
+	if strings.Contains(out, "ws3") || strings.Contains(out, "QUIET") || strings.Contains(out, "\033") {
+		t.Errorf("quiet row or colour shown:\n%s", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if n := len([]rune(l)); n > 60 {
 			t.Errorf("line is %d wide: %q", n, l)
 		}
 	}
-	// The sandbox's name, since the commands take that; the session name
-	// stands in for a missing task.
-	if !strings.Contains(lines[1], "ws1-2") || !strings.Contains(lines[2], "named") {
-		t.Errorf("rows: %q", lines[1:])
+
+	b.Reset()
+	screen{all: true, colour: true, now: now}.print(&b, rs, nil)
+	if !strings.Contains(b.String(), red+"●"+reset) || !strings.Contains(b.String(), "ws3") {
+		t.Errorf("colour or -a:\n%s", b.String())
 	}
 
 	b.Reset()
-	printTable(&b, rs, true, 50, now)
-	if !strings.Contains(b.String(), "BRANCH") || !strings.Contains(b.String(), strings.Repeat("t", 80)) {
-		t.Errorf("wide: %q", b.String())
+	screen{wide: true, now: now}.print(&b, rs, nil)
+	if !strings.Contains(b.String(), "BRANCH") || !strings.Contains(b.String(), strings.Repeat("q", 80)) {
+		t.Errorf("wide:\n%s", b.String())
+	}
+
+	b.Reset()
+	screen{now: now}.print(&b, rs[2:], nil)
+	if !strings.HasPrefix(b.String(), "Nothing needs you.") {
+		t.Errorf("nothing to do:\n%s", b.String())
+	}
+}
+
+func TestMoveText(t *testing.T) {
+	lines := []string{
+		`{"truncated first line`,
+		`{"type":"user","message":{"role":"user","content":"please fix the test"},"timestamp":"2026-12-05T10:00:00Z"}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixed it.\n\n**Next:** push the branch to your fork\n"}]},"timestamp":"2026-12-05T10:01:00Z"}`,
+		`{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"},"timestamp":"2026-12-05T10:02:00Z"}`,
+		`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"subagent chatter"}]}}`,
+	}
+	msgs := parseMessages([]byte(strings.Join(lines, "\n")))
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Role != "assistant" {
+		t.Fatalf("got %+v", msgs)
+	}
+	if got := moveText(msgs, "idle"); got != "push the branch to your fork" {
+		t.Errorf("Next line: got %q", got)
+	}
+	if got := moveText(msgs, "waiting"); got != "Approve a permission prompt" {
+		t.Errorf("permission: got %q", got)
+	}
+
+	ask := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"question":"Use the v1.19 branch\nor main?"}]}}]}}`
+	if got := moveText(parseMessages([]byte(ask)), "waiting"); got != "Answer: Use the v1.19 branch or main?" {
+		t.Errorf("question: got %q", got)
+	}
+
+	// The question was answered and Claude went on to a tool call that
+	// needs approval, without writing anything.
+	answered := ask + "\n" + `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"main"}]}}` +
+		"\n" + `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}`
+	if got := moveText(parseMessages([]byte(answered)), "waiting"); got != "Approve a permission prompt" {
+		t.Errorf("answered question: got %q", got)
+	}
+
+	plain := `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Running the tests now.\n` + "```" + `\n"}]}}`
+	if got := moveText(parseMessages([]byte(plain)), "busy"); got != "Running the tests now." {
+		t.Errorf("last line: got %q", got)
+	}
+}
+
+func TestInbox(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 12, 5, h, 0, 0, 0, time.UTC) }
+	type c = struct {
+		Author    ghActor   `json:"author"`
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	pr := func(n int, author string) ghPR {
+		p := ghPR{URL: fmt.Sprintf("https://github.com/dapr/dapr/pull/%d", n), Number: n, Title: "t", Author: ghActor{Login: author}}
+		p.Repository.NameWithOwner = "dapr/dapr"
+		return p
+	}
+	commit := func(p *ghPR, h int, checks string) {
+		p.Commits.Nodes = make([]struct {
+			Commit struct {
+				CommittedDate     time.Time `json:"committedDate"`
+				StatusCheckRollup *struct {
+					State string `json:"state"`
+				} `json:"statusCheckRollup"`
+			} `json:"commit"`
+		}, 1)
+		p.Commits.Nodes[0].Commit.CommittedDate = at(h)
+		p.Commits.Nodes[0].Commit.StatusCheckRollup = &struct {
+			State string `json:"state"`
+		}{checks}
+	}
+	result := func(prs ...ghPR) ghResult {
+		var r ghResult
+		r.Data.Viewer.Login = "JoshVanL"
+		r.Data.Search.Nodes = prs
+		return r
+	}
+
+	// A review request, timed by its event.
+	req := pr(1, "alice")
+	req.TimelineItems.Nodes = append(req.TimelineItems.Nodes, struct {
+		CreatedAt         time.Time `json:"createdAt"`
+		Actor             ghActor   `json:"actor"`
+		RequestedReviewer ghActor   `json:"requestedReviewer"`
+	}{at(9), ghActor{Login: "bob"}, ghActor{Login: "joshvanl"}})
+
+	// Mine: alice replied after my last commit.
+	replied := pr(2, "JoshVanL")
+	commit(&replied, 8, "SUCCESS")
+	replied.Comments.Nodes = []c{{ghActor{Login: "alice"}, at(10)}, {ghActor{Login: "copilot-pull-request-reviewer", Typename: "Bot"}, at(11)}}
+	// Mine: a bot commented and CI fails.
+	failing := pr(3, "JoshVanL")
+	commit(&failing, 8, "FAILURE")
+	failing.Comments.Nodes = []c{{ghActor{Login: "dapr-bot"}, at(11)}, {ghActor{Login: "codecov"}, at(12)}}
+	// Mine: I answered last, CI passes: nothing to do.
+	quietPR := pr(4, "JoshVanL")
+	commit(&quietPR, 8, "SUCCESS")
+	quietPR.Comments.Nodes = []c{{ghActor{Login: "alice"}, at(9)}, {ghActor{Login: "JoshVanL"}, at(10)}}
+
+	// Reviewed by me: new commits since my review.
+	pushed := pr(5, "carol")
+	commit(&pushed, 12, "PENDING")
+	pushed.Reviews.Nodes = append(pushed.Reviews.Nodes, struct {
+		Author      ghActor   `json:"author"`
+		State       string    `json:"state"`
+		SubmittedAt time.Time `json:"submittedAt"`
+	}{ghActor{Login: "JoshVanL"}, "COMMENTED", at(10)})
+	// Reviewed by me, untouched since: nothing to do.
+	untouched := pr(6, "carol")
+	commit(&untouched, 8, "SUCCESS")
+	untouched.Reviews.Nodes = pushed.Reviews.Nodes
+
+	got := inbox(result(req), result(replied, failing, quietPR), result(pushed, untouched, req))
+	want := []ghItem{
+		{PR: "dapr/dapr#1", State: "review", Reason: "Review requested by @bob", Since: at(9)},
+		{PR: "dapr/dapr#2", State: "reply", Reason: "@alice replied", Since: at(10)},
+		{PR: "dapr/dapr#3", State: "ci-fail", Reason: "CI failing", Since: at(8)},
+		{PR: "dapr/dapr#5", State: "re-review", Reason: "New commits since your review", Since: at(12)},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d items, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		g := got[i]
+		if g.PR != want[i].PR || g.State != want[i].State || g.Reason != want[i].Reason || !g.Since.Equal(want[i].Since) {
+			t.Errorf("item %d: got %+v, want %+v", i, g, want[i])
+		}
+	}
+
+	for in, want := range map[string]string{
+		"dapr/kit#173":                         "dapr/kit#173",
+		"https://github.com/dapr/kit/pull/173": "dapr/kit#173",
+		"dapr-agents":                          "",
+	} {
+		if got, _ := prKey(in); got != want {
+			t.Errorf("prKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAccounts(t *testing.T) {
+	home := t.TempDir()
+	a := accounts{home: home}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	creds := func(tok string) string {
+		return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"expiresAt":%d}}`, tok, time.Now().Add(time.Hour).UnixMilli())
+	}
+	liveIs := func(email, tok string) {
+		write(a.live(), creds(tok))
+		write(filepath.Join(home, ".claude.json"), fmt.Sprintf(`{"oauthAccount":{"emailAddress":%q}}`, email))
+	}
+	read := func(path string) string {
+		b, _ := os.ReadFile(path)
+		tok, _ := token(path)
+		_ = b
+		return tok
+	}
+
+	// Saving the live login, then logging another account in elsewhere.
+	liveIs("me@personal", "p1")
+	if err := a.save("personal"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.liveName(); got != "personal" {
+		t.Errorf("liveName = %q", got)
+	}
+	write(a.creds("work"), creds("w1"))
+	write(filepath.Join(a.dir(), "work", "oauth-account.json"), `{"emailAddress":"me@work"}`)
+
+	// The live login refreshed since it was saved; switching saves that back.
+	liveIs("me@personal", "p2")
+	if err := a.use("work"); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(a.creds("personal")); got != "p2" {
+		t.Errorf("personal profile has %q, want the refreshed p2", got)
+	}
+	if got := read(a.live()); got != "w1" {
+		t.Errorf("live login has %q, want w1", got)
+	}
+
+	// A /login elsewhere put an unknown account live: .current no longer
+	// holds, and neither saving it over a profile nor switching away works.
+	liveIs("me@third", "t1")
+	if got := a.liveName(); got != "" {
+		t.Errorf("liveName = %q, want unsaved", got)
+	}
+	if err := a.save("work"); err == nil {
+		t.Errorf("saved me@third over the work profile")
+	}
+	if err := a.use("personal"); err == nil {
+		t.Errorf("switched away from an unsaved login")
+	}
+	if got := read(a.creds("work")); got != "w1" {
+		t.Errorf("work profile was overwritten: %q", got)
+	}
+
+	// After a switch ~/.claude.json still names the previous account. With
+	// the token's real owner known, switching back works and no profile gets
+	// another account's tokens.
+	owners := map[string]string{"p3": "me@personal", "w2": "me@work"}
+	a.whois = func(tok string) (string, error) { return owners[tok], nil }
+	write(a.creds("personal"), creds("p3"))
+	write(a.creds("work"), creds("w2"))
+	liveIs("me@personal", "p3")
+	if err := a.use("work"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.liveName(); got != "work" {
+		t.Errorf("after switching, with a stale .claude.json: liveName = %q, want work", got)
+	}
+	if err := a.use("personal"); err != nil {
+		t.Fatal(err)
+	}
+	if live, work := read(a.live()), read(a.creds("work")); live != "p3" || work != "w2" {
+		t.Errorf("after switching back: live %q (want p3), work profile %q (want w2)", live, work)
+	}
+	a.whois = nil
+
+	// Where to switch: the most room on the limit that is high, ignoring
+	// readings from before the limit reset.
+	soon, past := time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
+	accs := []account{
+		{Name: "personal", Live: true, Usage: &usage{Limits: []limit{{"session", 10, soon}, {"Fable week", 92, soon}}}},
+		{Name: "work", Usage: &usage{Limits: []limit{{"Fable week", 40, soon}}}},
+		{Name: "spare", Usage: &usage{Limits: []limit{{"Fable week", 95, past}}}},
+	}
+	if top, _ := accs[0].Usage.highest(); top.Label != "Fable week" {
+		t.Errorf("highest = %+v", top)
+	}
+	if alt, l, ok := alternative(accs, "Fable week"); !ok || alt.Name != "spare" || l.Percent != 0 {
+		t.Errorf("alternative = %s %+v %v", alt.Name, l, ok)
+	}
+	line := accountLine(accs, screen{})
+	if !strings.Contains(line, "Fable week 92%") || !strings.Contains(line, "switch: ws account use spare") {
+		t.Errorf("account line: %q", line)
+	}
+}
+
+func TestBriefItems(t *testing.T) {
+	text := "Do the push: `git push`\n\n1. alpha needs a push.\n   - and a reply\n2. beta has waited 50 minutes: `ws open beta`\n3. gamma: `ws done gamma`\n\nGoing cold: alpha-old is 13 days old."
+	items := briefItems(text)
+	if len(items) != 3 || !strings.Contains(items[0], "and a reply") || strings.Contains(items[2], "Going cold") {
+		t.Fatalf("got %q", items)
+	}
+	if got := forUser.ReplaceAllString(item0.ReplaceAllString(items[1], ""), ""); got != "beta has waited 50 minutes" {
+		t.Errorf("got %q", got)
 	}
 }

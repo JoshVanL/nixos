@@ -19,6 +19,17 @@ type holder struct {
 	Dir       string // the workspace directory
 	Workspace string
 	NS        string // the sandbox's PID namespace, as in /proc/<pid>/ns/pid
+	PanePID   int    // the process tmux runs: bwrap, or claude itself for the control session
+}
+
+// owns reports whether a session runs in this holder: in its sandbox's PID
+// namespace, or, for a holder running on the host, as the pane's process.
+func (h holder) owns(s session, ownNS string) bool {
+	ns := nsRE.FindString(s.PidDomain)
+	if ns == ownNS {
+		return s.PID == h.PanePID
+	}
+	return h.NS != "" && ns == h.NS
 }
 
 func tmux(args ...string) *exec.Cmd {
@@ -27,15 +38,18 @@ func tmux(args ...string) *exec.Cmd {
 		conf = "/dev/null"
 	}
 	cmd := exec.Command("tmux", append([]string{"-L", "ws", "-f", conf}, args...)...)
-	// When ws runs from inside a Claude session, its markers would otherwise
-	// reach every sandbox through the tmux server, and Claude Code started
-	// there would take itself for a child session.
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "CLAUDE") && !strings.HasPrefix(kv, "AI_AGENT=") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
+	// Otherwise the markers of a Claude session ws runs in would reach every
+	// sandbox through the tmux server.
+	cmd.Env = cleanEnv()
 	return cmd
+}
+
+// runDir is where ws keeps what need not survive a reboot.
+func runDir() string {
+	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
+		return filepath.Join(d, "ws")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("ws-%d", os.Getuid()))
 }
 
 func holders(root string) []holder {
@@ -52,6 +66,7 @@ func holders(root string) []holder {
 			continue
 		}
 		h := holder{Name: f[0], Attached: f[1] != "0", Dir: f[3], Workspace: workspaceOf(root, f[3])}
+		h.PanePID, _ = strconv.Atoi(f[2])
 		// The pane process is bwrap; its child is the first process inside
 		// the sandbox's namespace.
 		if b, err := os.ReadFile(fmt.Sprintf("/proc/%s/task/%s/children", f[2], f[2])); err == nil {
@@ -80,7 +95,7 @@ func start(root, dir, command string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	taken := map[string]bool{}
+	taken := map[string]bool{controlName: true} // `ws ask` finds its session by that name
 	for _, h := range holders(root) {
 		taken[h.Name] = true
 	}
@@ -103,15 +118,19 @@ func start(root, dir, command string) (string, error) {
 // attach shows a holder in this terminal until it is closed or detached.
 //
 // While attached, $XDG_RUNTIME_DIR/ws/<pid>.window holds
-// "<window ID> <start of this process> <workspace>", so the watcher knows
+// "<window ID> <start of this process> <workspace or directory>", so the watcher knows
 // when the user is looking at it. One file per process, since two windows can
 // show the same sandbox. The watcher drops files whose process is gone:
 // closing the window kills this process before its defer can run.
 func attach(h holder) error {
-	if id, run := os.Getenv("WINDOWID"), os.Getenv("XDG_RUNTIME_DIR"); id != "" && run != "" {
+	if id := os.Getenv("WINDOWID"); id != "" {
 		pid := os.Getpid()
-		file := filepath.Join(run, "ws", strconv.Itoa(pid)+".window")
-		rec := fmt.Sprintf("%s %s %s\n", id, procStart(pid), h.Workspace)
+		file := filepath.Join(runDir(), strconv.Itoa(pid)+".window")
+		where := h.Workspace
+		if where == "" { // outside the workspaces, such as the control session
+			where = filepath.Clean(h.Dir)
+		}
+		rec := fmt.Sprintf("%s %s %s\n", id, procStart(pid), where)
 		if os.MkdirAll(filepath.Dir(file), 0o700) == nil && os.WriteFile(file, []byte(rec), 0o600) == nil {
 			defer os.Remove(file)
 		}
@@ -191,8 +210,9 @@ func send(root, sessionsDir, home, name, text string) error {
 		return err
 	}
 	var in []session
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
 	for _, s := range liveSessions(sessionsDir) {
-		if h.NS != "" && nsRE.FindString(s.PidDomain) == h.NS {
+		if h.owns(s, ownNS) {
 			in = append(in, s)
 		}
 	}
@@ -210,9 +230,11 @@ func send(root, sessionsDir, home, name, text string) error {
 	}
 
 	target := "=" + name + ":"
+	// Named per process: two sends at once must not paste each other's text.
+	buf := fmt.Sprintf("ws-send-%d", os.Getpid())
 	steps := [][]string{
-		{"set-buffer", "-b", "ws-send", "--", text},
-		{"paste-buffer", "-p", "-d", "-b", "ws-send", "-t", target},
+		{"set-buffer", "-b", buf, "--", text},
+		{"paste-buffer", "-p", "-d", "-b", buf, "-t", target},
 		{"send-keys", "-t", target, "Enter"},
 	}
 	if vimMode(home) {
@@ -237,4 +259,70 @@ func vimMode(home string) bool {
 	b, _ := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
 	_ = json.Unmarshal(b, &cfg)
 	return cfg.EditorMode == "vim"
+}
+
+// prep checks a pull request out in its workspace with cdpr, then starts a
+// held sandbox there running the skill that drafts what the user owes it.
+func prep(root, pr string, claudeArgs []string) error {
+	m := prRE.FindStringSubmatch(pr)
+	url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
+
+	skill := ""
+	if c, ok := loadGitHub(); ok {
+		for _, it := range c.Items {
+			if it.PR == pr {
+				skill = map[string]string{"review": "actionable-pr-review", "re-review": "actionable-pr-review",
+					"reply": "review-pr", "ci-fail": "check-pr"}[it.State]
+			}
+		}
+	}
+	if skill == "" { // not in the inbox: the user's own pull request or not
+		out, err := exec.Command("gh", "pr", "view", url, "--json", "author", "--jq", ".author.login").Output()
+		if err != nil {
+			return fmt.Errorf("gh pr view %s: %w", url, err)
+		}
+		me, _ := exec.Command("gh", "api", "user", "--jq", ".login").Output()
+		skill = "actionable-pr-review"
+		if strings.EqualFold(strings.TrimSpace(string(out)), strings.TrimSpace(string(me))) {
+			skill = "review-pr"
+		}
+	}
+
+	f, err := os.CreateTemp("", "ws-prep-")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	defer os.Remove(f.Name())
+	cdpr := exec.Command("__cdpr", "--cwd-file", f.Name(), url)
+	cdpr.Stdout, cdpr.Stderr = os.Stderr, os.Stderr
+	if err := cdpr.Run(); err != nil {
+		return fmt.Errorf("cdpr: %w", err)
+	}
+	b, err := os.ReadFile(f.Name())
+	if err != nil || len(b) == 0 {
+		return fmt.Errorf("cdpr did not say where it checked out %s", pr)
+	}
+	ws := workspaceOf(root, strings.TrimSpace(string(b)))
+	if ws == "" {
+		return fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
+	}
+	for _, h := range holders(root) {
+		if h.Workspace == ws {
+			fmt.Printf("%s already has a sandbox running: ws open %s\n", pr, h.Name)
+			return nil
+		}
+	}
+
+	words := []string{"claude"}
+	for _, a := range claudeArgs {
+		words = append(words, shellQuote(a))
+	}
+	words = append(words, "--", shellQuote("/"+skill+" "+url))
+	name, err := start(root, filepath.Join(root, ws), strings.Join(words, " "))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("started %s on %s with /%s; `ws open %s` to see it\n", name, pr, skill, name)
+	return nil
 }

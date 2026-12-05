@@ -6,9 +6,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 	"unsafe"
 
@@ -33,9 +32,14 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	root := filepath.Join(home, "sandbox", "workspace")
-	sessionsDir := filepath.Join(home, ".claude", "sessions")
-	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
+	w := world{
+		root:        filepath.Join(home, "sandbox", "workspace"),
+		sessionsDir: filepath.Join(home, ".claude", "sessions"),
+		projectsDir: filepath.Join(home, ".claude", "projects"),
+		jobsDir:     filepath.Join(home, ".claude", "jobs"),
+		statePath:   filepath.Join(home, "sandbox", ".ws", "state.json"),
+	}
+	root, sessionsDir, statePath := w.root, w.sessionsDir, w.statePath
 
 	cmd := &cobra.Command{
 		Use:   "ws",
@@ -55,26 +59,46 @@ needs you first.`,
 			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws note`)")
 		},
 		RunE: func(c *cobra.Command, _ []string) error {
-			st, err := loadState(statePath)
+			now := time.Now()
+			refresh, _ := c.Flags().GetBool("refresh")
+			rs, gh, err := w.collect(now, refresh)
 			if err != nil {
 				return err
 			}
-			// The slowest part, since it starts the Claude CLI.
-			jobs := make(chan []job, 1)
-			go func() { jobs <- blockedJobs() }()
-			sessions, hs := liveSessions(sessionsDir), holders(root)
-
-			wide, _ := c.Flags().GetBool("wide")
-			width := 0
-			if !wide {
-				width, _ = termSize()
+			if only, _ := c.Flags().GetBool("sessions"); only {
+				rs = slices.DeleteFunc(rs, func(r row) bool {
+					return r.Kind == "github" || (r.Level != act && r.Level != turn)
+				})
 			}
-			now := time.Now()
-			printTable(os.Stdout, rows(root, sessions, <-jobs, hs, st, now), wide, width, now)
+			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
+				return writeJSON(os.Stdout, rs, now)
+			}
+			s := screen{now: now}
+			s.wide, _ = c.Flags().GetBool("wide")
+			s.all, _ = c.Flags().GetBool("all")
+			cols, _ := termSize()
+			s.colour = cols > 0 && os.Getenv("NO_COLOR") == ""
+			if !s.wide {
+				s.width = cols
+			}
+			var footer []string
+			if cols > 0 {
+				s.next = nextLine(rs, now)
+				s.account = accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s)
+				footer = append(footer, "Ask the control Claude: ws ask    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
+				if !gh.Fetched.IsZero() {
+					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
+				}
+			}
+			s.print(os.Stdout, rs, footer)
 			return nil
 		},
 	}
 	cmd.Flags().BoolP("wide", "w", false, "show every column, without shortening")
+	cmd.Flags().BoolP("all", "a", false, "also list QUIET rows: no session, snoozed or parked")
+	cmd.Flags().BoolP("sessions", "s", false, "only the workspaces and sessions that need you: no GitHub, working or quiet rows")
+	cmd.Flags().Bool("json", false, "print every row as JSON, for scripts and the control Claude")
+	cmd.Flags().Bool("refresh", false, "fetch the GitHub inbox now rather than use the last fetch")
 
 	workspaceNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 		var names []string
@@ -98,10 +122,13 @@ needs you first.`,
 
 	done := &cobra.Command{
 		Use:   "done <workspace>...",
-		Short: "Hide finished workspaces, and the blocked sessions in them so far",
+		Short: "Hide finished workspaces or pull requests from the list",
 		Long: `Hide finished workspaces from the list. A directory outside the workspaces
 can be given as a path. Blocked background sessions there are hidden too, but
-not ones that block later, and live sessions always show.`,
+not ones that block later, and live sessions always show.
+
+A pull request (owner/repo#number, or its URL) is hidden until it has new
+activity.`,
 		Args: cobra.MinimumNArgs(1),
 		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 			st, _ := loadState(statePath)
@@ -120,6 +147,10 @@ not ones that block later, and live sessions always show.`,
 			var jobs []job
 			loaded := false
 			for i, name := range args {
+				if pr, ok := prKey(name); ok {
+					keys[i] = pr
+					continue
+				}
 				keys[i] = parkKey(root, name)
 				if exists(root, keys[i]) {
 					continue
@@ -166,6 +197,9 @@ not ones that block later, and live sessions always show.`,
 			keys := make([]string, len(args))
 			for i, name := range args {
 				keys[i] = parkKey(root, name)
+				if pr, ok := prKey(name); ok {
+					keys[i] = pr
+				}
 				if _, ok := st.Parked[keys[i]]; !ok {
 					return fmt.Errorf("not hidden: %s", name)
 				}
@@ -244,7 +278,275 @@ passed to claude as they are:
 	startCmd.Flags().StringP("prompt", "p", "", "start Claude in the sandbox on this prompt")
 	startCmd.Flags().BoolP("skip-permissions", "d", false, "run Claude as claude-d, which never asks for permission")
 
+	rowNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		rs, _ := w.collectFast(time.Now())
+		var names []string
+		for _, r := range rs {
+			if !slices.Contains(names, r.Name()) {
+				names = append(names, r.Name())
+			}
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	logCmd := &cobra.Command{
+		Use:               "log <name>",
+		Short:             "Print the last messages of a session's conversation",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: rowNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			n, _ := c.Flags().GetInt("number")
+			r, err := w.findSession(args[0])
+			if err != nil {
+				return err
+			}
+			path := transcriptPath(w.projectsDir, r.SessionID)
+			if path == "" {
+				return fmt.Errorf("no transcript found for %s", args[0])
+			}
+			msgs := lastMessages(path, 4<<20)
+			cols, _ := termSize()
+			s := screen{colour: cols > 0 && os.Getenv("NO_COLOR") == ""}
+			for _, m := range msgs[max(0, len(msgs)-n):] {
+				who := map[string]string{"user": "you", "assistant": "claude"}[m.Role]
+				fmt.Println(s.paint(bold, fmt.Sprintf("── %s, %s", who, m.At.Local().Format("02/01 15:04"))))
+				if m.Text != "" {
+					fmt.Println(m.Text)
+				}
+				if m.Question != "" {
+					fmt.Println("Question: " + m.Question)
+				}
+				fmt.Println()
+			}
+			return nil
+		},
+	}
+	logCmd.Flags().IntP("number", "n", 5, "how many messages")
+
+	snoozeCmd := &cobra.Command{
+		Use:   "snooze <name> [duration]",
+		Short: "Move a row to QUIET for a while (default 1h), by the name ws shows",
+		Long: `Move a row to QUIET until the time is up, for example "ws snooze docs 3h".
+The name is the one in the NAME column. "ws snooze <name> 0" ends a snooze.`,
+		Args:              cobra.RangeArgs(1, 2),
+		ValidArgsFunction: rowNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			d := time.Hour
+			if len(args) == 2 {
+				var err error
+				if d, err = time.ParseDuration(args[1]); err != nil {
+					return fmt.Errorf("duration: %w (for example 30m, 3h)", err)
+				}
+			}
+			name := args[0]
+			if pr, ok := prKey(name); ok {
+				name = pr
+			}
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			now := time.Now()
+			for k, until := range st.Snoozed { // drop the ones that ended
+				if until < now.UnixMilli() {
+					delete(st.Snoozed, k)
+				}
+			}
+			if d <= 0 {
+				delete(st.Snoozed, name)
+				return st.save(statePath)
+			}
+			rs, err := w.collectFast(now)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(rs, func(r row) bool { return r.Name() == name }) {
+				return fmt.Errorf("no row named %q (see `ws -a`)", name)
+			}
+			st.Snoozed[name] = now.Add(d).UnixMilli()
+			return st.save(statePath)
+		},
+	}
+
+	prepCmd := &cobra.Command{
+		Use:   "prep <pull request> [-- claude options]",
+		Short: "Set up a pull request's workspace and start Claude drafting what you owe it",
+		Long: `Check the pull request out in its workspace (as cdpr does) and start a
+sandbox with no window, running Claude on it: a review for someone else's pull
+request, replies to the comments on yours, or a fix for failing CI. Claude
+drafts only; nothing is posted. Options after "--" are passed to claude.`,
+		Example: `  ws prep dapr/dapr#9123
+  ws prep https://github.com/dapr/kit/pull/173 -- --model opus`,
+		Args: func(c *cobra.Command, args []string) error {
+			if len(args) == 0 || c.ArgsLenAtDash() == 0 {
+				return fmt.Errorf("requires a pull request")
+			}
+			return nil
+		},
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			var prs []string
+			if c, ok := loadGitHub(); ok && len(args) == 0 {
+				for _, it := range c.Items {
+					prs = append(prs, it.PR+"\t"+it.Reason)
+				}
+			}
+			return prs, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(c *cobra.Command, args []string) error {
+			var claudeArgs []string
+			if n := c.ArgsLenAtDash(); n >= 0 {
+				args, claudeArgs = args[:n], args[n:]
+			}
+			pr, ok := prKey(args[0])
+			if !ok || len(args) != 1 {
+				return fmt.Errorf("not a pull request: %s (use owner/repo#number or its URL)", strings.Join(args, " "))
+			}
+			return prep(root, pr, claudeArgs)
+		},
+	}
+
+	askCmd := &cobra.Command{
+		Use:   "ask [question]",
+		Short: "Talk to the control Claude, which sees every session; Ctrl+\\ leaves it running",
+		Long: `Open the control Claude in this terminal, starting it if needed. With a
+question, it is typed in for you, so the answer appears when the view opens.
+The control Claude can see every session and the GitHub inbox, suggests what to
+do next, and can message a session after you approve it. Ctrl+\\ leaves it
+running and remembering the conversation.`,
+		Example: `  ws ask
+  ws ask 'what should I do next?'
+  ws ask 'tell the docs session to use main'`,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return ask(w, home, strings.Join(args, " "))
+		},
+	}
+
+	briefCmd := &cobra.Command{
+		Use:   "brief [-- claude options]",
+		Short: "Print the control Claude's short list of what to do next",
+		Long: `Run the control Claude once, read-only, and print what to do next: the
+single most useful action, then up to five items in order. Options after "--"
+are passed to claude, for example "-- --model sonnet" for a cheaper brief.`,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(_ *cobra.Command, args []string) error {
+			// The same rows the ws screen shows, so its "Next" line matches.
+			rs, _, err := w.collect(time.Now(), false)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, "Asking the control Claude; this can take a minute.")
+			text, err := brief(home, attentionKey(rs), args, os.Stderr)
+			if err != nil {
+				return err
+			}
+			fmt.Println()
+			fmt.Println(text)
+			fmt.Fprintln(os.Stderr, "\nFor a session's exact steps: ws next <name>")
+			return nil
+		},
+	}
+
+	accs := accounts{home: home, whois: tokenOwner}
+	accountNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		return accs.names(), cobra.ShellCompDirectiveNoFileComp
+	}
+	accountCmd := &cobra.Command{
+		Use:   "account",
+		Short: "Show each Claude account's usage, and switch between them",
+		Long: `List your Claude accounts with their session, week and per-model week
+usage, as /usage shows them, and which one is live. Every sandbox shares the
+live login; "ws account use" switches it.`,
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			list := accs.list(time.Minute)
+			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(list)
+			}
+			cols, _ := termSize()
+			printAccounts(os.Stdout, list, screen{colour: cols > 0 && os.Getenv("NO_COLOR") == ""}, time.Now())
+			return nil
+		},
+	}
+	accountCmd.Flags().Bool("json", false, "print the accounts as JSON")
+	accountCmd.AddCommand(
+		&cobra.Command{
+			Use:   "use <name>",
+			Short: "Make an account the live login for every session",
+			Long: `Make an account the live login. New sessions use it at once; running ones
+move over at their next request. The live login's latest tokens are first
+saved back into its own profile.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: accountNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				if err := accs.use(args[0]); err != nil {
+					return err
+				}
+				fmt.Printf("%s is live: new sessions use it now, running ones at their next request.\n", args[0])
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:               "save <name>",
+			Short:             "Save the live login as a named account",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE:              func(_ *cobra.Command, args []string) error { return accs.save(args[0]) },
+		},
+		&cobra.Command{
+			Use:   "add <name>",
+			Short: "Log in to another Claude account and save it, without touching the live login",
+			Long: `Log in to another Claude account and save it as a profile. The login runs
+in a separate Claude Code config, so the live login and running sessions are
+not touched. Run it in a terminal: it opens the browser login.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE: func(_ *cobra.Command, args []string) error {
+				if err := accs.add(args[0]); err != nil {
+					return err
+				}
+				fmt.Printf("saved %s; `ws account use %s` makes it live\n", args[0], args[0])
+				return nil
+			},
+		},
+	)
+
+	nextCmd := &cobra.Command{
+		Use:   "next <name>",
+		Short: "Hand a session what the brief said about it, and get your exact next steps from it",
+		Long: `Send a session what the last "ws brief" said about it, ask it to do what it
+can itself and then list exactly what is left for you as copy-and-paste
+steps, and open it so you can read the answer. A workspace with no sandbox
+running gets one, with Claude started on the same message. The session must
+be idle at its prompt.`,
+		Example: `  ws brief
+  ws next workflow-detached-fix
+  ws next -b workflow-pubsub-ordering`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: rowNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			bg, _ := c.Flags().GetBool("background")
+			return next(w, home, args[0], bg)
+		},
+	}
+	nextCmd.Flags().BoolP("background", "b", false, "send without opening the session")
+
 	cmd.AddCommand(
+		nextCmd,
+		accountCmd,
+		askCmd,
+		briefCmd,
+		prepCmd,
+		logCmd,
+		snoozeCmd,
 		&cobra.Command{
 			Use:               "note <next step>",
 			Short:             `Set the "Next:" line of this workspace's HANDOVER.md`,
@@ -311,7 +613,7 @@ passed to claude as they are:
 			Use:   "watch",
 			Short: "Keep the dwm bar and desktop notifications up to date",
 			Args:  cobra.NoArgs,
-			Run:   func(*cobra.Command, []string) { watch(root, sessionsDir) },
+			Run:   func(*cobra.Command, []string) { watch(w, home) },
 		},
 		&cobra.Command{
 			// Called by the cdgo-sandbox shell function.
@@ -378,6 +680,8 @@ type session struct {
 	ProcStart string `json:"procStart"`
 	StartedAt int64  `json:"startedAt"` // unix milliseconds
 	UpdatedAt int64  `json:"updatedAt"`
+
+	StatusUpdatedAt int64 `json:"statusUpdatedAt"`
 }
 
 var nsRE = regexp.MustCompile(`pid:\[\d+\]$`)
@@ -463,6 +767,7 @@ func procStart(pid int) string {
 
 // job is a background session from `claude agents --json`.
 type job struct {
+	ID        string `json:"id"`
 	SessionID string `json:"sessionId"`
 	Cwd       string `json:"cwd"`
 	Name      string `json:"name"`
@@ -473,7 +778,9 @@ type job struct {
 // blockedJobs returns the background sessions that are stopped waiting for
 // the user. They have no process, so they never show up as a live session.
 func blockedJobs() []job {
-	b, err := exec.Command("claude", "agents", "--json", "--all").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, "claude", "agents", "--json", "--all").Output()
 	if err != nil {
 		return nil
 	}
@@ -490,13 +797,15 @@ func blockedJobs() []job {
 }
 
 // state is what the user has dismissed. Parked maps a parkKey to when it was
-// marked done, in unix milliseconds.
+// marked done, and Snoozed a row name to when its snooze ends, both in unix
+// milliseconds.
 type state struct {
-	Parked map[string]int64 `json:"parked"`
+	Parked  map[string]int64 `json:"parked"`
+	Snoozed map[string]int64 `json:"snoozed"`
 }
 
 func loadState(path string) (state, error) {
-	st := state{Parked: map[string]int64{}}
+	st := state{Parked: map[string]int64{}, Snoozed: map[string]int64{}}
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return st, nil
@@ -509,6 +818,9 @@ func loadState(path string) (state, error) {
 	}
 	if st.Parked == nil {
 		st.Parked = map[string]int64{}
+	}
+	if st.Snoozed == nil {
+		st.Snoozed = map[string]int64{}
 	}
 	return st, nil
 }
@@ -558,41 +870,46 @@ func exists(root, key string) bool {
 }
 
 type row struct {
-	State     string // waiting, blocked, idle, idle+shell, busy, no-claude, or "-" for no session
+	Kind      string // session, job, sandbox, workspace or github
+	State     string // waiting, blocked, idle, idle+shell, busy, no-claude, "-" (no session), or a GitHub state
+	Level     string // act, turn, working or quiet
+	Since     time.Time
 	Workspace string // a workspace name, or a directory outside the workspaces
 	Session   string
+	SessionID string
+	JobID     string
 	Sandbox   string // the running sandbox, for open, peek, send and kill
 	Attached  bool   // whether a window shows the sandbox
 	Task      string
 	Next      string
+	Move      string // what the row wants from the user
 	Branches  string
 	Last      time.Time
+
+	URL, Title, Reason, PR string // GitHub rows
+
+	SnoozedUntil time.Time
 }
 
-// rank orders rows by how much they need the user.
-func rank(state string) int {
-	switch state {
-	case "waiting":
-		return 0
-	case "blocked":
-		return 1
-	case "idle", "idle+shell":
-		return 2
-	case "busy":
-		return 3
-	case "no-claude":
-		return 4
+// Name is what the user types to act on the row: the sandbox, the pull
+// request, or the workspace.
+func (r row) Name() string {
+	switch {
+	case r.Sandbox != "":
+		return r.Sandbox
+	case r.PR != "":
+		return r.PR
 	}
-	return 5
+	return r.Workspace
 }
 
-func rows(root string, sessions []session, jobs []job, hs []holder, st state, now time.Time) []row {
+func rows(root string, sessions []session, jobs []job, hs []holder, gh []ghItem, st state, now time.Time) []row {
 	var out []row
 	seen := map[string]bool{}   // workspaces that have a row
 	seenID := map[string]bool{} // session IDs that have a row
 
-	add := func(stateName, cwd, name string, last time.Time, h *holder) {
-		r := row{State: stateName, Workspace: cwd, Session: name, Last: last}
+	add := func(r row, cwd string, h *holder) {
+		r.Workspace = cwd
 		if ws := workspaceOf(root, cwd); ws != "" {
 			seen[ws] = true
 			r.Workspace = ws
@@ -607,30 +924,32 @@ func rows(root string, sessions []session, jobs []job, hs []holder, st state, no
 		out = append(out, r)
 	}
 
-	// A session belongs to the sandbox whose PID namespace it runs in.
-	byNS := map[string]*holder{}
-	for i := range hs {
-		if hs[i].NS != "" {
-			byNS[hs[i].NS] = &hs[i]
-		}
-	}
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
 	used := map[string]bool{}
 	for _, s := range sessions {
 		seenID[s.SessionID] = true
-		h := byNS[nsRE.FindString(s.PidDomain)]
-		if h != nil {
-			used[h.Name] = true
+		var h *holder
+		for i := range hs {
+			if hs[i].owns(s, ownNS) {
+				h = &hs[i]
+				used[h.Name] = true
+				break
+			}
 		}
 		state := s.Status
 		if state == "shell" {
 			state = "idle+shell"
 		}
-		add(state, s.Cwd, s.Name, time.UnixMilli(s.UpdatedAt), h)
+		since := s.StatusUpdatedAt
+		if since == 0 {
+			since = s.UpdatedAt
+		}
+		add(row{Kind: "session", State: state, Session: s.Name, SessionID: s.SessionID, Since: time.UnixMilli(since)}, s.Cwd, h)
 	}
 	// Sandboxes with only a shell in them.
 	for i, h := range hs {
 		if !used[h.Name] {
-			add("no-claude", h.Dir, "", lastTouched(h.Dir), &hs[i])
+			add(row{Kind: "sandbox", State: "no-claude", Since: lastTouched(h.Dir)}, h.Dir, &hs[i])
 		}
 	}
 	for _, j := range jobs {
@@ -639,8 +958,19 @@ func rows(root string, sessions []session, jobs []job, hs []holder, st state, no
 			continue
 		}
 		if !seenID[j.SessionID] {
-			add("blocked", j.Cwd, j.Name, time.UnixMilli(j.StartedAt), nil)
+			add(row{Kind: "job", State: "blocked", Session: j.Name, SessionID: j.SessionID, JobID: j.ID, Since: time.UnixMilli(j.StartedAt)}, j.Cwd, nil)
 		}
+	}
+
+	for _, it := range gh {
+		// Done hides a pull request until it has new activity.
+		if at, ok := st.Parked[it.PR]; ok && !it.Since.After(time.UnixMilli(at)) {
+			continue
+		}
+		out = append(out, row{
+			Kind: "github", State: it.State, PR: it.PR, URL: it.URL, Title: it.Title, Reason: it.Reason,
+			Since: it.Since, Workspace: prWorkspace(root, it), Move: it.Reason + ": " + it.Title,
+		})
 	}
 
 	entries, _ := os.ReadDir(root)
@@ -653,18 +983,127 @@ func rows(root string, sessions []session, jobs []job, hs []holder, st state, no
 		if now.Sub(last) > recent {
 			continue
 		}
-		r := row{State: "-", Workspace: e.Name(), Last: last}
+		r := row{Kind: "workspace", State: "-", Workspace: e.Name(), Since: last}
 		describe(&r, dir)
 		out = append(out, r)
 	}
 
-	sort.SliceStable(out, func(i, j int) bool {
-		if a, b := rank(out[i].State), rank(out[j].State); a != b {
-			return a < b
-		}
-		return out[i].Last.After(out[j].Last)
-	})
+	classify(out, st, now)
 	return out
+}
+
+// classify sets each row's level and orders the rows: by level, and within
+// the levels that wait on the user, longest waiting first.
+func classify(rs []row, st state, now time.Time) {
+	for i := range rs {
+		rs[i].Level = levelOf(rs[i], now)
+		// The control session waiting at its prompt is not something to do.
+		if rs[i].Sandbox == controlName && rs[i].State != "waiting" {
+			rs[i].Level = quiet
+		}
+		if until, ok := st.Snoozed[rs[i].Name()]; ok && now.UnixMilli() < until {
+			rs[i].Level, rs[i].SnoozedUntil = quiet, time.UnixMilli(until)
+		}
+	}
+	sort.SliceStable(rs, func(i, j int) bool {
+		a, b := rs[i], rs[j]
+		if la, lb := levelRank(a.Level), levelRank(b.Level); la != lb {
+			return la < lb
+		}
+		if a.Level == act || a.Level == turn {
+			return a.Since.Before(b.Since)
+		}
+		return a.Since.After(b.Since)
+	})
+}
+
+// world holds where ws reads its state from.
+type world struct {
+	root, sessionsDir, projectsDir, jobsDir, statePath string
+}
+
+// collect gathers every row, with what each wants from the user. GitHub
+// comes from the cache `ws watch` keeps, fetched here when there is none yet
+// or when refresh is set.
+func (w world) collect(now time.Time, refresh bool) ([]row, ghCache, error) {
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return nil, ghCache{}, err
+	}
+	// The slowest parts, since they start the Claude CLI and gh.
+	jobs := make(chan []job, 1)
+	go func() { jobs <- blockedJobs() }()
+	gh := make(chan ghCache, 1)
+	go func() {
+		c, ok := loadGitHub()
+		if !ok || refresh {
+			if fresh, err := refreshGitHub(); err != nil {
+				fmt.Fprintf(os.Stderr, "ws: GitHub inbox not updated: %s\n", err)
+			} else {
+				c = fresh
+			}
+		}
+		gh <- c
+	}()
+	sessions, hs := liveSessions(w.sessionsDir), holders(w.root)
+	c := <-gh
+	rs := rows(w.root, sessions, <-jobs, hs, c.Items, st, now)
+	for i := range rs {
+		w.fillMove(&rs[i])
+	}
+	return rs, c, nil
+}
+
+// collectFast is collect without background jobs and moves, for completion
+// and for the watcher, which run often.
+func (w world) collectFast(now time.Time) ([]row, error) {
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return nil, err
+	}
+	c, _ := loadGitHub()
+	return rows(w.root, liveSessions(w.sessionsDir), nil, holders(w.root), c.Items, st, now), nil
+}
+
+func (w world) fillMove(r *row) {
+	switch r.Kind {
+	case "session":
+		r.Move = moveText(lastMessages(transcriptPath(w.projectsDir, r.SessionID), 512<<10), r.State)
+	case "job":
+		r.Move = jobNeeds(w.jobsDir, r.JobID)
+	}
+	if r.Move == "" {
+		r.Move = r.Next
+	}
+	if r.Move == "" {
+		r.Move = r.Task
+	}
+}
+
+// findSession returns the session or background job row with this name,
+// workspace or session name.
+func (w world) findSession(name string) (row, error) {
+	rs, _, err := w.collect(time.Now(), false)
+	if err != nil {
+		return row{}, err
+	}
+	var found []row
+	for _, r := range rs {
+		if r.SessionID != "" && (r.Name() == name || r.Workspace == name || r.Session == name) {
+			found = append(found, r)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return row{}, fmt.Errorf("no session named %q (see `ws`)", name)
+	case 1:
+		return found[0], nil
+	}
+	var names []string
+	for _, r := range found {
+		names = append(names, r.Session)
+	}
+	return row{}, fmt.Errorf("%q has %d sessions (%s); give the session name", name, len(found), strings.Join(names, ", "))
 }
 
 // workspaceOf returns the workspace name that path is inside, or "".
@@ -781,114 +1220,6 @@ func lastTouched(dir string) time.Time {
 		}
 	}
 	return last
-}
-
-// printTable writes the rows as a table. By default it shows only what is
-// needed to pick the next thing to do, drops empty columns, and shortens TASK
-// and NEXT to fit width (0: no limit). Wide shows every column in full.
-func printTable(out io.Writer, rs []row, wide bool, width int, now time.Time) {
-	var table [][]string
-	if wide {
-		table = append(table, []string{"STATE", "WORKSPACE", "SESSION", "SANDBOX", "WINDOW", "LAST", "TASK", "NEXT", "BRANCH"})
-	} else {
-		table = append(table, []string{"STATE", "NAME", "WINDOW", "LAST", "TASK", "NEXT"})
-	}
-	for _, r := range rs {
-		window := ""
-		if r.Sandbox != "" {
-			window = "no"
-			if r.Attached {
-				window = "yes"
-			}
-		}
-		last := ago(now.Sub(r.Last))
-		if wide {
-			table = append(table, []string{r.State, r.Workspace, r.Session, r.Sandbox, window, last, r.Task, r.Next, r.Branches})
-			continue
-		}
-		// The name the other commands take: the sandbox's if one runs.
-		name := r.Workspace
-		if r.Sandbox != "" {
-			name = r.Sandbox
-		}
-		task := r.Task
-		if task == "" {
-			task = r.Session
-		}
-		table = append(table, []string{r.State, name, window, last, task, r.Next})
-	}
-	if !wide {
-		table = dropEmpty(table)
-		fit(table, width, "TASK", "NEXT")
-	}
-
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	for _, cells := range table {
-		fmt.Fprintln(w, strings.Join(cells, "\t"))
-	}
-	w.Flush()
-}
-
-// dropEmpty removes the columns that are empty in every row below the header.
-func dropEmpty(table [][]string) [][]string {
-	var keep []int
-	for c := range table[0] {
-		for _, cells := range table[1:] {
-			if cells[c] != "" {
-				keep = append(keep, c)
-				break
-			}
-		}
-	}
-	for i, cells := range table {
-		var kept []string
-		for _, c := range keep {
-			kept = append(kept, cells[c])
-		}
-		table[i] = kept
-	}
-	return table
-}
-
-// fit shortens the cells of the flex columns, widest first and to no less
-// than 10 characters, until each line is at most width wide.
-func fit(table [][]string, width int, flex ...string) {
-	if width <= 0 {
-		return
-	}
-	widths := make([]int, len(table[0]))
-	for _, cells := range table {
-		for c, cell := range cells {
-			widths[c] = max(widths[c], len([]rune(cell)))
-		}
-	}
-	total := 2 * (len(widths) - 1) // the gaps
-	for _, w := range widths {
-		total += w
-	}
-	var cols []int
-	for c, name := range table[0] {
-		if slices.Contains(flex, name) {
-			cols = append(cols, c)
-		}
-	}
-	for ; total > width; total-- {
-		widest := -1
-		for _, c := range cols {
-			if widths[c] > 10 && (widest < 0 || widths[c] > widths[widest]) {
-				widest = c
-			}
-		}
-		if widest < 0 {
-			break
-		}
-		widths[widest]--
-	}
-	for _, cells := range table[1:] {
-		for _, c := range cols {
-			cells[c] = short(cells[c], widths[c])
-		}
-	}
 }
 
 // termSize returns the size of the terminal on stdout, or zeros.

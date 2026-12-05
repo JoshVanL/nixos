@@ -9,6 +9,7 @@ final: prev: {
       ./dwm/patches/master-right.patch
       ./dwm/patches/rotatestack.patch
       ./dwm/patches/config.patch
+      ./dwm/patches/ws-ask.patch
     ];
   });
 }

@@ -10,72 +10,115 @@ import (
 	"time"
 )
 
-// watcher turns session state changes into bar text and notifications.
+// watcher turns state changes into bar text and notifications.
 type watcher struct {
 	root   string
 	status map[string]string // session ID to last seen status
-	unseen map[string]bool   // sessions that stopped and have not been looked at since
+	level  map[string]string // row ID to last seen level
+	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
+	warned map[string]bool   // account limits already warned about, by limit and reset
 }
 
-// step takes the current live sessions and the workspace whose window has
-// focus ("" if none), and returns a notification for each session that
+// usageNotes warns once per limit and reset when the live account passes
+// 90%, naming the account with the most room.
+func (w *watcher) usageNotes(accs []account) (notes []string) {
+	for _, acc := range accs {
+		if !acc.Live || acc.Usage == nil {
+			continue
+		}
+		for _, l := range acc.Usage.Limits {
+			// The reset time differs by a fraction of a second on every reading.
+			key := l.Label + " " + l.Resets.Round(time.Minute).String()
+			if l.Percent < 90 || w.warned[key] {
+				continue
+			}
+			w.warned[key] = true
+			note := fmt.Sprintf("Claude %s is at %.0f%% of its %s limit", acc.Name, l.Percent, l.Label)
+			if alt, al, ok := alternative(accs, l.Label); ok {
+				note += fmt.Sprintf("; ws account use %s (%.0f%%)", alt.Name, al.Percent)
+			}
+			notes = append(notes, note)
+		}
+	}
+	return notes
+}
+
+// step takes the current live sessions and the workspace (or, outside the
+// workspaces, directory) whose window has focus ("" if none), and returns a notification for each session that
 // stopped working out of sight.
-//
-// A session stays "unseen" until it works again, exits, or its workspace
-// window gets focus. Sessions outside a cdgo-sandbox have no known window.
-// ponytail: those are cleared by the first two only.
 func (w *watcher) step(sessions []session, focused string) (notes []string) {
 	status := map[string]string{}
 	for _, s := range sessions {
 		status[s.SessionID] = s.Status
 		ws := workspaceOf(w.root, s.Cwd)
-		inFocus := ws != "" && ws == focused
-
-		if s.Status == "busy" || inFocus {
-			delete(w.unseen, s.SessionID)
-		} else if w.status[s.SessionID] == "busy" {
-			w.unseen[s.SessionID] = true
-			name := ws
-			switch {
-			case ws == "" && s.Name != "":
-				name = s.Name
-			case ws == "":
-				name = s.Cwd
-			case s.Name != "" && s.Name != ws:
-				name = ws + " (" + s.Name + ")"
-			}
-			what := "finished"
-			if s.Status == "waiting" {
-				what = "needs input"
-			}
-			notes = append(notes, name+" "+what)
+		where := ws
+		if where == "" {
+			where = filepath.Clean(s.Cwd)
 		}
-	}
-	for id := range w.unseen {
-		if _, ok := status[id]; !ok {
-			delete(w.unseen, id)
+		if s.Status == "busy" || where == focused || w.status[s.SessionID] != "busy" {
+			continue
 		}
+		name := ws
+		switch {
+		case ws == "" && s.Name != "":
+			name = s.Name
+		case ws == "":
+			name = s.Cwd
+		case s.Name != "" && s.Name != ws:
+			name = ws + " (" + s.Name + ")"
+		}
+		what := "finished"
+		if s.Status == "waiting" {
+			what = "needs input"
+		}
+		notes = append(notes, name+" "+what)
 	}
 	w.status = status
 	return notes
 }
 
-// bar is the text for the dwm bar: what needs attention, then the time.
-func (w *watcher) bar(now time.Time) string {
-	var waiting, done int
-	for id := range w.unseen {
-		if w.status[id] == "waiting" {
-			waiting++
-		} else {
-			done++
+// cold returns a notification for each row that has waited on the user long
+// enough to move from YOUR TURN to NEEDS YOU NOW since the last call.
+func (w *watcher) cold(rs []row, now time.Time) (notes []string) {
+	level := map[string]string{}
+	for _, r := range rs {
+		id := r.SessionID
+		if id == "" {
+			id = r.Kind + ":" + r.Name()
+		}
+		level[id] = r.Level
+		if w.level[id] == turn && r.Level == act {
+			notes = append(notes, fmt.Sprintf("Going cold: %s has waited %s", r.Name(), ago(now.Sub(r.Since))))
 		}
 	}
-	var parts []string
-	if waiting > 0 {
-		parts = append(parts, fmt.Sprintf("%d waiting", waiting))
+	w.level = level
+	return notes
+}
+
+// newPRs returns a notification for each GitHub item not seen before. The
+// first fetch only records what is there, so a restart does not flood.
+func (w *watcher) newPRs(items []ghItem) (notes []string) {
+	first := w.prs == nil
+	seen := map[string]bool{}
+	for _, it := range items {
+		key := it.URL + " " + it.State
+		seen[key] = true
+		if !first && !w.prs[key] {
+			notes = append(notes, it.PR+": "+it.Reason)
+		}
 	}
-	if done > 0 {
-		parts = append(parts, fmt.Sprintf("%d done", done))
+	w.prs = seen
+	return notes
+}
+
+// bar is the text for the dwm bar: what needs the user, then the time.
+func bar(c map[string]int, now time.Time) string {
+	var parts []string
+	if c[act] > 0 {
+		parts = append(parts, fmt.Sprintf("%d need you", c[act]))
+	}
+	if c[turn] > 0 {
+		parts = append(parts, fmt.Sprintf("%d your turn", c[turn]))
 	}
 	date := fmt.Sprintf("%s %d/%.2d/%.2d %.2d:%.2d",
 		now.Weekday(), now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute())
@@ -85,15 +128,80 @@ func (w *watcher) bar(now time.Time) string {
 	return strings.Join(parts, " · ") + " | " + date
 }
 
-func watch(root, sessionsDir string) {
-	w := &watcher{root: root, status: map[string]string{}, unseen: map[string]bool{}}
+func watch(w world, home string) {
+	wt := &watcher{root: w.root, status: map[string]string{}, level: map[string]string{}, warned: map[string]bool{}}
+	accs := accounts{home: home, whois: tokenOwner}
+	var usageAt time.Time
+	var usageText string
+	var jobs []job
+	var jobsAt, ghAt, briefAt time.Time
+	briefKey, briefing := "", make(chan struct{}, 1)
 	last := ""
 	for {
-		for _, note := range w.step(liveSessions(sessionsDir), focusedWorkspace()) {
+		now := time.Now()
+		// Listing background sessions starts the Claude CLI; once a minute.
+		if now.Sub(jobsAt) > time.Minute {
+			jobs, jobsAt = blockedJobs(), now
+		}
+		var notes []string
+		// The live account's usage, every 5 minutes: shown in the bar from
+		// 75% of any limit.
+		if now.Sub(usageAt) > 5*time.Minute {
+			usageAt, usageText = now, ""
+			list := accs.list(5 * time.Minute)
+			notes = append(notes, wt.usageNotes(list)...)
+			for _, acc := range list {
+				if top, ok := acc.Usage.highest(); acc.Live && ok && top.Percent >= 75 {
+					usageText = fmt.Sprintf("%s %.0f%%", top.Label, top.Percent)
+				}
+			}
+		}
+		// Slow, so not in this loop: the bar's clock must keep moving.
+		if now.Sub(ghAt) > 5*time.Minute {
+			ghAt = now
+			go func() {
+				if _, err := refreshGitHub(); err != nil {
+					fmt.Fprintf(os.Stderr, "GitHub inbox not updated: %s\n", err)
+				}
+			}()
+		}
+		st, err := loadState(w.statePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", err)
+		}
+		gh, ok := loadGitHub()
+		if ok {
+			notes = append(notes, wt.newPRs(gh.Items)...)
+		}
+		sessions := liveSessions(w.sessionsDir)
+		rs := rows(w.root, sessions, jobs, holders(w.root), gh.Items, st, now)
+
+		// Keep the control Claude's suggestion current: when what needs the
+		// user changes, at most every 15 minutes, on the cheaper model.
+		if key := attentionKey(rs); key != "" && key != briefKey && now.Sub(briefAt) > 15*time.Minute {
+			select {
+			case briefing <- struct{}{}:
+				briefKey, briefAt = key, now
+				go func() {
+					defer func() { <-briefing }()
+					if _, err := brief(home, key, []string{"--model", "sonnet"}, nil); err != nil {
+						fmt.Fprintf(os.Stderr, "brief: %s\n", err)
+					}
+				}()
+			default: // one is already running
+			}
+		}
+
+		notes = append(notes, wt.step(sessions, focusedWorkspace())...)
+		for _, note := range append(notes, wt.cold(rs, now)...) {
 			// Best effort: a missing notification daemon must not stop the bar.
 			_ = exec.Command("notify-send", "--app-name=ws", note).Run()
 		}
-		if text := w.bar(time.Now()); text != last {
+		text := bar(counts(rs), now)
+		if usageText != "" {
+			text = usageText + " · " + text
+		}
+		if text != last {
 			// A failure (X restarting, say) is retried on the next round rather
 			// than ending the service, which nothing would restart.
 			if err := exec.Command("xprop", "-root", "-set", "WM_NAME", text).Run(); err != nil {
@@ -121,7 +229,7 @@ func focusedWorkspace() string {
 	if err != nil {
 		return ""
 	}
-	files, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "ws", "*.window"))
+	files, _ := filepath.Glob(filepath.Join(runDir(), "*.window"))
 	focused := ""
 	for _, f := range files {
 		b, err := os.ReadFile(f)

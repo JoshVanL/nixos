@@ -1,0 +1,283 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+)
+
+// Levels: how much a row needs the user.
+const (
+	act     = "act"     // NEEDS YOU NOW
+	turn    = "turn"    // YOUR TURN
+	working = "working" // WORKING
+	quiet   = "quiet"   // QUIET
+)
+
+// How long a row may wait on the user before it needs them now. GitHub gets
+// longer so that a batch of review requests does not turn everything red.
+const (
+	sessionCold = time.Hour
+	githubCold  = 24 * time.Hour
+)
+
+var groups = []struct {
+	level, title, summary, colour string
+}{
+	{act, "NEEDS YOU NOW", "need you now", red},
+	{turn, "YOUR TURN", "your turn", yellow},
+	{working, "WORKING", "working", green},
+	{quiet, "QUIET", "quiet", dim},
+}
+
+const (
+	red    = "\033[31m"
+	yellow = "\033[33m"
+	green  = "\033[32m"
+	dim    = "\033[2m"
+	bold   = "\033[1m"
+	reset  = "\033[0m"
+)
+
+func levelOf(r row, now time.Time) string {
+	waited := now.Sub(r.Since)
+	switch r.State {
+	case "waiting", "blocked":
+		return act
+	case "idle", "idle+shell":
+		if waited > sessionCold {
+			return act
+		}
+		return turn
+	case "busy":
+		return working
+	case "review", "reply", "ci-fail", "re-review":
+		if waited > githubCold {
+			return act
+		}
+		return turn
+	}
+	return quiet
+}
+
+func levelRank(level string) int {
+	for i, g := range groups {
+		if g.level == level {
+			return i
+		}
+	}
+	return len(groups)
+}
+
+// counts returns the number of rows at each level.
+func counts(rs []row) map[string]int {
+	c := map[string]int{}
+	for _, r := range rs {
+		c[r.Level]++
+	}
+	return c
+}
+
+// agoText is a duration as "3m ago", or "just now".
+func agoText(d time.Duration) string {
+	if a := ago(d); a != "now" {
+		return a + " ago"
+	}
+	return "just now"
+}
+
+type screen struct {
+	next    string // the control Claude's latest suggestion
+	account string // the live Claude account's usage
+	wide    bool   // every column, nothing shortened
+	all     bool   // list QUIET rows too
+	width   int    // terminal width to fit, 0 for no limit
+	colour  bool
+	now     time.Time
+}
+
+func (s screen) paint(colour, text string) string {
+	if !s.colour || colour == "" {
+		return text
+	}
+	return colour + text + reset
+}
+
+// summary is the line above the groups, e.g. "2 need you now · 3 your turn".
+func (s screen) summary(c map[string]int) string {
+	var parts []string
+	for _, g := range groups {
+		if c[g.level] > 0 {
+			parts = append(parts, s.paint(g.colour, fmt.Sprintf("%d %s", c[g.level], g.summary)))
+		}
+	}
+	line := strings.Join(parts, " · ")
+	if c[act]+c[turn] == 0 {
+		line = s.paint(bold+green, "Nothing needs you.") + "  " + line
+	}
+	return strings.TrimSpace(line)
+}
+
+// print writes the rows grouped under coloured headings, the groups that need
+// the user first. QUIET rows are only counted unless all is set.
+func (s screen) print(out io.Writer, rs []row, footer []string) {
+	fmt.Fprintln(out, s.summary(counts(rs)))
+	if s.account != "" {
+		fmt.Fprintln(out, s.account)
+	}
+
+	header := []string{"", "STATE", "WAITED", "NAME", "MOVE"}
+	if s.wide {
+		header = []string{"", "STATE", "WAITED", "NAME", "WORKSPACE", "SESSION", "WINDOW", "BRANCH", "TASK", "MOVE"}
+	}
+	cells := func(r row) []string {
+		c := []string{"●", r.State, ago(s.now.Sub(r.Since)), r.Name()}
+		if s.wide {
+			window := ""
+			if r.Sandbox != "" {
+				window = map[bool]string{true: "yes", false: "no"}[r.Attached]
+			}
+			c = append(c, r.Workspace, r.Session, window, r.Branches, r.Task)
+		}
+		return append(c, r.Move)
+	}
+
+	// Column widths are shared by all groups, so the columns line up.
+	var shown []row
+	for _, r := range rs {
+		if r.Level != quiet || s.all {
+			shown = append(shown, r)
+		}
+	}
+	widths := make([]int, len(header))
+	for _, r := range shown {
+		for i, c := range cells(r) {
+			widths[i] = max(widths[i], len([]rune(c)))
+		}
+	}
+	if s.wide {
+		for i, h := range header {
+			widths[i] = max(widths[i], len(h))
+		}
+	}
+	last := len(widths) - 1
+	if s.width > 0 {
+		used := 0
+		for _, w := range widths[:last] {
+			used += w + 2
+		}
+		widths[last] = max(10, s.width-used)
+	}
+
+	for _, g := range groups {
+		var in []row
+		for _, r := range shown {
+			if r.Level == g.level {
+				in = append(in, r)
+			}
+		}
+		if len(in) == 0 {
+			continue
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, s.paint(bold+g.colour, g.title))
+		if s.wide {
+			fmt.Fprintln(out, s.paint(dim, s.line(header, widths)))
+		}
+		for _, r := range in {
+			c := cells(r)
+			c[last] = short(c[last], widths[last])
+			text := s.line(c, widths)
+			// The dot carries the group's colour; NEEDS YOU NOW rows are bold.
+			dot := s.paint(g.colour, "●")
+			rest := strings.TrimPrefix(text, "●")
+			switch g.level {
+			case act:
+				rest = s.paint(bold, rest)
+			case quiet:
+				rest = s.paint(dim, rest)
+			}
+			fmt.Fprintln(out, dot+rest)
+		}
+	}
+
+	if s.next != "" || len(footer) > 0 {
+		fmt.Fprintln(out)
+	}
+	if s.next != "" {
+		next := s.next
+		if s.width > 0 {
+			next = short(next, s.width)
+		}
+		fmt.Fprintln(out, s.paint(bold, next))
+	}
+	if len(footer) > 0 {
+		for _, f := range footer {
+			fmt.Fprintln(out, s.paint(dim, f))
+		}
+	}
+}
+
+// line pads cells to their column widths. Padding is counted in runes, so
+// that colour codes, added afterwards, never shift a column.
+func (s screen) line(cells []string, widths []int) string {
+	var b strings.Builder
+	for i, c := range cells {
+		if i == len(cells)-1 {
+			b.WriteString(c)
+			break
+		}
+		pad := widths[i] - len([]rune(c))
+		if i == 2 { // WAITED reads best right-aligned
+			b.WriteString(strings.Repeat(" ", pad) + c)
+		} else {
+			b.WriteString(c + strings.Repeat(" ", pad))
+		}
+		b.WriteString("  ")
+	}
+	return strings.TrimRight(b.String(), " ")
+}
+
+// jsonRow is a row as `ws --json` prints it, for the control Claude.
+type jsonRow struct {
+	Level        string `json:"level"`
+	Kind         string `json:"kind"`
+	State        string `json:"state"`
+	Since        string `json:"since"`
+	Waited       string `json:"waited"`
+	Name         string `json:"name"`
+	Workspace    string `json:"workspace,omitempty"`
+	Sandbox      string `json:"sandbox,omitempty"`
+	Attached     bool   `json:"attached,omitempty"`
+	Session      string `json:"session,omitempty"`
+	Task         string `json:"task,omitempty"`
+	Next         string `json:"next,omitempty"`
+	YourMove     string `json:"your_move,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	URL          string `json:"url,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	SnoozedUntil string `json:"snoozed_until,omitempty"`
+}
+
+func writeJSON(out io.Writer, rs []row, now time.Time) error {
+	js := make([]jsonRow, 0, len(rs))
+	for _, r := range rs {
+		j := jsonRow{
+			Level: r.Level, Kind: r.Kind, State: r.State,
+			Since: r.Since.Format(time.RFC3339), Waited: ago(now.Sub(r.Since)),
+			Name: r.Name(), Workspace: r.Workspace, Sandbox: r.Sandbox, Attached: r.Attached,
+			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
+			URL: r.URL, Title: r.Title, Reason: r.Reason,
+		}
+		if !r.SnoozedUntil.IsZero() {
+			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)
+		}
+		js = append(js, j)
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(js)
+}

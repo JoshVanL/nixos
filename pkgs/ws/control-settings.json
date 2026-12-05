@@ -1,0 +1,33 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ws)",
+      "Bash(ws -w)",
+      "Bash(ws -a)",
+      "Bash(ws --json)",
+      "Bash(ws --json *)",
+      "Bash(ws log *)",
+      "Bash(ws peek *)",
+      "Bash(gh pr view *)",
+      "Read(~/sandbox/workspace/**)",
+      "Bash(ws account)",
+      "Bash(ws account --json)"
+    ],
+    "ask": [
+      "Bash(ws send *)",
+      "Bash(ws start *)",
+      "Bash(ws prep *)",
+      "Bash(ws done *)",
+      "Bash(ws undone *)",
+      "Bash(ws snooze *)",
+      "Bash(ws kill *)",
+      "Bash(ws account use *)",
+      "Bash(ws account save *)",
+      "Bash(ws next *)"
+    ],
+    "deny": [
+      "Edit(~/sandbox/workspace/**)",
+      "Bash(ws account add *)"
+    ]
+  }
+}

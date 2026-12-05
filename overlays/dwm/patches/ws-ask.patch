@@ -1,0 +1,18 @@
+--- a/config.def.h
++++ b/config.def.h
+@@ -60,12 +60,15 @@
+ static const char *dmenucmd[] = { "rofi", "-show", "drun", NULL };
+ static const char *termcmd[]  = { "alacritty", NULL };
+ static const char *firefoxcmd[]  = { "firefox", NULL };
++/* The ws control Claude, in a new terminal. */
++static const char *askcmd[]  = { "alacritty", "-e", "ws", "ask", NULL };
+ 
+ static const Key keys[] = {
+ 	/* modifier                     key        function        argument */
+ 	{ MODKEY,                       XK_d,      spawn,          {.v = dmenucmd } },
+ 	{ MODKEY,                       XK_Return, spawn,          {.v = termcmd } },
+ 	{ MODKEY|ShiftMask,             XK_f,      spawn,          {.v = firefoxcmd } },
++	{ MODKEY,                       XK_a,      spawn,          {.v = askcmd } },
+ 	{ MODKEY,                       XK_b,      togglebar,      {0} },
+ 	{ MODKEY,                       XK_l,      focusstack,     {.i = -1 } },
+ 	{ MODKEY,                       XK_h,      focusstack,     {.i = +1 } },
