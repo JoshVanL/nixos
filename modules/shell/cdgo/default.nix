@@ -74,10 +74,13 @@ in {
     ];
 
     home-manager.users.${config.me.username} = {
-      home.packages = [ cdgoSH pkgs.cdpr ] ++ (optionals cfg.sandbox.enable [ cdgoSandboxSH claudeDSH ]);
+      home.packages = [ cdgoSH pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ cdgoSandboxSH claudeDSH ]);
 
       programs.zsh.initContent = ''
         cdgo() { cd "$(__cdgo "$@")" || return; }
+        # `ws send` takes free text, which zsh would otherwise glob: "(...)",
+        # "?" and "*" in a message fail with "no matches" or similar.
+        alias ws='noglob ws'
         # A file rather than $(...), which would swallow --help and the
         # interactive shell of --sandbox.
         cdpr() {
@@ -92,7 +95,9 @@ in {
         cdgo-sandbox() {
           local dir
           dir="$(__cdgo "$@")" || return
-          __cdgo_sandbox "$dir"
+          # Runs __cdgo_sandbox under tmux, so that closing the window leaves
+          # the sandbox running. `ws` lists, reopens and stops them.
+          ws sandbox "$dir"
         }
         if [ -n "''${CDGO_SANDBOX:-}" ]; then
           PROMPT="[sandbox:$(basename "$CDGO_WORKSPACE")] $PROMPT"

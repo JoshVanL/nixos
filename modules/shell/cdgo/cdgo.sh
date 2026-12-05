@@ -1,9 +1,18 @@
+# The repo groups as JSON, for completion in other tools such as `ws start`.
+if [ "${1:-}" = "--groups" ]; then
+  cat "$CDGO_GROUPS_FILE"
+  exit 0
+fi
+
 if [ -z "${1:-}" ]; then
   name=$(head -c 6 /dev/urandom | basenc --base32hex | tr '[:upper:]' '[:lower:]' | tr -d '=')
 else
   name="$1"
   shift
 fi
+case "$name" in
+  -*) echo ">> Error: unknown option: $name" >&2; exit 1 ;;
+esac
 
 dir="$HOME/sandbox/workspace/$name"
 echo ">> mkdir -p $dir" >&2

@@ -169,6 +169,10 @@ echo ">> Entering sandbox for: $dir" >&2
 # only exists in the sandbox's private /run/user if podman ran this session.
 # shellcheck disable=SC2016
 exec bwrap "${args[@]}" -- /run/current-system/sw/bin/bash -c '
+  # `ws start` runs a command (Claude on a prompt) before the usual shell.
+  if [ -n "${CDGO_SANDBOX_CMD:-}" ]; then
+    /run/current-system/sw/bin/zsh -lic "$CDGO_SANDBOX_CMD"
+  fi
   /run/current-system/sw/bin/zsh -l
   rc=$?
   if [ -d "$XDG_RUNTIME_DIR/libpod" ]; then

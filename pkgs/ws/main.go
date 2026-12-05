@@ -1,0 +1,924 @@
+// ws shows what every cdgo workspace and Claude Code session is doing, so
+// that sessions waiting for input and half-finished tasks are not forgotten.
+//
+// It runs on the host: from inside a cdgo sandbox the other sandboxes' PID
+// namespaces and the tmux server holding them are invisible.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+	"unsafe"
+
+	"github.com/spf13/cobra"
+)
+
+const recent = 14 * 24 * time.Hour
+
+func main() {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fatal(err)
+	}
+	root := filepath.Join(home, "sandbox", "workspace")
+	sessionsDir := filepath.Join(home, ".claude", "sessions")
+	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
+
+	cmd := &cobra.Command{
+		Use:   "ws",
+		Short: "Show what every cdgo workspace and Claude Code session is doing",
+		Long: `List live Claude Code sessions and recently touched workspaces, with what
+needs you first.`,
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRunE: func(c *cobra.Command, _ []string) error {
+			// note only writes this workspace's HANDOVER.md, which the sandbox
+			// shares. Completion must not fail noisily either.
+			if os.Getenv("CDGO_SANDBOX") == "" || c.Name() == "note" ||
+				strings.HasPrefix(c.Name(), "__complete") || c.Name() == "completion" || c.Name() == "help" {
+				return nil
+			}
+			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws note`)")
+		},
+		RunE: func(c *cobra.Command, _ []string) error {
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			// The slowest part, since it starts the Claude CLI.
+			jobs := make(chan []job, 1)
+			go func() { jobs <- blockedJobs() }()
+			sessions, hs := liveSessions(sessionsDir), holders(root)
+
+			wide, _ := c.Flags().GetBool("wide")
+			width := 0
+			if !wide {
+				width, _ = termSize()
+			}
+			now := time.Now()
+			printTable(os.Stdout, rows(root, sessions, <-jobs, hs, st, now), wide, width, now)
+			return nil
+		},
+	}
+	cmd.Flags().BoolP("wide", "w", false, "show every column, without shortening")
+
+	workspaceNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		var names []string
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			if e.IsDir() && len(args) == 0 {
+				names = append(names, e.Name())
+			}
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
+	}
+	holderNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		var names []string
+		if len(args) == 0 {
+			for _, h := range holders(root) {
+				names = append(names, h.Name)
+			}
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	done := &cobra.Command{
+		Use:   "done <workspace>...",
+		Short: "Hide finished workspaces, and the blocked sessions in them so far",
+		Long: `Hide finished workspaces from the list. A directory outside the workspaces
+can be given as a path. Blocked background sessions there are hidden too, but
+not ones that block later, and live sessions always show.`,
+		Args: cobra.MinimumNArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			st, _ := loadState(statePath)
+			var names []string
+			entries, _ := os.ReadDir(root)
+			for _, e := range entries {
+				if _, parked := st.Parked[e.Name()]; e.IsDir() && !parked && !slices.Contains(args, e.Name()) {
+					names = append(names, e.Name())
+				}
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(_ *cobra.Command, args []string) error {
+			// Check every name first, so a typo changes nothing.
+			keys := make([]string, len(args))
+			var jobs []job
+			loaded := false
+			for i, name := range args {
+				keys[i] = parkKey(root, name)
+				if exists(root, keys[i]) {
+					continue
+				}
+				// A blocked session's directory may since have been deleted.
+				if !loaded {
+					jobs, loaded = blockedJobs(), true
+				}
+				if !slices.ContainsFunc(jobs, func(j job) bool { return jobKey(root, j) == keys[i] }) {
+					return fmt.Errorf("no such workspace: %s", name)
+				}
+			}
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			now := time.Now().UnixMilli()
+			for _, k := range keys {
+				st.Parked[k] = now
+			}
+			return st.save(statePath)
+		},
+	}
+
+	undone := &cobra.Command{
+		Use:   "undone <workspace>...",
+		Short: "Show hidden workspaces again",
+		Args:  cobra.MinimumNArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			st, _ := loadState(statePath)
+			var names []string
+			for k := range st.Parked {
+				if !slices.Contains(args, k) {
+					names = append(names, k)
+				}
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(_ *cobra.Command, args []string) error {
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			keys := make([]string, len(args))
+			for i, name := range args {
+				keys[i] = parkKey(root, name)
+				if _, ok := st.Parked[keys[i]]; !ok {
+					return fmt.Errorf("not hidden: %s", name)
+				}
+			}
+			for _, k := range keys {
+				delete(st.Parked, k)
+			}
+			return st.save(statePath)
+		},
+	}
+
+	startCmd := &cobra.Command{
+		Use:   "start <workspace> [repo|group ...] [-- claude options]",
+		Short: "Start a sandbox with no window, cloning repos as cdgo does",
+		Long: `Create or reuse a workspace the way cdgo does, cloning the given repos and
+repo groups that are not there yet, then start a sandbox in it with no window.
+
+Claude starts in it when given --prompt or options after "--", which are
+passed to claude as they are:
+
+  ws start my-task daprgo -p "fix the flaky test" -- --model opus --effort high`,
+		Args: func(c *cobra.Command, args []string) error {
+			if len(args) == 0 || c.ArgsLenAtDash() == 0 {
+				return fmt.Errorf("requires a workspace name")
+			}
+			return nil
+		},
+		ValidArgsFunction: func(c *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			// After "--" come claude's options. Cobra adds a "--" of its own
+			// when completing, so look for one the user typed.
+			if i := slices.Index(os.Args, "--"); i >= 0 && i < len(os.Args)-1 {
+				return nil, cobra.ShellCompDirectiveDefault
+			}
+			if len(args) == 0 {
+				return workspaceNames(c, args, toComplete)
+			}
+			return groupCompletions(args[1:]), cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(c *cobra.Command, args []string) error {
+			var claudeArgs []string
+			if n := c.ArgsLenAtDash(); n >= 0 {
+				args, claudeArgs = args[:n], args[n:]
+			}
+			cdgo := exec.Command("__cdgo", args...)
+			cdgo.Stderr = os.Stderr
+			out, err := cdgo.Output()
+			if err != nil {
+				return fmt.Errorf("cdgo failed: %w", err)
+			}
+			dir := strings.TrimSpace(string(out))
+
+			command := ""
+			if prompt, _ := c.Flags().GetString("prompt"); prompt != "" || len(claudeArgs) > 0 {
+				words := []string{"claude"}
+				if skip, _ := c.Flags().GetBool("skip-permissions"); skip {
+					words[0] = "claude-d"
+				}
+				for _, a := range claudeArgs {
+					words = append(words, shellQuote(a))
+				}
+				// "--" so that an option taking several values, such as
+				// --add-dir, does not take the prompt as one of them.
+				if prompt != "" {
+					words = append(words, "--", shellQuote(prompt))
+				}
+				command = strings.Join(words, " ")
+			}
+			name, err := start(root, dir, command)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("started %s; `ws open %s` to see it\n", name, name)
+			return nil
+		},
+	}
+	startCmd.Flags().StringP("prompt", "p", "", "start Claude in the sandbox on this prompt")
+	startCmd.Flags().BoolP("skip-permissions", "d", false, "run Claude as claude-d, which never asks for permission")
+
+	cmd.AddCommand(
+		&cobra.Command{
+			Use:               "note <next step>",
+			Short:             `Set the "Next:" line of this workspace's HANDOVER.md`,
+			Args:              cobra.MinimumNArgs(1),
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE: func(_ *cobra.Command, args []string) error {
+				dir, err := currentWorkspace(root)
+				if err != nil {
+					return err
+				}
+				return setNext(filepath.Join(dir, "HANDOVER.md"), filepath.Base(dir), strings.Join(args, " "))
+			},
+		},
+		done,
+		undone,
+		startCmd,
+		&cobra.Command{
+			Use:               "open <name>",
+			Short:             "Show a running sandbox in this terminal; Ctrl+\\ or closing the window leaves it running",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				h, err := findHolder(root, args[0])
+				if err != nil {
+					return err
+				}
+				return attach(h)
+			},
+		},
+		&cobra.Command{
+			Use:               "peek <name>",
+			Short:             "Print what a running sandbox's terminal shows now",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				if _, err := findHolder(root, args[0]); err != nil {
+					return err
+				}
+				return peek(args[0])
+			},
+		},
+		&cobra.Command{
+			Use:               "send <name> <message>",
+			Short:             "Type a message into the idle Claude session of a running sandbox",
+			Args:              cobra.MinimumNArgs(2),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				return send(root, sessionsDir, home, args[0], strings.Join(args[1:], " "))
+			},
+		},
+		&cobra.Command{
+			Use:               "kill <name>",
+			Short:             "Stop a running sandbox and everything in it",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				if _, err := findHolder(root, args[0]); err != nil {
+					return err
+				}
+				return tmux("kill-session", "-t", "="+args[0]).Run()
+			},
+		},
+		&cobra.Command{
+			Use:   "watch",
+			Short: "Keep the dwm bar and desktop notifications up to date",
+			Args:  cobra.NoArgs,
+			Run:   func(*cobra.Command, []string) { watch(root, sessionsDir) },
+		},
+		&cobra.Command{
+			// Called by the cdgo-sandbox shell function.
+			Use:    "sandbox <workspace dir>",
+			Hidden: true,
+			Args:   cobra.ExactArgs(1),
+			RunE:   func(_ *cobra.Command, args []string) error { return open(root, args[0]) },
+		},
+	)
+
+	if err := cmd.Execute(); err != nil {
+		fatal(err)
+	}
+}
+
+// groupCompletions offers cdgo's repo groups, then the repos in them, leaving
+// out those already given, directly or through a group.
+func groupCompletions(given []string) []string {
+	out, _ := exec.Command("__cdgo", "--groups").Output()
+	var groups map[string][]string
+	if json.Unmarshal(out, &groups) != nil {
+		return nil
+	}
+	names := slices.Sorted(maps.Keys(groups))
+	var comps []string
+	for _, g := range names {
+		if !slices.Contains(given, g) {
+			comps = append(comps, fmt.Sprintf("%s\tgroup of %d repos", g, len(groups[g])))
+		}
+	}
+	seen := map[string]bool{}
+	for _, g := range given {
+		for _, r := range groups[g] {
+			seen[r] = true
+		}
+	}
+	for _, g := range names {
+		for _, r := range groups[g] {
+			if !seen[r] && !slices.Contains(given, r) {
+				seen[r] = true
+				comps = append(comps, r+"\trepo")
+			}
+		}
+	}
+	return comps
+}
+
+func fatal(err error) {
+	fmt.Fprintf(os.Stderr, "error: %s\n", err)
+	os.Exit(1)
+}
+
+// session is the subset of ~/.claude/sessions/<pid>.json that ws uses.
+//
+// ponytail: these files are Claude Code's own state, not a documented
+// interface. If the format changes, write the same fields from hooks instead.
+type session struct {
+	PID       int    `json:"pid"`
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Name      string `json:"name"`
+	Status    string `json:"status"` // idle, busy, waiting, or shell: idle with a background shell running
+	PidDomain string `json:"pidDomain"`
+	ProcStart string `json:"procStart"`
+	StartedAt int64  `json:"startedAt"` // unix milliseconds
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+var nsRE = regexp.MustCompile(`pid:\[\d+\]$`)
+
+// alive reports whether the session's process can still exist. Claude Code
+// leaves the file behind when a sandbox is killed or the machine reboots.
+//
+// A session in this PID namespace is checked exactly, by PID and start time.
+// One in a sandbox needs its namespace to still have processes. Namespace IDs
+// are reused once free, so the namespace must also be older than the session:
+// nsStart holds the start of the oldest process in each one, in unix ms. One
+// second of slack covers rounding between the two clocks.
+// ponytail: a session that crashed inside a sandbox which is still open
+// lingers until the sandbox closes.
+func alive(s session, ownNS string, nsStart map[string]int64, procStart func(pid int) string) bool {
+	ns := nsRE.FindString(s.PidDomain)
+	if ns == ownNS {
+		return s.ProcStart != "" && procStart(s.PID) == s.ProcStart
+	}
+	start, ok := nsStart[ns]
+	return ok && s.StartedAt >= start-1000
+}
+
+func liveSessions(dir string) []session {
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
+
+	var bootMS int64
+	if b, err := os.ReadFile("/proc/uptime"); err == nil {
+		up, _ := strconv.ParseFloat(strings.Fields(string(b))[0], 64)
+		bootMS = time.Now().UnixMilli() - int64(up*1000)
+	}
+	nsStart := map[string]int64{}
+	links, _ := filepath.Glob("/proc/[0-9]*/ns/pid")
+	for _, l := range links {
+		ns, err := os.Readlink(l)
+		if err != nil {
+			continue
+		}
+		pid, _ := strconv.Atoi(strings.Split(l, "/")[2])
+		ticks, err := strconv.ParseInt(procStart(pid), 10, 64)
+		if err != nil {
+			continue
+		}
+		// Clock ticks since boot; USER_HZ is 100 on Linux.
+		ms := bootMS + ticks*10
+		if old, ok := nsStart[ns]; !ok || ms < old {
+			nsStart[ns] = ms
+		}
+	}
+
+	var out []session
+	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var s session
+		if json.Unmarshal(b, &s) != nil {
+			continue
+		}
+		if alive(s, ownNS, nsStart, procStart) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// procStart returns a process's start time in clock ticks since boot, or "".
+// With the PID it identifies a process exactly, since PIDs are reused.
+func procStart(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	// Field 22, counted after the command name, which may contain spaces.
+	f := strings.Fields(string(b)[strings.LastIndexByte(string(b), ')')+1:])
+	if len(f) < 20 {
+		return ""
+	}
+	return f[19]
+}
+
+// job is a background session from `claude agents --json`.
+type job struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	StartedAt int64  `json:"startedAt"`
+}
+
+// blockedJobs returns the background sessions that are stopped waiting for
+// the user. They have no process, so they never show up as a live session.
+func blockedJobs() []job {
+	b, err := exec.Command("claude", "agents", "--json", "--all").Output()
+	if err != nil {
+		return nil
+	}
+	var all, out []job
+	if json.Unmarshal(b, &all) != nil {
+		return nil
+	}
+	for _, j := range all {
+		if j.State == "blocked" {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// state is what the user has dismissed. Parked maps a parkKey to when it was
+// marked done, in unix milliseconds.
+type state struct {
+	Parked map[string]int64 `json:"parked"`
+}
+
+func loadState(path string) (state, error) {
+	st := state{Parked: map[string]int64{}}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, fmt.Errorf("%s: %w", path, err)
+	}
+	if st.Parked == nil {
+		st.Parked = map[string]int64{}
+	}
+	return st, nil
+}
+
+func (st state) save(path string) error {
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o644)
+}
+
+// parkKey turns a name given to done or undone into the key rows() looks up:
+// a workspace name, or an absolute, symlink-free path outside the workspaces.
+func parkKey(root, name string) string {
+	if !filepath.IsAbs(name) && !strings.HasPrefix(name, ".") {
+		return strings.TrimRight(name, "/") // a workspace, perhaps completed as a directory
+	}
+	abs, err := filepath.Abs(name)
+	if err != nil {
+		return name
+	}
+	abs = resolve(abs)
+	if ws := workspaceOf(root, abs); ws != "" {
+		return ws
+	}
+	return abs
+}
+
+// jobKey is the parkKey of a blocked background session's row.
+func jobKey(root string, j job) string {
+	if ws := workspaceOf(root, j.Cwd); ws != "" {
+		return ws
+	}
+	return resolve(filepath.Clean(j.Cwd))
+}
+
+func exists(root, key string) bool {
+	if !filepath.IsAbs(key) {
+		key = filepath.Join(root, key)
+	}
+	_, err := os.Stat(key)
+	return err == nil
+}
+
+type row struct {
+	State     string // waiting, blocked, idle, idle+shell, busy, no-claude, or "-" for no session
+	Workspace string // a workspace name, or a directory outside the workspaces
+	Session   string
+	Sandbox   string // the running sandbox, for open, peek, send and kill
+	Attached  bool   // whether a window shows the sandbox
+	Task      string
+	Next      string
+	Branches  string
+	Last      time.Time
+}
+
+// rank orders rows by how much they need the user.
+func rank(state string) int {
+	switch state {
+	case "waiting":
+		return 0
+	case "blocked":
+		return 1
+	case "idle", "idle+shell":
+		return 2
+	case "busy":
+		return 3
+	case "no-claude":
+		return 4
+	}
+	return 5
+}
+
+func rows(root string, sessions []session, jobs []job, hs []holder, st state, now time.Time) []row {
+	var out []row
+	seen := map[string]bool{}   // workspaces that have a row
+	seenID := map[string]bool{} // session IDs that have a row
+
+	add := func(stateName, cwd, name string, last time.Time, h *holder) {
+		r := row{State: stateName, Workspace: cwd, Session: name, Last: last}
+		if ws := workspaceOf(root, cwd); ws != "" {
+			seen[ws] = true
+			r.Workspace = ws
+			describe(&r, filepath.Join(root, ws))
+		}
+		if r.Session == r.Workspace {
+			r.Session = ""
+		}
+		if h != nil {
+			r.Sandbox, r.Attached = h.Name, h.Attached
+		}
+		out = append(out, r)
+	}
+
+	// A session belongs to the sandbox whose PID namespace it runs in.
+	byNS := map[string]*holder{}
+	for i := range hs {
+		if hs[i].NS != "" {
+			byNS[hs[i].NS] = &hs[i]
+		}
+	}
+	used := map[string]bool{}
+	for _, s := range sessions {
+		seenID[s.SessionID] = true
+		h := byNS[nsRE.FindString(s.PidDomain)]
+		if h != nil {
+			used[h.Name] = true
+		}
+		state := s.Status
+		if state == "shell" {
+			state = "idle+shell"
+		}
+		add(state, s.Cwd, s.Name, time.UnixMilli(s.UpdatedAt), h)
+	}
+	// Sandboxes with only a shell in them.
+	for i, h := range hs {
+		if !used[h.Name] {
+			add("no-claude", h.Dir, "", lastTouched(h.Dir), &hs[i])
+		}
+	}
+	for _, j := range jobs {
+		// Done hides the blocked jobs that existed then, not later ones.
+		if at, ok := st.Parked[jobKey(root, j)]; ok && j.StartedAt < at {
+			continue
+		}
+		if !seenID[j.SessionID] {
+			add("blocked", j.Cwd, j.Name, time.UnixMilli(j.StartedAt), nil)
+		}
+	}
+
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries {
+		if _, parked := st.Parked[e.Name()]; !e.IsDir() || seen[e.Name()] || parked {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		last := lastTouched(dir)
+		if now.Sub(last) > recent {
+			continue
+		}
+		r := row{State: "-", Workspace: e.Name(), Last: last}
+		describe(&r, dir)
+		out = append(out, r)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if a, b := rank(out[i].State), rank(out[j].State); a != b {
+			return a < b
+		}
+		return out[i].Last.After(out[j].Last)
+	})
+	return out
+}
+
+// workspaceOf returns the workspace name that path is inside, or "".
+func workspaceOf(root, path string) string {
+	// Sessions record the path as they saw it: via the ~/sandbox symlink or not.
+	for _, r := range []string{root, resolve(root)} {
+		if rel, err := filepath.Rel(r, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			return strings.Split(rel, string(filepath.Separator))[0]
+		}
+	}
+	return ""
+}
+
+func resolve(path string) string {
+	if p, err := filepath.EvalSymlinks(path); err == nil {
+		return p
+	}
+	return path
+}
+
+func currentWorkspace(root string) (string, error) {
+	dir := os.Getenv("CDGO_WORKSPACE")
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	ws := workspaceOf(root, resolve(dir))
+	if ws == "" {
+		return "", fmt.Errorf("not inside a workspace under %s", root)
+	}
+	return filepath.Join(root, ws), nil
+}
+
+func describe(r *row, dir string) {
+	if b, err := os.ReadFile(filepath.Join(dir, "HANDOVER.md")); err == nil {
+		r.Task, r.Next = parseHandover(string(b))
+	}
+	r.Branches = branches(dir)
+}
+
+// parseHandover reads the task from the first non-empty line and the next
+// step from the first "Next:" line.
+func parseHandover(s string) (task, next string) {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if task == "" && line != "" {
+			task = strings.TrimSpace(strings.TrimLeft(line, "# "))
+			task = strings.TrimPrefix(task, "Handover: ")
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "Next:"); ok && next == "" {
+			next = strings.TrimSpace(rest)
+		}
+	}
+	return task, next
+}
+
+// setNext replaces the first "Next:" line of the HANDOVER.md at path, or
+// adds one after the title. A missing file is created with name as its title.
+func setNext(path, name, next string) error {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		b = []byte("# " + name + "\n")
+	} else if err != nil {
+		return err
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	replaced := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "Next:") {
+			lines[i] = "Next: " + next
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines[:1], append([]string{"", "Next: " + next}, lines[1:]...)...)
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+}
+
+// branches lists the repo clones in a workspace that are off their default
+// branch, as "repo:branch".
+func branches(dir string) string {
+	var out []string
+	heads, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "HEAD"))
+	for _, h := range heads {
+		b, err := os.ReadFile(h)
+		if err != nil {
+			continue
+		}
+		branch, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "ref: refs/heads/")
+		if !ok || branch == "main" || branch == "master" {
+			continue
+		}
+		// Some repos default to a release branch; the clone records which.
+		def, _ := os.ReadFile(filepath.Join(filepath.Dir(h), "refs", "remotes", "origin", "HEAD"))
+		if strings.TrimSpace(string(def)) == "ref: refs/remotes/origin/"+branch {
+			continue
+		}
+		out = append(out, filepath.Base(filepath.Dir(filepath.Dir(h)))+":"+branch)
+	}
+	return strings.Join(out, " ")
+}
+
+// lastTouched is the newest change time of the workspace directory, its
+// HANDOVER.md and the HEAD of each repo clone (which moves on checkout).
+func lastTouched(dir string) time.Time {
+	paths := []string{dir, filepath.Join(dir, "HANDOVER.md")}
+	heads, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "HEAD"))
+	var last time.Time
+	for _, p := range append(paths, heads...) {
+		if fi, err := os.Stat(p); err == nil && fi.ModTime().After(last) {
+			last = fi.ModTime()
+		}
+	}
+	return last
+}
+
+// printTable writes the rows as a table. By default it shows only what is
+// needed to pick the next thing to do, drops empty columns, and shortens TASK
+// and NEXT to fit width (0: no limit). Wide shows every column in full.
+func printTable(out io.Writer, rs []row, wide bool, width int, now time.Time) {
+	var table [][]string
+	if wide {
+		table = append(table, []string{"STATE", "WORKSPACE", "SESSION", "SANDBOX", "WINDOW", "LAST", "TASK", "NEXT", "BRANCH"})
+	} else {
+		table = append(table, []string{"STATE", "NAME", "WINDOW", "LAST", "TASK", "NEXT"})
+	}
+	for _, r := range rs {
+		window := ""
+		if r.Sandbox != "" {
+			window = "no"
+			if r.Attached {
+				window = "yes"
+			}
+		}
+		last := ago(now.Sub(r.Last))
+		if wide {
+			table = append(table, []string{r.State, r.Workspace, r.Session, r.Sandbox, window, last, r.Task, r.Next, r.Branches})
+			continue
+		}
+		// The name the other commands take: the sandbox's if one runs.
+		name := r.Workspace
+		if r.Sandbox != "" {
+			name = r.Sandbox
+		}
+		task := r.Task
+		if task == "" {
+			task = r.Session
+		}
+		table = append(table, []string{r.State, name, window, last, task, r.Next})
+	}
+	if !wide {
+		table = dropEmpty(table)
+		fit(table, width, "TASK", "NEXT")
+	}
+
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for _, cells := range table {
+		fmt.Fprintln(w, strings.Join(cells, "\t"))
+	}
+	w.Flush()
+}
+
+// dropEmpty removes the columns that are empty in every row below the header.
+func dropEmpty(table [][]string) [][]string {
+	var keep []int
+	for c := range table[0] {
+		for _, cells := range table[1:] {
+			if cells[c] != "" {
+				keep = append(keep, c)
+				break
+			}
+		}
+	}
+	for i, cells := range table {
+		var kept []string
+		for _, c := range keep {
+			kept = append(kept, cells[c])
+		}
+		table[i] = kept
+	}
+	return table
+}
+
+// fit shortens the cells of the flex columns, widest first and to no less
+// than 10 characters, until each line is at most width wide.
+func fit(table [][]string, width int, flex ...string) {
+	if width <= 0 {
+		return
+	}
+	widths := make([]int, len(table[0]))
+	for _, cells := range table {
+		for c, cell := range cells {
+			widths[c] = max(widths[c], len([]rune(cell)))
+		}
+	}
+	total := 2 * (len(widths) - 1) // the gaps
+	for _, w := range widths {
+		total += w
+	}
+	var cols []int
+	for c, name := range table[0] {
+		if slices.Contains(flex, name) {
+			cols = append(cols, c)
+		}
+	}
+	for ; total > width; total-- {
+		widest := -1
+		for _, c := range cols {
+			if widths[c] > 10 && (widest < 0 || widths[c] > widths[widest]) {
+				widest = c
+			}
+		}
+		if widest < 0 {
+			break
+		}
+		widths[widest]--
+	}
+	for _, cells := range table[1:] {
+		for _, c := range cols {
+			cells[c] = short(cells[c], widths[c])
+		}
+	}
+}
+
+// termSize returns the size of the terminal on stdout, or zeros.
+func termSize() (cols, rows int) {
+	var ws struct{ Row, Col, X, Y uint16 }
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdout.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws))); errno != 0 {
+		return 0, 0
+	}
+	return int(ws.Col), int(ws.Row)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func short(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+func ago(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}

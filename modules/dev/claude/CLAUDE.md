@@ -12,3 +12,11 @@ How to apply, before any `go test ./tests/integration/...` run:
 2. Export the corresponding env vars for the test run: `DAPR_INTEGRATION_DAPRD_PATH`, `DAPR_INTEGRATION_PLACEMENT_PATH`, `DAPR_INTEGRATION_SENTRY_PATH`, `DAPR_INTEGRATION_OPERATOR_PATH`, `DAPR_INTEGRATION_INJECTOR_PATH`, `DAPR_INTEGRATION_SCHEDULER_PATH`, `DAPR_INTEGRATION_HELMTEMPLATE_PATH`, each pointing at the binary built in step 1.
 3. Only build the subset a test actually needs if the full set is unnecessary, but every binary the test uses must come from the session-unique dir with its env var set.
 4. After code changes, rebuild the affected binaries before re-running tests; the framework will not rebuild them when the env vars are set.
+
+# Workspaces: HANDOVER.md
+
+When the `CDGO_WORKSPACE` environment variable is set, keep `$CDGO_WORKSPACE/HANDOVER.md` current. A dashboard reads it to show what each workspace is for.
+
+- Line 1: `# <the task, in one short line>`.
+- A line starting `Next: ` with the single next step, and who it waits on (e.g. `Next: Josh to post the review on dapr/dapr#1234`).
+- Update the `Next:` line whenever the next step changes, and before you stop to wait for input. Create the file if it is missing. The rest of the file is free-form notes.

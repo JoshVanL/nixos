@@ -211,10 +211,13 @@ in {
           exec = "${pkgs.picom}/bin/picom --backend glx";
           after = afterXrandr;
         };
+        # The bar text. With cdgo, `ws` adds the sessions that need attention.
         xpropdate = mkSystemd {
           type = "simple";
-          desc = "xpropdate: set WM_NAME to current datetime";
-          exec = "${pkgs.xpropdate}/bin/xpropdate";
+          desc = "set WM_NAME to the bar text";
+          exec = if config.me.shell.cdgo.enable
+            then "${pkgs.ws}/bin/ws watch"
+            else "${pkgs.xpropdate}/bin/xpropdate";
           after = afterXrandr;
         };
         dunst = mkSystemd {
