@@ -125,7 +125,8 @@ func bar(c map[string]int, now time.Time) string {
 	if len(parts) == 0 {
 		return date
 	}
-	return strings.Join(parts, " · ") + " | " + date
+	// ASCII only: dwm stops drawing the bar at a character its font lacks.
+	return strings.Join(parts, ", ") + " | " + date
 }
 
 func watch(w world, home string) {
@@ -199,7 +200,7 @@ func watch(w world, home string) {
 		}
 		text := bar(counts(rs), now)
 		if usageText != "" {
-			text = usageText + " · " + text
+			text = usageText + ", " + text
 		}
 		if text != last {
 			// A failure (X restarting, say) is retried on the next round rather

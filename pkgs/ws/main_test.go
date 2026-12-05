@@ -203,7 +203,7 @@ func TestWatcher(t *testing.T) {
 	if got := bar(map[string]int{}, day); got != "Saturday 2026/12/05 14:02" {
 		t.Errorf("got %q", got)
 	}
-	if got := bar(map[string]int{act: 2, turn: 3, working: 4}, day); got != "2 need you · 3 your turn | Saturday 2026/12/05 14:02" {
+	if got := bar(map[string]int{act: 2, turn: 3, working: 4}, day); got != "2 need you, 3 your turn | Saturday 2026/12/05 14:02" {
 		t.Errorf("got %q", got)
 	}
 }
