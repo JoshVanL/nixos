@@ -262,8 +262,9 @@ func vimMode(home string) bool {
 }
 
 // prep checks a pull request out in its workspace with cdpr, then starts a
-// held sandbox there running the skill that drafts what the user owes it.
-func prep(root, pr string, claudeArgs []string) error {
+// held sandbox there running the skill that drafts what the user owes it. It
+// returns the sandbox's name, or that of the one already running there.
+func prep(root, pr string, claudeArgs []string) (string, error) {
 	m := prRE.FindStringSubmatch(pr)
 	url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
 
@@ -279,7 +280,7 @@ func prep(root, pr string, claudeArgs []string) error {
 	if skill == "" { // not in the inbox: the user's own pull request or not
 		out, err := exec.Command("gh", "pr", "view", url, "--json", "author", "--jq", ".author.login").Output()
 		if err != nil {
-			return fmt.Errorf("gh pr view %s: %w", url, err)
+			return "", fmt.Errorf("gh pr view %s: %w", url, err)
 		}
 		me, _ := exec.Command("gh", "api", "user", "--jq", ".login").Output()
 		skill = "actionable-pr-review"
@@ -290,27 +291,27 @@ func prep(root, pr string, claudeArgs []string) error {
 
 	f, err := os.CreateTemp("", "ws-prep-")
 	if err != nil {
-		return err
+		return "", err
 	}
 	f.Close()
 	defer os.Remove(f.Name())
 	cdpr := exec.Command("__cdpr", "--cwd-file", f.Name(), url)
 	cdpr.Stdout, cdpr.Stderr = os.Stderr, os.Stderr
 	if err := cdpr.Run(); err != nil {
-		return fmt.Errorf("cdpr: %w", err)
+		return "", fmt.Errorf("cdpr: %w", err)
 	}
 	b, err := os.ReadFile(f.Name())
 	if err != nil || len(b) == 0 {
-		return fmt.Errorf("cdpr did not say where it checked out %s", pr)
+		return "", fmt.Errorf("cdpr did not say where it checked out %s", pr)
 	}
 	ws := workspaceOf(root, strings.TrimSpace(string(b)))
 	if ws == "" {
-		return fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
+		return "", fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
 	}
 	for _, h := range holders(root) {
 		if h.Workspace == ws {
-			fmt.Printf("%s already has a sandbox running: ws open %s\n", pr, h.Name)
-			return nil
+			fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
+			return h.Name, nil
 		}
 	}
 
@@ -321,8 +322,8 @@ func prep(root, pr string, claudeArgs []string) error {
 	words = append(words, "--", shellQuote("/"+skill+" "+url))
 	name, err := start(root, filepath.Join(root, ws), strings.Join(words, " "))
 	if err != nil {
-		return err
+		return "", err
 	}
-	fmt.Printf("started %s on %s with /%s; `ws open %s` to see it\n", name, pr, skill, name)
-	return nil
+	fmt.Fprintf(os.Stderr, "started %s on %s with /%s\n", name, pr, skill)
+	return name, nil
 }

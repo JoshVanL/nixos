@@ -424,7 +424,11 @@ drafts only; nothing is posted. Options after "--" are passed to claude.`,
 			if !ok || len(args) != 1 {
 				return fmt.Errorf("not a pull request: %s (use owner/repo#number or its URL)", strings.Join(args, " "))
 			}
-			return prep(root, pr, claudeArgs)
+			name, err := prep(root, pr, claudeArgs)
+			if err == nil {
+				fmt.Printf("`ws open %s` to see it\n", name)
+			}
+			return err
 		},
 	}
 
@@ -633,16 +637,25 @@ you now after 7.`,
 		undone,
 		startCmd,
 		&cobra.Command{
-			Use:               "open <name>",
-			Short:             "Show a running sandbox in this terminal; Ctrl+\\ or closing the window leaves it running",
-			Args:              cobra.ExactArgs(1),
-			ValidArgsFunction: holderNames,
-			RunE: func(_ *cobra.Command, args []string) error {
-				h, err := findHolder(root, args[0])
-				if err != nil {
-					return err
+			Use:   "open <name>",
+			Short: "Show a running sandbox in this terminal. Ctrl+\\ or closing the window leaves it running",
+			Long: `Show a running sandbox in this terminal. Ctrl+\ or closing the window leaves
+it running.
+
+Given a pull request from the list, it opens the sandbox already running in
+the pull request's workspace, or else does what ws prep does and opens that.`,
+			Args: cobra.ExactArgs(1),
+			ValidArgsFunction: func(c *cobra.Command, args []string, s string) ([]string, cobra.ShellCompDirective) {
+				names, d := holderNames(c, args, s)
+				if gh, ok := loadGitHub(); ok && len(args) == 0 {
+					for _, it := range gh.Items {
+						names = append(names, it.PR+"\t"+it.Reason)
+					}
 				}
-				return attach(h)
+				return names, d
+			},
+			RunE: func(_ *cobra.Command, args []string) error {
+				return openName(w, args[0])
 			},
 		},
 		&cobra.Command{
@@ -696,6 +709,46 @@ you now after 7.`,
 	if err := cmd.Execute(); err != nil {
 		fatal(err)
 	}
+}
+
+// openName opens the sandbox a name from the list stands for: a running
+// sandbox, or for a pull request the sandbox in its workspace, started with
+// prep when there is none.
+func openName(w world, name string) error {
+	pr, isPR := prKey(name)
+	if !isPR {
+		h, err := findHolder(w.root, name)
+		if err != nil && !filepath.IsAbs(name) && exists(w.root, name) {
+			return fmt.Errorf("no sandbox is running in %s; ws next %s starts one with Claude on it", name, name)
+		}
+		if err != nil {
+			return err
+		}
+		return attach(h)
+	}
+	rs, err := w.collectFast(time.Now())
+	if err != nil {
+		return err
+	}
+	for _, r := range rs {
+		if r.PR != pr || r.Workspace == "" {
+			continue
+		}
+		for _, h := range holders(w.root) {
+			if h.Workspace == r.Workspace {
+				return attach(h)
+			}
+		}
+	}
+	started, err := prep(w.root, pr, nil)
+	if err != nil {
+		return err
+	}
+	h, err := findHolder(w.root, started)
+	if err != nil {
+		return err
+	}
+	return attach(h)
 }
 
 // groupCompletions offers cdgo's repo groups, then the repos in them, leaving
