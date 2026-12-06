@@ -6,7 +6,8 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups;
+    inherit (cfg) groups forkOwner ownerTokens;
+    inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
     # The sandbox maps a single UID, so files owned by other UIDs in images
@@ -44,8 +45,29 @@ in {
       description = "Named groups of repos. e.g. { daprgo = [ \"dapr/dapr\" \"dapr/kit\" ]; }";
     };
 
+    forkOwner = mkOption {
+      type = types.str;
+      default = "";
+      example = "joshvanl";
+      description = "GitHub account whose forks get a `fork` remote on each clone. Empty for none.";
+    };
+
+    ownerTokens = mkOption {
+      type = types.attrsOf types.str;
+      default = {};
+      example = { myorg = "GH_TOKEN_MYORG"; };
+      description = "For a GitHub owner with private repos: the sandbox token variable (see sandbox.tokens) that can read them.";
+    };
+
     sandbox = {
       enable = mkEnableOption "cdgo sandbox isolation via bubblewrap";
+
+      tokens = mkOption {
+        type = types.attrsOf types.str;
+        default = {};
+        example = { GH_TOKEN = "/persist/etc/github/read-only"; };
+        description = "Environment variables set in every sandbox, each from the contents of a file. Meant for read-only GitHub tokens.";
+      };
 
       extraRoBinds = mkOption {
         type = types.listOf types.str;
@@ -64,7 +86,7 @@ in {
     systemd.tmpfiles.rules = [
       "d /keep/home/sandbox 0755 ${config.me.username} wheel - -"
       "L+ /home/${config.me.username}/sandbox - - - - /keep/home/sandbox"
-      # Where the control Claude of `ws ask` and `ws brief` runs (pkgs/ws).
+      # Where the control Claude of `ws control` and `ws brief` runs (pkgs/ws).
       "d /keep/home/sandbox/control 0755 ${config.me.username} wheel - -"
     ];
 

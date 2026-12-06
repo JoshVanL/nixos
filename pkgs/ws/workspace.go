@@ -59,9 +59,6 @@ const workspaceSettings = `{
 }
 `
 
-// forkOwner is whose forks get a "fork" remote on each clone.
-const forkOwner = "joshvanl"
-
 // workspace creates or reuses the workspace with this name under root (a
 // random name when empty), clones the given repos and repo groups that are
 // not there yet, and returns its directory. Progress goes to stderr.
@@ -110,8 +107,8 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 		go func() {
 			defer wg.Done()
 			steps := [][]string{{"clone", "--no-single-branch", "--depth", "1", "https://github.com/" + repo, repodir}}
-			if owner != forkOwner {
-				steps = append(steps, []string{"-C", repodir, "remote", "add", "fork", "git@github.com:" + forkOwner + "/" + reponame + ".git"})
+			if cfg.ForkOwner != "" && owner != cfg.ForkOwner {
+				steps = append(steps, []string{"-C", repodir, "remote", "add", "fork", "git@github.com:" + cfg.ForkOwner + "/" + reponame + ".git"})
 			}
 			for _, s := range steps {
 				fmt.Fprintf(os.Stderr, ">> git %s\n", strings.Join(s, " "))

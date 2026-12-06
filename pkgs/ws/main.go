@@ -101,7 +101,7 @@ needs you first.`,
 			if cols > 0 {
 				s.next = nextLine(rs, now)
 				s.account = accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s)
-				footer = append(footer, "Ask the control Claude: ws ask    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
+				footer = append(footer, "Control Claude: ws control    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
 				footer = append(duplicates(holders(root)), footer...)
 				if !gh.Fetched.IsZero() {
 					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
@@ -457,16 +457,19 @@ drafts only; nothing is posted. Options after "--" are passed to claude.`,
 	}
 
 	askCmd := &cobra.Command{
-		Use:   "ask [question]",
-		Short: "Talk to the control Claude, which sees every session; Ctrl+\\ leaves it running",
+		Use:     "control [message]",
+		Aliases: []string{"ask"},
+		Short:   "Open the control Claude, which sees every session; Ctrl+\\ leaves it running",
 		Long: `Open the control Claude in this terminal, starting it if needed. With a
-question, it is typed in for you, so the answer appears when the view opens.
+message, it is typed in for you, so the answer appears when the view opens.
+Its view has an orange CONTROL bar on top, so it is never mistaken for a
+workspace's session.
 The control Claude can see every session and the GitHub inbox, suggests what to
 do next, and can message a session after you approve it. Ctrl+\ leaves it
 running and remembering the conversation.`,
-		Example: `  ws ask
-  ws ask 'what should I do next?'
-  ws ask 'tell the docs session to use main'`,
+		Example: `  ws control
+  ws control 'what should I do next?'
+  ws control 'tell the docs session to use main'`,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(_ *cobra.Command, args []string) error {
 			return ask(w, home, strings.Join(args, " "))

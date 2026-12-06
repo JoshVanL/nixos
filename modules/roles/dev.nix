@@ -35,7 +35,16 @@ in {
 
       shell.cdgo = {
         enable = true;
-        sandbox.enable = true;
+        forkOwner = "joshvanl";
+        # Read-only tokens: sessions draft, they never push or post.
+        ownerTokens.diagridio = "GH_TOKEN_DIAGRIDIO";
+        sandbox = {
+          enable = true;
+          tokens = {
+            GH_TOKEN = "/persist/etc/github/read-only";
+            GH_TOKEN_DIAGRIDIO = "/persist/etc/github/diagridio-read-only";
+          };
+        };
       };
 
       networking.podman = {

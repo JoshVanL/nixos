@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -235,8 +237,9 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
 
 	var tokens []string // "" is gh's own login
 	tokens = append(tokens, "")
-	for _, f := range []string{"/persist/etc/github/diagridio-read-only", "/persist/etc/github/read-only"} {
-		if b, err := os.ReadFile(f); err == nil {
+	files := loadConfig().Tokens
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if b, err := os.ReadFile(files[name]); err == nil {
 			tokens = append(tokens, strings.TrimSpace(string(b)))
 		}
 	}

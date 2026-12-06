@@ -108,6 +108,42 @@ func findHolder(root, name string) (holder, error) {
 		name, len(in), strings.Join(names, ", "))
 }
 
+// trust answers the question Claude Code asks the first time it runs in a
+// directory, which would otherwise hold a sandbox started with no window
+// until someone opened it. The workspace is ws's own: the settings Claude
+// loads from it are the ones ws wrote, and it runs in the sandbox.
+//
+// ponytail: it reads the screen for the question's wording. If Claude Code
+// rewords it, new workspaces wait on the question again until this follows.
+func trust(name, dir string) {
+	home, _ := os.UserHomeDir()
+	var cfg struct {
+		Projects map[string]struct {
+			Trusted bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".claude.json")); err == nil && json.Unmarshal(b, &cfg) == nil {
+		if cfg.Projects[dir].Trusted || cfg.Projects[resolve(dir)].Trusted {
+			return // it will not ask
+		}
+	}
+	target := "=" + name + ":"
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+		screen, err := tmux("capture-pane", "-p", "-t", target).Output()
+		if err != nil {
+			return
+		}
+		if !strings.Contains(string(screen), "Yes, I trust this folder") {
+			continue
+		}
+		// The cursor starts on "No, exit"; "Yes" is the next line.
+		_ = tmux("send-keys", "-t", target, "Down").Run()
+		time.Sleep(200 * time.Millisecond)
+		_ = tmux("send-keys", "-t", target, "Enter").Run()
+		return
+	}
+}
+
 // holderIn returns the sandbox running for the workspace at dir, or for dir
 // itself outside the workspaces. A workspace has at most one sandbox: every
 // way of starting one looks here first.
@@ -144,7 +180,7 @@ func start(root, dir, command string) (string, error) {
 	}
 	// tmux reserves "." and ":" in session names.
 	name := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
-	if name == controlName { // `ws ask` finds its session by that name
+	if name == controlName { // `ws control` finds its session by that name
 		return "", fmt.Errorf("a workspace cannot be named %q", controlName)
 	}
 	for _, h := range hs {
@@ -166,6 +202,9 @@ func start(root, dir, command string) (string, error) {
 	time.Sleep(500 * time.Millisecond)
 	if tmux("has-session", "-t", "="+name).Run() != nil {
 		return "", fmt.Errorf("the sandbox for %s stopped as soon as it started; run `ws __sandbox %s` to see why", name, dir)
+	}
+	if command != "" {
+		trust(name, dir)
 	}
 	return name, nil
 }
@@ -193,6 +232,19 @@ func attach(h holder) error {
 	// The tmux server outlives upgrades of ws; this gives it the current config.
 	if conf := os.Getenv("WS_TMUX_CONF"); conf != "" {
 		_ = tmux("source-file", conf).Run()
+	}
+	// The control session must never be taken for a workspace's: its own
+	// bar, in its own colour, set on the session so the others keep theirs.
+	if h.Name == controlName {
+		for opt, v := range map[string]string{
+			"status-style":       "bg=colour208,fg=colour232",
+			"status-left":        " #[bold]CONTROL#[nobold]  sees every session, changes nothing until you approve",
+			"status-left-length": "90",
+			"status-right":       "ws control | Ctrl+\\ leaves it running ",
+			"set-titles-string":  "ws: CONTROL",
+		} {
+			_ = tmux("set-option", "-t", "="+controlName+":", opt, v).Run()
+		}
 	}
 	cmd := tmux("attach-session", "-t", "="+h.Name)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -389,6 +441,14 @@ func send(root, sessionsDir, home, name, text string) error {
 		}
 		// Claude Code drops keys that arrive in the same read as a paste.
 		time.Sleep(200 * time.Millisecond)
+	}
+	// A slash command such as /model opens a menu instead of starting a
+	// turn, and the session then waits on it with nobody watching.
+	time.Sleep(1500 * time.Millisecond)
+	for _, s := range sessionsIn(h, sessionsDir) {
+		if s.Status == "waiting" {
+			return fmt.Errorf("sent, but %s is now showing a menu or question and is stuck until it is answered: ws open %s", name, name)
+		}
 	}
 	return nil
 }

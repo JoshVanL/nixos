@@ -20,6 +20,8 @@ type config struct {
 	ExtraRoBinds          []string            `json:"extraRoBinds"`          // host paths bound read-only into every sandbox
 	ContainersStorageConf string              `json:"containersStorageConf"` // podman storage config; "" for no podman
 	ClaudeMD              string              `json:"claudeMd"`              // the CLAUDE.md copied into a new workspace
+	Tokens                map[string]string   `json:"tokens"`                // environment variables for every sandbox, each read from a file
+	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 }
 
 func loadConfig() config {
@@ -263,7 +265,7 @@ func sandbox(cfg config, home, dir string) error {
 	// The tokens go through the inherited environment, never --setenv:
 	// bwrap's argv is world-readable in /proc, its environment is not.
 	env := os.Environ()
-	for name, file := range map[string]string{"GH_TOKEN": "/persist/etc/github/read-only", "GH_TOKEN_DIAGRIDIO": "/persist/etc/github/diagridio-read-only"} {
+	for name, file := range cfg.Tokens {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			return err

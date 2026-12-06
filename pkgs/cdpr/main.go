@@ -102,6 +102,47 @@ func parsePR(arg string) (owner, repo string, n int, err error) {
 	return m[1], m[2], n, nil
 }
 
+// httpsConfig is git config that keeps a review clone on HTTPS with a token.
+// The user's own config may send an owner's private repos over SSH, which
+// with a hardware key asks for its PIN and a touch on every connection, and
+// a blobless clone connects again for each batch of files it needs. The
+// identity rewrite wins over the user's rule by being one character longer.
+// The token is the owner's sandbox token when one is configured, else the
+// sandbox's general one, else on the host gh's own.
+func httpsConfig(owner string) []string {
+	url := "https://github.com/" + owner + "/"
+	token := `${GH_TOKEN:-$(gh auth token 2>/dev/null)}`
+	if v := ownerToken(owner); v != "" {
+		token = "${" + v + ":-" + token + "}"
+	}
+	return []string{
+		"url." + url + ".insteadOf=" + url,
+		`credential.https://github.com.helper=!f() { echo username=x-access-token; echo "password=` + token + `"; }; f`,
+	}
+}
+
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ownerToken is the environment variable holding the token for an owner's
+// private repos, from the settings ws shares (modules/shell/cdgo), or "".
+func ownerToken(owner string) string {
+	path := os.Getenv("WS_CONFIG")
+	if path == "" {
+		path = "/etc/ws/config.json"
+	}
+	var cfg struct {
+		OwnerTokens map[string]string `json:"ownerTokens"`
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &cfg)
+	}
+	// It goes into a shell snippet.
+	if v := cfg.OwnerTokens[owner]; envName.MatchString(v) {
+		return v
+	}
+	return ""
+}
+
 // checkout clones the repo into its cdgo workspace if needed, checks out the
 // pull request, and prints its summary. It returns the repo and workspace
 // directories.
@@ -120,11 +161,23 @@ func checkout(owner, repo string, n int) (dir, ws string, err error) {
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		// Blobless rather than shallow, so the pull request can be diffed
 		// against its base.
-		if err := run("", "git", "clone", "--filter=blob:none", "https://github.com/"+nwo, dir); err != nil {
+		args := []string{"clone", "--filter=blob:none"}
+		for _, c := range httpsConfig(owner) {
+			args = append(args, "-c", c) // clone also saves these in the new repo
+		}
+		if err := run("", "git", append(args, "https://github.com/"+nwo, dir)...); err != nil {
 			return "", "", err
 		}
 	} else if err != nil {
 		return "", "", err
+	} else {
+		// Clones from before these settings existed.
+		for _, c := range httpsConfig(owner) {
+			k, v, _ := strings.Cut(c, "=")
+			if err := run(dir, "git", "config", k, v); err != nil {
+				return "", "", err
+			}
+		}
 	}
 
 	if err := run(dir, "gh", "pr", "checkout", num, "-R", nwo); err != nil {
