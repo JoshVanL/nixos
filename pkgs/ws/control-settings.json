@@ -13,7 +13,9 @@
       "Bash(ws account)",
       "Bash(ws account --json)",
       "Bash(ws project)",
-      "Bash(ws project *)"
+      "Bash(ws project *)",
+      "Bash(ws help)",
+      "Bash(ws help *)"
     ],
     "ask": [
       "Bash(ws send *)",

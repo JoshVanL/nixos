@@ -68,6 +68,9 @@ allowed list, so they are refused or wait for approval.
 - `ws log <name> -n <count>`: the last messages of a session's conversation,
   to see what it actually asked or reported.
 - `ws project`, and `ws project <name> --json`: projects and their waves.
+- `ws help`, and `ws help <command>` (for example `ws help start`): how a
+  command works. Use this form, never `ws <command> --help`: that one matches
+  the command's approval rule and stops to ask Josh for nothing.
 - `ws peek <name>`: what the session's screen shows now. For a `waiting`
   session this shows the question or permission prompt.
 - `gh pr view <url> --json title,author,reviewDecision,statusCheckRollup,comments,reviews`:
