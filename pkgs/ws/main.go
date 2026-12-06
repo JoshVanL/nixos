@@ -66,6 +66,19 @@ needs you first.`,
 				return err
 			}
 			if only, _ := c.Flags().GetBool("sessions"); only {
+				// The GitHub rows go, so say why a project they raised is here.
+				for i, r := range rs {
+					if !r.Raised {
+						continue
+					}
+					n := 0
+					for _, k := range rs {
+						if k.Parent != "" && k.Project == r.Project && (k.Level == act || k.Level == turn) {
+							n++
+						}
+					}
+					rs[i].Move = fmt.Sprintf("%s (%d pull requests need you: ws project %s)", r.Move, n, r.Project)
+				}
 				rs = slices.DeleteFunc(rs, func(r row) bool {
 					return r.Kind == "github" || (r.Level != act && r.Level != turn)
 				})
@@ -546,7 +559,56 @@ be idle at its prompt.`,
 	}
 	nextCmd.Flags().BoolP("background", "b", false, "send without opening the session")
 
+	projectCmd := &cobra.Command{
+		Use:   "project [name]",
+		Short: "List projects, or show one project's waves of pull requests",
+		Long: `A project is a workspace with a PROJECT.md: its goal on line 1, and its waves
+of pull requests as checkbox lines naming them:
+
+  # Retention policies for workflow history
+
+  ## Waves
+  - [x] 1. Core API: dapr/dapr#9123, dapr/dapr#9130
+  - [ ] 2. SDK support
+
+The workspace's Claude session keeps the file current. Your pull requests are
+also found from the branches in the workspace's clones. With no session
+running, a project with nothing happening for 3 days is stalled, and needs
+you now after 7.`,
+		Args: cobra.MaximumNArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			var names []string
+			if len(args) == 0 {
+				for n, p := range loadProjects(root) {
+					names = append(names, n+"\t"+p.Goal)
+				}
+			}
+			return names, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(c *cobra.Command, args []string) error {
+			asJSON, _ := c.Flags().GetBool("json")
+			cols, _ := termSize()
+			s := screen{now: time.Now(), colour: cols > 0 && os.Getenv("NO_COLOR") == ""}
+			name := ""
+			if len(args) == 1 {
+				name = parkKey(root, args[0])
+			}
+			return showProjects(w, name, asJSON, os.Stdout, s)
+		},
+	}
+	projectCmd.Flags().Bool("json", false, "print as JSON, for scripts and the control Claude")
+	projectCmd.AddCommand(&cobra.Command{
+		Use:               "new <workspace> <goal>",
+		Short:             "Make a workspace a project: write its PROJECT.md with the goal",
+		Args:              cobra.MinimumNArgs(2),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return newProject(root, args[0], strings.Join(args[1:], " "))
+		},
+	})
+
 	cmd.AddCommand(
+		projectCmd,
 		nextCmd,
 		accountCmd,
 		askCmd,
@@ -896,6 +958,14 @@ type row struct {
 	URL, Title, Reason, PR string // GitHub rows
 
 	SnoozedUntil time.Time
+
+	// Projects: the project's row has Project set and the wave fields; its
+	// GitHub rows have Project and Parent, the name of the row they follow.
+	Project, Parent, Goal, Wave  string
+	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
+	lead                         bool      // the row the project's GitHub rows follow
+	Raised                       bool      // its level was raised by one of its GitHub rows
+	raisedSince                  time.Time // how long the rows that raised it have waited
 }
 
 // Name is what the user types to act on the row: the sandbox, the pull
@@ -910,10 +980,35 @@ func (r row) Name() string {
 	return r.Workspace
 }
 
-func rows(root string, sessions []session, jobs []job, hs []holder, gh []ghItem, st state, now time.Time) []row {
+func rows(root string, sessions []session, jobs []job, hs []holder, gh ghCache, st state, now time.Time) []row {
 	var out []row
 	seen := map[string]bool{}   // workspaces that have a row
 	seenID := map[string]bool{} // session IDs that have a row
+	ps := loadProjects(root)
+
+	// project fills in a project's row. With no session running in it, the
+	// row is finished or stalled when the project is.
+	project := func(r *row) {
+		p, ok := ps[r.Workspace]
+		if !ok {
+			return
+		}
+		v := p.view(gh.Mine)
+		r.Project, r.Goal, r.WaveN, r.WavesTotal = p.Name, p.Goal, v.Current, len(v.Waves)
+		for _, w := range v.Waves {
+			if w.Done {
+				r.WavesDone++
+			}
+		}
+		if v.Current > 0 {
+			r.Wave = v.Waves[v.Current-1].Text
+		}
+		if r.Kind == "workspace" || r.Kind == "sandbox" {
+			if state, move := projectState(v, now); state != "" {
+				r.State, r.Since, r.Move = state, v.Moved, move
+			}
+		}
+	}
 
 	add := func(r row, cwd string, h *holder) {
 		r.Workspace = cwd
@@ -921,6 +1016,7 @@ func rows(root string, sessions []session, jobs []job, hs []holder, gh []ghItem,
 			seen[ws] = true
 			r.Workspace = ws
 			describe(&r, filepath.Join(root, ws))
+			project(&r)
 		}
 		if r.Session == r.Workspace {
 			r.Session = ""
@@ -969,15 +1065,22 @@ func rows(root string, sessions []session, jobs []job, hs []holder, gh []ghItem,
 		}
 	}
 
-	for _, it := range gh {
+	for _, it := range gh.Items {
 		// Done hides a pull request until it has new activity.
 		if at, ok := st.Parked[it.PR]; ok && !it.Since.After(time.UnixMilli(at)) {
 			continue
 		}
-		out = append(out, row{
+		r := row{
 			Kind: "github", State: it.State, PR: it.PR, URL: it.URL, Title: it.Title, Reason: it.Reason,
-			Since: it.Since, Workspace: prWorkspace(root, it), Move: it.Reason + ": " + it.Title,
-		})
+			Since: it.Since, Workspace: projectOf(ps, it.PR, it.HeadRef), Move: it.Reason + ": " + it.Title,
+		}
+		if r.Workspace == "" {
+			r.Workspace = prWorkspace(root, it)
+		}
+		if _, ok := ps[r.Workspace]; ok {
+			r.Project = r.Workspace
+		}
+		out = append(out, r)
 	}
 
 	entries, _ := os.ReadDir(root)
@@ -987,11 +1090,14 @@ func rows(root string, sessions []session, jobs []job, hs []holder, gh []ghItem,
 		}
 		dir := filepath.Join(root, e.Name())
 		last := lastTouched(dir)
-		if now.Sub(last) > recent {
+		// A project shows however long it has been left: that is when it
+		// needs the user most.
+		if _, isProject := ps[e.Name()]; now.Sub(last) > recent && !isProject {
 			continue
 		}
 		r := row{Kind: "workspace", State: "-", Workspace: e.Name(), Since: last}
 		describe(&r, dir)
+		project(&r)
 		out = append(out, r)
 	}
 
@@ -1012,16 +1118,69 @@ func classify(rs []row, st state, now time.Time) {
 			rs[i].Level, rs[i].SnoozedUntil = quiet, time.UnixMilli(until)
 		}
 	}
+
+	// A project's GitHub rows go under the project's row, which takes the
+	// most urgent level among them; a snoozed project quiets them too.
+	lead := map[string]int{}
+	for i := range rs {
+		if p := rs[i].Project; p != "" && rs[i].Kind != "github" {
+			if _, ok := lead[p]; !ok {
+				lead[p], rs[i].lead = i, true
+			}
+		}
+	}
+	for i := range rs {
+		j, ok := lead[rs[i].Project]
+		if rs[i].Kind != "github" || !ok {
+			continue
+		}
+		p := &rs[j]
+		rs[i].Parent = p.Name()
+		k, pk := levelRank(rs[i].Level), levelRank(p.Level)
+		switch {
+		case !p.SnoozedUntil.IsZero():
+			rs[i].Level = quiet
+		case k < pk:
+			p.Level, p.Raised, p.raisedSince = rs[i].Level, true, rs[i].Since
+		case k == pk && p.Raised && rs[i].Since.Before(p.raisedSince):
+			p.raisedSince = rs[i].Since
+		}
+	}
+	// A raised project waits as long as the rows that raised it.
+	since := func(r row) time.Time {
+		if r.Raised {
+			return r.raisedSince
+		}
+		return r.Since
+	}
+
 	sort.SliceStable(rs, func(i, j int) bool {
 		a, b := rs[i], rs[j]
 		if la, lb := levelRank(a.Level), levelRank(b.Level); la != lb {
 			return la < lb
 		}
 		if a.Level == act || a.Level == turn {
-			return a.Since.Before(b.Since)
+			return since(a).Before(since(b))
 		}
 		return a.Since.After(b.Since)
 	})
+	var top, kids []row
+	for _, r := range rs {
+		if r.Parent != "" {
+			kids = append(kids, r)
+		} else {
+			top = append(top, r)
+		}
+	}
+	out := rs[:0]
+	for _, r := range top {
+		out = append(out, r)
+		for _, k := range kids {
+			if r.lead && k.Project == r.Project {
+				out = append(out, k)
+			}
+		}
+	}
 }
 
 // world holds where ws reads its state from.
@@ -1054,9 +1213,13 @@ func (w world) collect(now time.Time, refresh bool) ([]row, ghCache, error) {
 	}()
 	sessions, hs := liveSessions(w.sessionsDir), holders(w.root)
 	c := <-gh
-	rs := rows(w.root, sessions, <-jobs, hs, c.Items, st, now)
+	rs := rows(w.root, sessions, <-jobs, hs, c, st, now)
 	for i := range rs {
 		w.fillMove(&rs[i])
+		if rs[i].Move == "" {
+			rs[i].Move = rs[i].Wave
+		}
+		rs[i].Move = wavePrefix(rs[i]) + rs[i].Move
 	}
 	return rs, c, nil
 }
@@ -1069,7 +1232,7 @@ func (w world) collectFast(now time.Time) ([]row, error) {
 		return nil, err
 	}
 	c, _ := loadGitHub()
-	return rows(w.root, liveSessions(w.sessionsDir), nil, holders(w.root), c.Items, st, now), nil
+	return rows(w.root, liveSessions(w.sessionsDir), nil, holders(w.root), c, st, now), nil
 }
 
 func (w world) fillMove(r *row) {
@@ -1216,9 +1379,9 @@ func branches(dir string) string {
 }
 
 // lastTouched is the newest change time of the workspace directory, its
-// HANDOVER.md and the HEAD of each repo clone (which moves on checkout).
+// HANDOVER.md and PROJECT.md, and the HEAD of each repo clone (which moves on checkout).
 func lastTouched(dir string) time.Time {
-	paths := []string{dir, filepath.Join(dir, "HANDOVER.md")}
+	paths := []string{dir, filepath.Join(dir, "HANDOVER.md"), filepath.Join(dir, "PROJECT.md")}
 	heads, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "HEAD"))
 	var last time.Time
 	for _, p := range append(paths, heads...) {

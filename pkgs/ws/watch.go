@@ -87,7 +87,8 @@ func (w *watcher) cold(rs []row, now time.Time) (notes []string) {
 			id = r.Kind + ":" + r.Name()
 		}
 		level[id] = r.Level
-		if w.level[id] == turn && r.Level == act {
+		// A project raised by one of its pull requests: that row says it.
+		if w.level[id] == turn && r.Level == act && !r.Raised {
 			notes = append(notes, fmt.Sprintf("Going cold: %s has waited %s", r.Name(), ago(now.Sub(r.Since))))
 		}
 	}
@@ -175,7 +176,7 @@ func watch(w world, home string) {
 			notes = append(notes, wt.newPRs(gh.Items)...)
 		}
 		sessions := liveSessions(w.sessionsDir)
-		rs := rows(w.root, sessions, jobs, holders(w.root), gh.Items, st, now)
+		rs := rows(w.root, sessions, jobs, holders(w.root), gh, st, now)
 
 		// Keep the control Claude's suggestion current: when what needs the
 		// user changes, at most every 15 minutes, on the cheaper model.

@@ -11,7 +11,9 @@
       "Bash(gh pr view *)",
       "Read(~/sandbox/workspace/**)",
       "Bash(ws account)",
-      "Bash(ws account --json)"
+      "Bash(ws account --json)",
+      "Bash(ws project)",
+      "Bash(ws project *)"
     ],
     "ask": [
       "Bash(ws send *)",
@@ -23,7 +25,8 @@
       "Bash(ws kill *)",
       "Bash(ws account use *)",
       "Bash(ws account save *)",
-      "Bash(ws next *)"
+      "Bash(ws next *)",
+      "Bash(ws project new *)"
     ],
     "deny": [
       "Edit(~/sandbox/workspace/**)",

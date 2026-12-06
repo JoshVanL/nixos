@@ -23,6 +23,13 @@ const (
 	githubCold  = 24 * time.Hour
 )
 
+// How long a project with no session may go with nothing happening before it
+// is stalled, and before a stalled project needs the user now.
+const (
+	projectStall = 3 * 24 * time.Hour
+	projectCold  = 7 * 24 * time.Hour
+)
+
 var groups = []struct {
 	level, title, summary, colour string
 }{
@@ -58,8 +65,24 @@ func levelOf(r row, now time.Time) string {
 			return act
 		}
 		return turn
+	case "stalled":
+		if waited > projectCold {
+			return act
+		}
+		return turn
+	case "finished":
+		return turn
 	}
 	return quiet
+}
+
+func levelColour(level string) string {
+	for _, g := range groups {
+		if g.level == level {
+			return g.colour
+		}
+	}
+	return ""
 }
 
 func levelRank(level string) int {
@@ -71,11 +94,14 @@ func levelRank(level string) int {
 	return len(groups)
 }
 
-// counts returns the number of rows at each level.
+// counts returns the number of rows at each level. A project's GitHub rows
+// count as part of the project, so the numbers are things to switch to.
 func counts(rs []row) map[string]int {
 	c := map[string]int{}
 	for _, r := range rs {
-		c[r.Level]++
+		if r.Parent == "" {
+			c[r.Level]++
+		}
 	}
 	return c
 }
@@ -133,7 +159,11 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 		header = []string{"", "STATE", "WAITED", "NAME", "WORKSPACE", "SESSION", "WINDOW", "BRANCH", "TASK", "MOVE"}
 	}
 	cells := func(r row) []string {
-		c := []string{"●", r.State, ago(s.now.Sub(r.Since)), r.Name()}
+		mark := "●"
+		if r.Parent != "" {
+			mark = "└"
+		}
+		c := []string{mark, r.State, ago(s.now.Sub(r.Since)), r.Name()}
 		if s.wide {
 			window := ""
 			if r.Sandbox != "" {
@@ -172,9 +202,14 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 	}
 
 	for _, g := range groups {
+		// A project's GitHub rows follow it, in its group.
 		var in []row
-		for _, r := range shown {
-			if r.Level == g.level {
+		inGroup := false
+		for _, r := range rs {
+			if r.Parent == "" {
+				inGroup = r.Level == g.level
+			}
+			if inGroup && (r.Level != quiet || s.all) {
 				in = append(in, r)
 			}
 		}
@@ -190,10 +225,10 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 			c := cells(r)
 			c[last] = short(c[last], widths[last])
 			text := s.line(c, widths)
-			// The dot carries the group's colour; NEEDS YOU NOW rows are bold.
-			dot := s.paint(g.colour, "●")
-			rest := strings.TrimPrefix(text, "●")
-			switch g.level {
+			// The dot carries the row's colour; NEEDS YOU NOW rows are bold.
+			dot := s.paint(levelColour(r.Level), c[0])
+			rest := strings.TrimPrefix(text, c[0])
+			switch r.Level {
 			case act:
 				rest = s.paint(bold, rest)
 			case quiet:
@@ -260,6 +295,12 @@ type jsonRow struct {
 	Title        string `json:"title,omitempty"`
 	Reason       string `json:"reason,omitempty"`
 	SnoozedUntil string `json:"snoozed_until,omitempty"`
+	Project      string `json:"project,omitempty"`
+	Parent       string `json:"grouped_under,omitempty"`
+	Goal         string `json:"goal,omitempty"`
+	Wave         string `json:"wave,omitempty"`
+	WavesDone    int    `json:"waves_done,omitempty"`
+	WavesTotal   int    `json:"waves_total,omitempty"`
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time) error {
@@ -271,6 +312,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Name: r.Name(), Workspace: r.Workspace, Sandbox: r.Sandbox, Attached: r.Attached,
 			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
+			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal,
 		}
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)

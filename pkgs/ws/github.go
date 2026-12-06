@@ -23,9 +23,24 @@ type ghItem struct {
 	Since   time.Time `json:"since"`
 }
 
+// myPR is one of the user's own pull requests, open or not, for projects.
+type myPR struct {
+	PR        string    `json:"pr"` // owner/repo#number
+	URL       string    `json:"url,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	HeadRef   string    `json:"head_ref,omitempty"`
+	State     string    `json:"state,omitempty"` // OPEN, MERGED or CLOSED; "" when not fetched
+	Draft     bool      `json:"draft,omitempty"`
+	Review    string    `json:"review,omitempty"` // APPROVED, CHANGES_REQUESTED or REVIEW_REQUIRED
+	Checks    string    `json:"checks,omitempty"` // the last commit's check rollup
+	MergedAt  time.Time `json:"merged_at,omitzero"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
 type ghCache struct {
 	Fetched time.Time `json:"fetched"`
 	Items   []ghItem  `json:"items"`
+	Mine    []myPR    `json:"mine"`
 }
 
 func ghCachePath() string {
@@ -43,11 +58,11 @@ func loadGitHub() (ghCache, bool) {
 
 // refreshGitHub fetches the inbox and caches it.
 func refreshGitHub() (ghCache, error) {
-	items, err := fetchGitHub(time.Now())
+	items, mine, err := fetchGitHub(time.Now())
 	if err != nil {
 		return ghCache{}, err
 	}
-	c := ghCache{Fetched: time.Now(), Items: items}
+	c := ghCache{Fetched: time.Now(), Items: items, Mine: mine}
 	b, _ := json.Marshal(c)
 	if err := os.MkdirAll(filepath.Dir(ghCachePath()), 0o700); err != nil {
 		return c, err
@@ -143,9 +158,74 @@ type ghResult struct {
 	} `json:"data"`
 }
 
-// fetchGitHub runs the three inbox searches. It uses the user's own gh login
-// and falls back to the read-only token files, which the sandboxes use.
-func fetchGitHub(now time.Time) ([]ghItem, error) {
+// myQuery lists the user's own pull requests, merged and closed too, for
+// matching them to projects.
+//
+// ponytail: the newest 100 updated in the last 180 days; page through the
+// search if projects ever lose pull requests to this.
+const myQuery = `query($q: String!) {
+  search(query: $q, type: ISSUE, first: 100) {
+    nodes { ... on PullRequest {
+      url number title headRefName state isDraft reviewDecision mergedAt updatedAt
+      repository { nameWithOwner }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+  }
+}`
+
+type myResult struct {
+	Data struct {
+		Search struct {
+			Nodes []struct {
+				URL            string    `json:"url"`
+				Number         int       `json:"number"`
+				Title          string    `json:"title"`
+				HeadRefName    string    `json:"headRefName"`
+				State          string    `json:"state"`
+				IsDraft        bool      `json:"isDraft"`
+				ReviewDecision string    `json:"reviewDecision"`
+				MergedAt       time.Time `json:"mergedAt"`
+				UpdatedAt      time.Time `json:"updatedAt"`
+				Repository     struct {
+					NameWithOwner string `json:"nameWithOwner"`
+				} `json:"repository"`
+				Commits struct {
+					Nodes []struct {
+						Commit struct {
+							StatusCheckRollup *struct {
+								State string `json:"state"`
+							} `json:"statusCheckRollup"`
+						} `json:"commit"`
+					} `json:"nodes"`
+				} `json:"commits"`
+			} `json:"nodes"`
+		} `json:"search"`
+	} `json:"data"`
+}
+
+func (r myResult) prs() []myPR {
+	var out []myPR
+	for _, n := range r.Data.Search.Nodes {
+		if n.URL == "" {
+			continue
+		}
+		m := myPR{
+			PR: fmt.Sprintf("%s#%d", n.Repository.NameWithOwner, n.Number), URL: n.URL, Title: n.Title,
+			HeadRef: n.HeadRefName, State: n.State, Draft: n.IsDraft, Review: n.ReviewDecision,
+			MergedAt: n.MergedAt, UpdatedAt: n.UpdatedAt,
+		}
+		if c := n.Commits.Nodes; len(c) > 0 && c[0].Commit.StatusCheckRollup != nil {
+			m.Checks = c[0].Commit.StatusCheckRollup.State
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// fetchGitHub runs the three inbox searches and lists the user's own pull
+// requests. It uses the user's own gh login and falls back to the read-only
+// token files, which the sandboxes use.
+func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
 	since := now.Add(-recent).Format("2006-01-02")
 	searches := []string{
 		"is:pr is:open archived:false user-review-requested:@me updated:>=" + since,
@@ -164,29 +244,39 @@ func fetchGitHub(now time.Time) ([]ghItem, error) {
 	var lastErr error
 	for _, tok := range tokens {
 		var results [3]ghResult
-		ok := true
+		var mine myResult
+		err := ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine)
 		for i, q := range searches {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "gh", "api", "graphql", "-f", "query="+ghQuery, "-f", "q="+q)
-			if tok != "" {
-				// The environment, not argv: argv is world-readable in /proc.
-				cmd.Env = append(os.Environ(), "GH_TOKEN="+tok)
-			}
-			out, err := cmd.Output()
 			if err == nil {
-				err = json.Unmarshal(out, &results[i])
-			}
-			if err != nil {
-				lastErr, ok = fmt.Errorf("github search %q: %w", q, err), false
-				break
+				err = ghSearch(tok, ghQuery, q, &results[i])
 			}
 		}
-		if ok {
-			return inbox(results[0], results[1], results[2]), nil
+		if err == nil {
+			return inbox(results[0], results[1], results[2]), mine.prs(), nil
 		}
+		lastErr = err
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
+}
+
+// ghSearch runs one GraphQL search with gh, as the token's owner ("" for
+// gh's own login), into out.
+func ghSearch(tok, query, q string, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gh", "api", "graphql", "-f", "query="+query, "-f", "q="+q)
+	if tok != "" {
+		// The environment, not argv: argv is world-readable in /proc.
+		cmd.Env = append(os.Environ(), "GH_TOKEN="+tok)
+	}
+	b, err := cmd.Output()
+	if err == nil {
+		err = json.Unmarshal(b, out)
+	}
+	if err != nil {
+		return fmt.Errorf("github search %q: %w", q, err)
+	}
+	return nil
 }
 
 // isBot reports whether an account is automation, whose comments never make

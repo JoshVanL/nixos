@@ -61,7 +61,7 @@ func controlArgs(home string) ([]string, error) {
 // anything.
 var readOnlyTools = []string{
 	"Bash(ws --json)", "Bash(ws --json *)", "Bash(ws log *)", "Bash(ws peek *)",
-	"Bash(ws account --json)", "Bash(gh pr view *)", "Read",
+	"Bash(ws account --json)", "Bash(ws project)", "Bash(ws project *)", "Bash(gh pr view *)", "Read",
 }
 
 // cleanEnv is the environment without the markers of a Claude session ws may

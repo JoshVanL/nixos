@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,11 +93,11 @@ func TestRows(t *testing.T) {
 			{Name: "busy-ws", NS: "pid:[7]", Dir: filepath.Join(root, "busy-ws")},
 			{Name: "quiet-ws", NS: "pid:[8]", Dir: filepath.Join(root, "quiet-ws"), Attached: true},
 		},
-		[]ghItem{
+		ghCache{Items: []ghItem{
 			{PR: "dapr/dapr#1", State: "review", Since: now.Add(-30 * time.Hour)},
 			{PR: "dapr/dapr#2", State: "reply", Since: now.Add(-time.Hour)},
 			{PR: "dapr/dapr#3", State: "reply", Since: now.Add(-48 * time.Hour)}, // done since
-		},
+		}},
 		state{
 			Parked:  map[string]int64{"parked-ws": ago(24 * time.Hour), "/dismissed": ago(24 * time.Hour), "dapr/dapr#3": ago(24 * time.Hour)},
 			Snoozed: map[string]int64{"snoozed-ws": now.Add(time.Hour).UnixMilli()},
@@ -519,5 +520,139 @@ func TestBriefItems(t *testing.T) {
 	}
 	if got := forUser.ReplaceAllString(item0.ReplaceAllString(items[1], ""), ""); got != "beta has waited 50 minutes" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestProject(t *testing.T) {
+	p := parseProject("proj", `# Retention policies
+
+## Waves
+- [x] 1. Core API: dapr/dapr#11, https://github.com/dapr/dapr/pull/14
+* [ ] 2. SDK support
+- [ ] dapr/go-sdk#7
+- not a wave
+[ ] nor this
+`)
+	if p.Goal != "Retention policies" || len(p.Waves) != 3 {
+		t.Fatalf("got %+v", p)
+	}
+	if w := p.Waves[0]; !w.Done || w.Text != "1. Core API" || !slices.Equal(w.PRs, []string{"dapr/dapr#11", "dapr/dapr#14"}) {
+		t.Errorf("wave 1: %+v", w)
+	}
+	if w := p.Waves[1]; w.Done || w.Text != "2. SDK support" || len(w.PRs) != 0 {
+		t.Errorf("wave 2: %+v", w)
+	}
+	if w := p.Waves[2]; w.Text != "" || !slices.Equal(w.PRs, []string{"dapr/go-sdk#7"}) {
+		t.Errorf("wave 3: %+v", w)
+	}
+
+	// A workspace whose files and branches last moved at base.
+	base := time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	root := t.TempDir()
+	dir := filepath.Join(root, "proj")
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setProject := func(s string) {
+		write(filepath.Join(dir, "PROJECT.md"), s)
+		for _, f := range []string{"PROJECT.md", "dapr/.git/refs/heads/feat/x", "dapr/.git/packed-refs", ""} {
+			if err := os.Chtimes(filepath.Join(dir, f), base, base); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write(filepath.Join(dir, "dapr/.git/refs/heads/feat/x"), "abc\n")
+	write(filepath.Join(dir, "dapr/.git/packed-refs"), "# pack-refs\nabc refs/heads/old\nabc refs/heads/main\n")
+	setProject("# Retention\n\n## Waves\n- [x] 1. Core: dapr/dapr#11\n- [ ] 2. More\n")
+
+	mine := []myPR{
+		{PR: "dapr/dapr#10", HeadRef: "feat/x", State: "OPEN", Review: "APPROVED", Checks: "FAILURE", UpdatedAt: base},
+		{PR: "dapr/dapr#11", HeadRef: "elsewhere", State: "MERGED", MergedAt: base, UpdatedAt: base},
+		{PR: "dapr/dapr#12", HeadRef: "old", State: "MERGED", UpdatedAt: base},
+		{PR: "dapr/dapr#13", HeadRef: "main", State: "OPEN", UpdatedAt: base},      // main is not a project branch
+		{PR: "dapr/docs#14", HeadRef: "feat/x", State: "OPEN", UpdatedAt: base},    // no docs clone
+		{PR: "dapr/dapr#15", HeadRef: "unrelated", State: "OPEN", UpdatedAt: base}, // not this project's branch
+	}
+	ps := loadProjects(root)
+	v := ps["proj"].view(mine)
+	var other []string
+	for _, m := range v.Other {
+		other = append(other, m.PR)
+	}
+	if v.Current != 2 || v.Open != 1 || v.Merged != 2 || !slices.Equal(other, []string{"dapr/dapr#10", "dapr/dapr#12"}) || !v.Moved.Equal(base) {
+		t.Errorf("view: current %d open %d merged %d other %v moved %v", v.Current, v.Open, v.Merged, other, v.Moved)
+	}
+	if got := mine[0].describe(); got != "open, approved, CI failing" {
+		t.Errorf("describe: %q", got)
+	}
+
+	reply := ghItem{PR: "dapr/dapr#10", HeadRef: "feat/x", State: "reply", Reason: "@bob replied"}
+	at := func(d time.Duration, items []ghItem, sessions []session) []row {
+		now := base.Add(d)
+		return rows(root, sessions, nil, nil, ghCache{Items: items, Mine: mine}, state{}, now)
+	}
+
+	// Quiet while recent, stalled after 3 days, needs you after 7.
+	for _, c := range []struct {
+		d            time.Duration
+		state, level string
+	}{
+		{2 * 24 * time.Hour, "-", quiet},
+		{4 * 24 * time.Hour, "stalled", turn},
+		{8 * 24 * time.Hour, "stalled", act},
+	} {
+		rs := at(c.d, nil, nil)
+		if len(rs) != 1 || rs[0].State != c.state || rs[0].Level != c.level || rs[0].Project != "proj" || rs[0].WaveN != 2 || rs[0].WavesTotal != 2 {
+			t.Errorf("after %v: %+v", c.d, rs)
+		}
+	}
+	if rs := at(4*24*time.Hour, nil, nil); rs[0].Move != "Nothing moved; 1 pull request open" {
+		t.Errorf("move: %q", rs[0].Move)
+	}
+
+	// A pull request on a project branch goes under the project and raises it.
+	reply.Since = base.Add(-30 * time.Hour)
+	rs := at(time.Hour, []ghItem{reply, {PR: "dapr/dapr#99", State: "review", Since: base}}, nil)
+	if len(rs) != 3 || rs[0].Workspace != "proj" || rs[0].Level != act || !rs[0].Raised || rs[1].Parent != "proj" || rs[1].PR != "dapr/dapr#10" || rs[2].Parent != "" {
+		t.Fatalf("grouping: %+v", rs)
+	}
+	if c := counts(rs); c[act] != 1 || c[turn] != 1 {
+		t.Errorf("counts: %v", c)
+	}
+	var b strings.Builder
+	screen{now: base.Add(time.Hour)}.print(&b, rs, nil)
+	lines := strings.Split(b.String(), "\n")
+	i := slices.IndexFunc(lines, func(l string) bool { return strings.HasSuffix(l, " proj") })
+	if !strings.HasPrefix(lines[0], "1 need you now · 1 your turn") || i < 0 || !strings.HasPrefix(lines[i+1], "└  reply") {
+		t.Errorf("screen:\n%s", b.String())
+	}
+
+	// A running session keeps its own state.
+	busy := session{SessionID: "s", Cwd: dir, Status: "busy", StatusUpdatedAt: base.UnixMilli()}
+	if rs := at(8*24*time.Hour, nil, []session{busy}); rs[0].State != "busy" || rs[0].Project != "proj" {
+		t.Errorf("busy: %+v", rs)
+	}
+
+	// Every wave ticked and nothing open: finished.
+	mine[0].State = "MERGED"
+	setProject("# Retention\n\n## Waves\n- [x] 1. Core: dapr/dapr#11\n- [x] 2. More\n")
+	if rs := at(time.Hour, nil, nil); rs[0].State != "finished" || rs[0].Level != turn {
+		t.Errorf("finished: %+v", rs)
+	}
+
+	b.Reset()
+	v = loadProjects(root)["proj"].view(mine)
+	v.State, v.Waited = "-", "2d"
+	printProject(&b, v, screen{})
+	for _, want := range []string{"proj: Retention", "no session 2d", "✓ 1. Core", "dapr/dapr#11 merged", "Not in a wave", "dapr/dapr#10 merged"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
 	}
 }

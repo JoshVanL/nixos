@@ -20,3 +20,10 @@ When the `CDGO_WORKSPACE` environment variable is set, keep `$CDGO_WORKSPACE/HAN
 - Line 1: `# <the task, in one short line>`.
 - A line starting `Next: ` with the single next step, and who it waits on (e.g. `Next: Josh to post the review on dapr/dapr#1234`).
 - Update the `Next:` line whenever the next step changes, and before you stop to wait for input. Create the file if it is missing. The rest of the file is free-form notes.
+
+When `$CDGO_WORKSPACE/PROJECT.md` exists, the workspace is a project landing in waves of pull requests, and the same dashboard tracks it from that file. Keep it current; never create it unasked.
+
+- Line 1: `# <the goal>`. Leave it unless Josh changes the goal.
+- Under `## Waves`, one checkbox line per wave, in order: `- [ ] 2. SDK support: dapr/go-sdk#701, dapr/go-sdk#702`.
+- When you open a pull request, add it (`owner/repo#number`) to its wave's line. Tick a wave (`- [x]`) once all its pull requests have merged. Add, split or reorder waves when the plan changes.
+- The rest of the file is free-form notes: decisions, links, what each wave covers. HANDOVER.md still holds the single next step.

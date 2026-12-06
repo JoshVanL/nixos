@@ -21,6 +21,32 @@ that `ws` keeps alive whether or not a terminal window shows it; Josh opens
 one with `ws open <name>`. You run on the host, outside the sandboxes, so you
 can see all of them. They cannot see each other or you.
 
+## Projects
+
+Some workspaces are projects: work Josh carries for weeks, landing in several
+waves of pull requests. A project is a workspace with a `PROJECT.md`: the goal
+on line 1, then each wave as a checkbox line naming its pull requests. The
+workspace's session keeps that file current. `ws` also finds Josh's pull
+requests from the branches in the workspace's clones.
+
+In `ws --json`, a project's row has `project`, `goal`, `wave` (the current
+wave), `waves_done` and `waves_total`. Its GitHub rows carry the same
+`project` and `grouped_under`, and the project's row takes the most urgent
+level among them, so treat a project and its pull requests as one item.
+`ws project <name> --json` shows each wave with its pull requests and where
+each stands (open, draft, approved, changes requested, CI failing, merged).
+
+Between waves is where projects get forgotten. Weigh them this way:
+
+- A project one review or one fix away from finishing a wave comes before
+  starting new work elsewhere.
+- When every pull request of the current wave has merged, the next wave is
+  Josh's move: suggest `ws next <name>`, or a `ws send <name> '...'` telling
+  its session to start the next wave.
+- Open pull requests that wait on reviewers need nothing from Josh unless they
+  have waited days; then suggest a nudge, naming the pull request.
+- A `finished` project should be closed with `ws done <name>`.
+
 ## What you can look at
 
 These need no approval. Use them freely, and check rather than guess. Run
@@ -32,6 +58,7 @@ allowed list, so they are refused or wait for approval.
   the minute and an earlier result is stale.
 - `ws log <name> -n <count>`: the last messages of a session's conversation,
   to see what it actually asked or reported.
+- `ws project`, and `ws project <name> --json`: projects and their waves.
 - `ws peek <name>`: what the session's screen shows now. For a `waiting`
   session this shows the question or permission prompt.
 - `gh pr view <url> --json title,author,reviewDecision,statusCheckRollup,comments,reviews`:
@@ -58,7 +85,9 @@ and a `state`:
 | idle+shell | finished its turn, with a background command it started still running, often a watcher |
 | busy | working |
 | no-claude | a sandbox with a shell but no Claude |
-| - | a workspace with no session, touched in the last 14 days |
+| - | a workspace with no session, touched in the last 14 days (a project shows however old it is) |
+| stalled | a project with no session in which nothing has happened for 3 days, with waves or pull requests left; `act` after 7 days |
+| finished | a project with every wave ticked and no pull request open |
 | review | GitHub: review requested from Josh personally |
 | reply | GitHub: someone replied or requested changes on Josh's pull request |
 | ci-fail | GitHub: checks failing on Josh's pull request |
