@@ -43,6 +43,7 @@ type ui struct {
 	lines      []string
 	rowOf      []int // per line, index into shown, or -1
 	shown      []row
+	noPreview  bool // the preview pane is hidden
 	refreshing bool
 	loading    bool // a load is under way; the next tick waits for it
 	loaded     bool
@@ -194,6 +195,11 @@ func keyAction(key string, r row) action {
 			return action{note: "v, f and P are for a pull request: pick a GitHub row"}
 		}
 		return action{run: []string{map[string]string{"v": "view", "f": "diff", "P": "post"}[key], r.PR}}
+	case "b":
+		if r.Kind != "github" {
+			return action{note: "b opens a pull request in the browser: pick a GitHub row"}
+		}
+		return action{quiet: []string{"web", r.PR}, note: "opened " + r.PR + " in the browser"}
 	case "p":
 		if r.Project == "" {
 			return action{note: r.Name() + " is not part of a project"}
@@ -257,13 +263,25 @@ func (m *ui) render() {
 		}
 		m.shown = append(m.shown, r)
 	}
-	s := screen{now: m.now, colour: true, width: m.width, all: m.all, account: m.acct, selected: true, sel: -1}
-	if m.sel == "" || !slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel && (r.Level != quiet || m.all) }) {
+	listW, listH, _, _ := m.split()
+	s := screen{now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1}
+	// Rows grouped under a listed one are part of it, not rows to select.
+	leads := map[string]bool{}
+	for _, r := range m.shown {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
+	listed := func(r row) bool {
+		return (r.Parent == "" || !leads[r.Parent]) && (r.Level != quiet || m.all)
+	}
+	if m.sel == "" || !slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel && listed(r) }) {
 		m.sel = ""
-		for _, r := range m.shown {
-			if r.Level != quiet || m.all {
-				m.sel = rowKey(r)
-				break
+		for _, g := range groups { // the first row on screen
+			for _, r := range m.shown {
+				if m.sel == "" && r.Level == g.level && listed(r) {
+					m.sel = rowKey(r)
+				}
 			}
 		}
 	}
@@ -274,7 +292,7 @@ func (m *ui) render() {
 
 	// Keep the selected line in view, with the headings above it when the
 	// selection is near the top.
-	body := max(1, m.height-2)
+	body := listH
 	at := slices.Index(m.rowOf, s.sel)
 	switch {
 	case at < 0 || len(m.lines) <= body:
@@ -340,7 +358,8 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.MouseButtonWheelDown:
 			m.move(1)
 		case tea.MouseButtonLeft:
-			if l := m.top + msg.Y; l >= 0 && l < len(m.rowOf) && m.rowOf[l] >= 0 {
+			listW, listH, _, _ := m.split()
+			if l := m.top + msg.Y; msg.Y < listH && msg.X < listW && l >= 0 && l < len(m.rowOf) && m.rowOf[l] >= 0 {
 				k := rowKey(m.shown[m.rowOf[l]])
 				if k == m.sel { // a click on the selected row opens it
 					return m.key("enter")
@@ -416,6 +435,8 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.move(-1 << 20)
 	case "end", "G":
 		m.move(1 << 20)
+	case " ", "space":
+		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
 	case "s":
@@ -485,7 +506,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-const uiKeys = "enter open   t terminal there   n next steps   v view PR   f diff   P post   d done   z snooze   p project   c control   H GitHub   / filter   ? keys   q quit"
+const uiKeys = "space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -495,6 +516,7 @@ const uiHelp = `
                  its clone), for diffs, commits and pushes; exit comes back
   n              ask the row's session for your exact next steps (ws next)
   v, f           view the pull request with comments and checks; its diff
+  b              open the pull request in the browser
   P              post what its session drafted (replies, a pending review),
                  each after you confirm it
   p              the row's project: waves and pull requests
@@ -502,6 +524,7 @@ const uiHelp = `
   z              snooze the row for an hour
   c              the control Claude
   H              GitHub dashboard (gh-dash)
+  space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
   a              also list quiet rows
   /              filter by text; esc clears
@@ -520,11 +543,23 @@ func (m ui) View() string {
 	if m.help {
 		return bold + "ws keys" + reset + "\n" + uiHelp + "\n" + dim + "? or esc to go back" + reset
 	}
-	body := max(1, m.height-2)
+	listW, body, prevW, prevH := m.split()
 	end := min(len(m.lines), m.top+body)
 	out := append([]string{}, m.lines[min(m.top, end):end]...)
 	for len(out) < body {
 		out = append(out, "")
+	}
+	if r, ok := m.selected(); ok && prevW > 0 {
+		pv := preview(r, m.rs, m.views, m.gh.Mine, m.w.root, m.now, prevW, prevH)
+		if prevH == body && listW < m.width { // side by side
+			for i := range out {
+				line := clip(out[i], listW)
+				out[i] = line + strings.Repeat(" ", max(0, listW-visible(line))) + dim + " │ " + reset + pv[i]
+			}
+		} else { // below the list
+			out = append(out, dim+strings.Repeat("─", m.width)+reset)
+			out = append(out, pv...)
+		}
 	}
 	status := m.note
 	switch {
@@ -536,6 +571,22 @@ func (m ui) View() string {
 		status = "only workspaces and sessions that need you (s for everything)"
 	}
 	return strings.Join(out, "\n") + "\n" + bold + short(status, m.width) + reset + "\n" + dim + short(uiKeys, m.width) + reset
+}
+
+// split divides the screen between the list and the preview of the selected
+// row: side by side when it is wide, otherwise the preview below. A preview
+// width of 0 means no preview.
+func (m ui) split() (listW, listH, prevW, prevH int) {
+	body := max(1, m.height-2)
+	switch {
+	case m.noPreview || m.width < 60 || body < 12:
+		return m.width, body, 0, 0
+	case m.width >= 140:
+		listW = min(max(64, m.width*45/100), 84)
+		return listW, body, m.width - listW - 3, body
+	}
+	prevH = max(6, body*2/5)
+	return m.width, body - prevH - 1, m.width, prevH
 }
 
 // interactive runs the list until the user quits.

@@ -19,6 +19,13 @@ in {
   };
 
   config = mkIf cfg.enable {
+    # The gh login, which the home directory would otherwise lose at reboot.
+    # It holds a GitHub token, so only its owner may read it.
+    systemd.tmpfiles.rules = [
+      "d /persist/home/.config/gh 0700 ${config.me.username} wheel - -"
+      "L+ /home/${config.me.username}/.config/gh - - - - /persist/home/.config/gh"
+    ];
+
     home-manager.users.${config.me.username} = {
       home.packages = with pkgs; [
         git-extras

@@ -74,8 +74,21 @@ func (p project) mainBranch() string {
 	return best
 }
 
+// loggedIn checks that gh has the user's own login, which everything here
+// acts with. It says what to do when it has not: the error gh itself gives
+// comes after a screen of unrelated output.
+func loggedIn() error {
+	if os.Getenv("GH_TOKEN") != "" || exec.Command("gh", "auth", "token").Run() == nil {
+		return nil
+	}
+	return fmt.Errorf("gh is not logged in to GitHub. Log in once with:\n\n  gh auth login\n")
+}
+
 // dash runs gh-dash on the configuration for the current projects.
 func dash(root, home string) error {
+	if err := loggedIn(); err != nil {
+		return err
+	}
 	path := filepath.Join(runDir(), "gh-dash.yml")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -100,6 +113,9 @@ func prURL(name string) (string, error) {
 
 // gh runs gh on the terminal. gh pages long output itself.
 func gh(args ...string) error {
+	if err := loggedIn(); err != nil {
+		return err
+	}
 	cmd := exec.Command("gh", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

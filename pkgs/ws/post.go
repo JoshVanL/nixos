@@ -188,6 +188,9 @@ func post(w world, name string) error {
 	if !term(os.Stdin) || !term(os.Stdout) {
 		return fmt.Errorf("ws post asks you to confirm each thing it posts, so it runs only on a terminal")
 	}
+	if err := loggedIn(); err != nil {
+		return err
+	}
 	m := prRE.FindStringSubmatch(pr)
 	repo, num := m[1]+"/"+m[2], m[3]
 

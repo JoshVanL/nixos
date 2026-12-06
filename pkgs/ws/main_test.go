@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -644,7 +645,7 @@ func TestProject(t *testing.T) {
 		t.Errorf("another author's pull request was grouped: %+v", others)
 	}
 	if lines := projectTable(projectViews(loadProjects(root), mine, rs, base.Add(time.Hour)), screen{}); len(lines) != 1 ||
-		!strings.Contains(lines[0], "wave 2 of 2") || !strings.Contains(lines[0], "1 pull request needs you") {
+		!strings.Contains(lines[0], "wave 2/2") || !strings.Contains(lines[0], "1 PR") {
 		t.Errorf("projects block: %q", lines)
 	}
 	if c := counts(rs); c[act] != 1 || c[turn] != 1 {
@@ -653,9 +654,16 @@ func TestProject(t *testing.T) {
 	var b strings.Builder
 	screen{now: base.Add(time.Hour)}.print(&b, rs, nil)
 	lines := strings.Split(b.String(), "\n")
-	i := slices.IndexFunc(lines, func(l string) bool { return strings.HasSuffix(l, " proj") })
-	if !strings.HasPrefix(lines[0], "1 need you now · 1 your turn") || i < 0 || !strings.HasPrefix(lines[i+1], "└  reply") {
+	// One row for the project, saying a pull request of its needs the user;
+	// the pull request has no row of its own. -w still lists it under.
+	i := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "● proj ") })
+	if !strings.HasPrefix(lines[0], "1 need you now · 1 your turn") || i < 0 || !strings.Contains(lines[i], "wave 2/2 · 1 PR") || strings.Contains(b.String(), "dapr/dapr#10") {
 		t.Errorf("screen:\n%s", b.String())
+	}
+	b.Reset()
+	screen{now: base.Add(time.Hour), wide: true}.print(&b, rs, nil)
+	if !regexp.MustCompile(`(?m)^└ +reply .*dapr/dapr#10`).MatchString(b.String()) {
+		t.Errorf("wide screen:\n%s", b.String())
 	}
 
 	// A running session keeps its own state.
@@ -833,8 +841,9 @@ func TestUI(t *testing.T) {
 		}
 	}
 	// Down walks the rows in screen order and stops at the last one shown.
+	// A project's pull request is part of its row, not a row to stop on.
 	press("j")
-	if r, _ := m.selected(); r.PR != "dapr/dapr#1" {
+	if r, _ := m.selected(); r.PR != "dapr/dapr#2" {
 		t.Errorf("after j: %+v", r)
 	}
 	press("j", "j", "j", "j")
@@ -876,6 +885,8 @@ func TestUI(t *testing.T) {
 		{"n", 0, "next proj"},
 		{"n", 2, ""},
 		{"v", 2, "view dapr/dapr#2"},
+		{"b", 2, "web dapr/dapr#2"},
+		{"b", 0, ""},
 		{"f", 2, "diff dapr/dapr#2"},
 		{"v", 0, ""},
 		{"p", 1, "project proj"},
@@ -1013,7 +1024,7 @@ func TestUIReview(t *testing.T) {
 	if r, ok := m.selected(); !ok || r.PR != "dapr/dapr#1" || !slices.Contains(m.rowOf, 0) {
 		t.Errorf("the filtered pull request is not on screen: %+v %v", r, m.rowOf)
 	}
-	if !strings.Contains(strings.Join(m.lines, "\n"), "●  reply") {
+	if !regexp.MustCompile(`● dapr/dapr#1 +reply`).MatchString(strings.Join(m.lines, "\n")) {
 		t.Errorf("an orphaned pull request is not drawn as a row of its own:\n%s", strings.Join(m.lines, "\n"))
 	}
 	// Ctrl+C quits even while a filter is typed.
@@ -1178,5 +1189,103 @@ https://github.com/dapr/dapr/pull/11146#discussion_r5
 	}
 	if got[3].Skip == "" || got[4].Skip != "" {
 		t.Errorf("missing thread or pull request comment: %+v %+v", got[3], got[4])
+	}
+}
+
+func TestCompactAndPreview(t *testing.T) {
+	now := time.Now()
+	long := strings.Repeat("word ", 400)
+	rs := []row{
+		{Kind: "github", Level: act, State: "review", PR: "dapr/dapr#1", Title: "Fix the thing " + long, Reason: "Review requested by @amy", URL: "https://github.com/dapr/dapr/pull/1",
+			Workspace: "dapr-pr-1", Stage: "draft ready", Lead: true, Since: now.Add(-30 * time.Hour)},
+		{Kind: "session", SessionID: "s", Level: turn, State: "idle", Workspace: "dapr-pr-1", Parent: "dapr/dapr#1", LastText: "Two findings.\n\n" + long, Since: now.Add(-time.Minute)},
+		{Kind: "github", Level: turn, State: "reply", PR: "o/r#2", Reason: "@bob requested changes", Since: now},
+		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#3", Reason: "CI failing", Stage: "Claude has a question", Since: now},
+		{Kind: "session", SessionID: "p", Level: working, State: "busy", Workspace: "a-project-with-a-very-long-name-indeed", Project: "a-project-with-a-very-long-name-indeed",
+			WaveN: 2, WavesTotal: 5, Goal: "The goal", Move: "[wave 2 of 5] carry on", Lead: true, Since: now},
+		{Kind: "github", Level: turn, State: "reply", PR: "o/r#4", Reason: "@cy replied", Title: "A child", Project: "a-project-with-a-very-long-name-indeed", Parent: "a-project-with-a-very-long-name-indeed", Since: now},
+	}
+	text := func(segs []seg) string {
+		var t []string
+		for _, s := range segs {
+			t = append(t, s.text+"/"+map[string]string{red: "red", green: "green", cyan: "cyan", yellow: "yellow", dim: "dim", "": "plain"}[s.colour])
+		}
+		return strings.Join(t, " ")
+	}
+	for i, want := range map[int]string{
+		0: "review/plain draft ready/green",
+		2: "changes requested/red",
+		3: "CI failing/red question/red",
+		4: "working/cyan wave 2/5/dim 1 PR/yellow",
+	} {
+		if got := text(tag(rs[i], kidsOf(rs, rs[i]))); got != want {
+			t.Errorf("tag of row %d = %q, want %q", i, got, want)
+		}
+	}
+
+	for _, width := range []int{50, 64, 120} {
+		lines, rowOf := screen{now: now, width: width, colour: true, selected: true, sel: 0}.layout(rs, nil)
+		n := 0
+		for i, l := range lines {
+			if visible(l) > width {
+				t.Errorf("width %d: line is %d wide: %q", width, visible(l), l)
+			}
+			if rowOf[i] >= 0 {
+				n++
+			}
+		}
+		if n != 4 { // the review's session and the project's pull request are folded in
+			t.Errorf("width %d: %d rows, want 4:\n%s", width, n, strings.Join(lines, "\n"))
+		}
+	}
+
+	check := func(name string, pv []string, w, h int, want ...string) {
+		t.Helper()
+		if len(pv) != h {
+			t.Errorf("%s: %d lines, want %d", name, len(pv), h)
+		}
+		all := strings.Join(pv, "\n")
+		for _, l := range pv {
+			if visible(l) > w {
+				t.Errorf("%s: line is %d wide, over %d: %q", name, visible(l), w, l)
+			}
+		}
+		for _, s := range want {
+			if !strings.Contains(all, s) {
+				t.Errorf("%s: missing %q in:\n%s", name, s, all)
+			}
+		}
+	}
+	check("pull request", preview(rs[0], rs, nil, nil, t.TempDir(), now, 70, 20), 70, 20,
+		"dapr/dapr#1", "Review requested by @amy", "draft ready (session idle 1m)", "Claude's last message", "Two findings.", "P post")
+	check("project", preview(rs[4], rs, nil, nil, t.TempDir(), now, 60, 16), 60, 16,
+		"The goal", "busy for now", "carry on", "Pull requests that need you", "o/r#4", "p project")
+	check("tiny", preview(rs[0], rs, nil, nil, t.TempDir(), now, 40, 3), 40, 3)
+
+	// Side by side when wide, the preview below when not, none when hidden.
+	m := ui{width: 160, height: 40, now: now, loaded: true, rs: rs}
+	if lw, lh, pw, ph := m.split(); lw >= 160 || pw <= 0 || lh != ph {
+		t.Errorf("wide split: %d %d %d %d", lw, lh, pw, ph)
+	}
+	m.render()
+	for _, l := range strings.Split(m.View(), "\n") {
+		if visible(l) > 160 {
+			t.Errorf("view line is %d wide: %q", visible(l), l)
+		}
+	}
+	if !strings.Contains(m.View(), "│") || !strings.Contains(m.View(), "Claude's last message") {
+		t.Errorf("no preview beside the list:\n%s", m.View())
+	}
+	m.width = 100
+	if lw, lh, pw, ph := m.split(); lw != 100 || pw != 100 || lh+ph+1 != 38 {
+		t.Errorf("narrow split: %d %d %d %d", lw, lh, pw, ph)
+	}
+	m.render()
+	if got := len(strings.Split(m.View(), "\n")); got != 40 {
+		t.Errorf("stacked view has %d lines, want 40", got)
+	}
+	next, _ := m.key(" ")
+	if _, _, pw, _ := next.(ui).split(); pw != 0 {
+		t.Errorf("space did not hide the preview")
 	}
 }

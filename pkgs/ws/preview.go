@@ -1,0 +1,240 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// The preview is the detail of the row selected in the interactive list:
+// what the list's rows leave out to stay readable. It is built only from
+// what is already on disk or in the watcher's snapshot, so moving the
+// selection costs nothing.
+
+// wrap breaks text into lines of at most width, keeping its own line breaks.
+func wrap(text string, width int) []string {
+	var out []string
+	width = max(width, 10)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(line, " \t")
+		if line == "" {
+			out = append(out, "")
+			continue
+		}
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		cur := ""
+		for _, w := range strings.Fields(line) {
+			for len([]rune(w)) > width { // a long URL or path
+				r := []rune(w)
+				if cur != "" {
+					out, cur = append(out, cur), ""
+				}
+				out, w = append(out, string(r[:width])), string(r[width:])
+			}
+			switch {
+			case cur == "":
+				cur = indent + w
+				if len([]rune(cur)) > width {
+					cur = w
+				}
+			case len([]rune(cur))+1+len([]rune(w)) > width:
+				out, cur = append(out, cur), w
+			default:
+				cur += " " + w
+			}
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+	}
+	return out
+}
+
+var drafts memo[int]
+
+// previewKeys are the keys that do something for a row.
+func previewKeys(r row) string {
+	switch {
+	case r.Kind == "github":
+		return "enter open its session   v view   f diff   b browser   P post   t terminal   d done   z snooze"
+	case target(r) == "":
+		return "this session runs in a plain terminal, outside ws"
+	case r.Project != "":
+		return "enter open   n next steps   p project   t terminal   d done   z snooze"
+	}
+	return "enter open   n next steps   t terminal   d done   z snooze"
+}
+
+// preview is the detail for row r, as lines no wider than width and no more
+// than height. all is every row, for the ones grouped under r.
+func preview(r row, all []row, views []projectView, mine []myPR, root string, now time.Time, width, height int) []string {
+	s := screen{colour: true, now: now, width: width}
+	var out []string
+	add := func(lines ...string) { out = append(out, lines...) }
+	field := func(name, value string) {
+		for i, l := range wrap(value, width-11) {
+			if i == 0 {
+				add(s.paint(dim, fmt.Sprintf("%-10s ", name)) + l)
+			} else {
+				add(strings.Repeat(" ", 11) + l)
+			}
+		}
+	}
+	// A heading takes a few lines at most; the detail below matters more.
+	head := func(text, colour string) {
+		lines := wrap(text, width)
+		if len(lines) > 3 {
+			lines = append(lines[:2], short(lines[2], width-1)+"…")
+		}
+		for _, l := range lines {
+			add(s.paint(colour, l))
+		}
+	}
+	kids := kidsOf(all, r)
+	said := r.LastText
+
+	if r.Kind == "github" {
+		add(s.paint(bold, r.PR))
+		head(r.Title, bold)
+		add(fmt.Sprintf("%s, %s", r.Reason, agoText(now.Sub(r.Since))), s.paint(dim, r.URL), "")
+		for _, m := range mine {
+			if m.PR == r.PR {
+				field("State", m.describe())
+			}
+		}
+		if r.Stage != "" {
+			stage := r.Stage
+			for _, k := range kids {
+				if k.Kind != "github" && k.State != "-" {
+					stage += fmt.Sprintf(" (session %s %s)", k.State, ago(now.Sub(k.Since)))
+					said = k.LastText
+				}
+			}
+			field("Review", stage)
+		}
+		if r.Workspace != "" {
+			field("Workspace", r.Workspace)
+			dir := filepath.Join(root, r.Workspace)
+			if n := drafts.get(dir+" "+r.PR, 10*time.Second, func() int { return len(findDrafts(dir, r.PR)) }); n > 0 {
+				field("Drafted", fmt.Sprintf("%d replies ready to post: P", n))
+			}
+		} else {
+			field("Workspace", "none yet: enter starts a session on it")
+		}
+		if !r.SnoozedUntil.IsZero() {
+			field("Snoozed", "until "+r.SnoozedUntil.Local().Format("15:04"))
+		}
+	} else {
+		add(s.paint(bold, r.Name()))
+		if r.Goal != "" {
+			head(r.Goal, bold)
+		} else if r.Task != "" {
+			head(r.Task, "")
+		}
+		add("")
+		state := r.State
+		if state == "-" {
+			state = "no session"
+		}
+		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
+		if r.Workspace != "" && r.Workspace != r.Name() {
+			field("Workspace", r.Workspace)
+		}
+		if r.Branches != "" {
+			field("Branches", r.Branches)
+		}
+		if next := strings.TrimPrefix(r.Move, wavePrefix(r)); next != "" {
+			field("Next", next)
+		}
+		if !r.SnoozedUntil.IsZero() {
+			field("Snoozed", "until "+r.SnoozedUntil.Local().Format("15:04"))
+		}
+		var need []row
+		for _, k := range kids {
+			if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+				need = append(need, k)
+			}
+		}
+		if len(need) > 0 {
+			add("", s.paint(bold, "Pull requests that need you"))
+			for _, k := range need {
+				var t []string
+				for _, sg := range tag(k, nil) {
+					t = append(t, s.paint(sg.colour, sg.text))
+				}
+				add(fmt.Sprintf("  %s  %s  %s", k.PR, strings.Join(t, s.paint(dim, " · ")), s.paint(dim, ago(now.Sub(k.Since)))))
+				add("    " + s.paint(dim, short(k.Title, width-4)))
+			}
+		}
+		for _, v := range views {
+			if v.Name != r.Project || r.Project == "" || len(v.Waves)+len(v.Other) == 0 {
+				continue
+			}
+			var b bytes.Buffer
+			printProject(&b, v, s)
+			page := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+			if len(page) > 3 { // its heading and status are above already
+				add("", s.paint(bold, "Waves"))
+				for _, l := range page[3:] {
+					add(clip(l, width))
+				}
+			}
+		}
+	}
+
+	if said != "" {
+		add("", s.paint(bold, "Claude's last message"))
+		for _, l := range wrap(said, width-2) {
+			add("  " + l)
+		}
+	}
+
+	// The keys stay on the last line; the text above gives way.
+	keys := s.paint(dim, short(previewKeys(r), width))
+	if height < 2 {
+		return []string{keys}
+	}
+	if len(out) > height-1 {
+		out = append(out[:height-2], s.paint(dim, "  ... (enter for the rest)"))
+	}
+	for len(out) < height-1 {
+		out = append(out, "")
+	}
+	return append(out, keys)
+}
+
+// clip cuts a line that may hold colour codes to width visible characters.
+func clip(s string, width int) string {
+	n, esc := 0, false
+	for i, r := range s {
+		switch {
+		case esc:
+			esc = r != 'm'
+		case r == '\033':
+			esc = true
+		default:
+			if n++; n > width {
+				return s[:i] + reset
+			}
+		}
+	}
+	return s
+}
+
+// visible is the width of a line without its colour codes.
+func visible(s string) int {
+	n, esc := 0, false
+	for _, r := range s {
+		switch {
+		case esc:
+			esc = r != 'm'
+		case r == '\033':
+			esc = true
+		default:
+			n++
+		}
+	}
+	return n
+}

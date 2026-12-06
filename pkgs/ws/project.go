@@ -354,6 +354,9 @@ func projectViews(ps map[string]project, mine []myPR, rs []row, now time.Time) [
 // projectTable is the projects in a line each: where each is in its waves,
 // its pull requests, its session, and what it needs from the user.
 func projectTable(views []projectView, s screen) []string {
+	if !s.wide {
+		return projectLines(views, s)
+	}
 	var lines [][]string
 	widths := make([]int, 6)
 	for _, v := range views {
@@ -371,7 +374,9 @@ func projectTable(views []projectView, s screen) []string {
 		case v.PullsWaiting > 1:
 			needs = fmt.Sprintf("%d pull requests need you", v.PullsWaiting)
 		}
-		if (v.Level == act || v.Level == turn) && v.State != "" && v.Next != "" {
+		if !s.wide {
+			needs = "" // the list's rows and the preview say it
+		} else if (v.Level == act || v.Level == turn) && v.State != "" && v.Next != "" {
 			if needs != "" {
 				needs += "; "
 			}
@@ -402,6 +407,44 @@ func projectTable(views []projectView, s screen) []string {
 			b.WriteString("  " + c + strings.Repeat(" ", widths[j+1]-len([]rune(c))))
 		}
 		out = append(out, strings.TrimRight(s.paint(levelColour(views[i].Level), "●")+b.String()+"  "+l[5], " "))
+	}
+	return out
+}
+
+// projectLines is projectTable at a glance: the name, the wave, the open
+// pull requests and a coloured word for where its session stands.
+func projectLines(views []projectView, s screen) []string {
+	nameW, waveW, openW := 0, 0, 0
+	cells := make([][3]string, len(views))
+	for i, v := range views {
+		wave := "no waves"
+		switch {
+		case v.Current > 0:
+			wave = fmt.Sprintf("wave %d/%d", v.Current, len(v.Waves))
+		case len(v.Waves) > 0:
+			wave = "waves done"
+		}
+		cells[i] = [3]string{v.Name, wave, fmt.Sprintf("%d open", v.Open)}
+		nameW, waveW, openW = max(nameW, len([]rune(v.Name))), max(waveW, len(wave)), max(openW, len(cells[i][2]))
+	}
+	if s.width > 0 {
+		nameW = min(nameW, max(12, s.width-2-2-waveW-2-openW-2-12))
+	}
+	pad := func(text string, w int) string { return text + strings.Repeat(" ", max(0, w-len([]rune(text)))) }
+	var out []string
+	for i, v := range views {
+		var t []string
+		for _, sg := range tag(row{State: v.State}, nil) {
+			t = append(t, s.paint(sg.colour, sg.text))
+		}
+		switch {
+		case v.PullsWaiting == 1:
+			t = append(t, s.paint(yellow, "1 PR"))
+		case v.PullsWaiting > 1:
+			t = append(t, s.paint(yellow, fmt.Sprintf("%d PRs", v.PullsWaiting)))
+		}
+		out = append(out, s.paint(levelColour(v.Level), "●")+" "+pad(short(cells[i][0], nameW), nameW)+"  "+
+			s.paint(dim, pad(cells[i][1], waveW)+"  "+pad(cells[i][2], openW))+"  "+strings.Join(t, s.paint(dim, " · ")))
 	}
 	return out
 }

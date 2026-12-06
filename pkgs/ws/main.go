@@ -746,6 +746,24 @@ Three keys come back into ws for the selected pull request:
 			},
 		},
 		&cobra.Command{
+			Use:               "web <pull request>",
+			Short:             "Open a pull request in the browser",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: onePR,
+			RunE: func(_ *cobra.Command, args []string) error {
+				url, err := prURL(args[0])
+				if err != nil {
+					return err
+				}
+				// Not waited for: a browser that has to start stays running.
+				if err := exec.Command("xdg-open", url).Start(); err != nil {
+					return fmt.Errorf("could not start a browser (%w); the link is %s", err, url)
+				}
+				fmt.Println(url)
+				return nil
+			},
+		},
+		&cobra.Command{
 			Use:   "post <pull request>",
 			Short: "Post what a session drafted for a pull request, each after you confirm it",
 			Long: `Go through what was drafted for a pull request and post what you confirm, as
@@ -1285,6 +1303,7 @@ type row struct {
 	Project, Parent, Goal, Wave  string
 	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
 	Lead                         bool      // the row the project's GitHub rows follow
+	LastText                     string    // a session: what Claude last said, for the preview
 	Stage                        string    // a pull request reviewed in its own workspace: how far that is
 	Drafted                      bool      // its review workspace holds a conversation, running or not
 	Raised                       bool      // its level was raised by one of its GitHub rows
@@ -1662,7 +1681,7 @@ func (w world) fast(now time.Time, ps map[string]project, c ghCache) ([]row, err
 func (w world) fillMove(r *row) {
 	switch r.Kind {
 	case "session":
-		r.Move = w.sessionMove(r.SessionID, r.State)
+		r.Move, r.LastText = w.sessionMove(r.SessionID, r.State)
 	case "job":
 		r.Move = jobNeeds(w.jobsDir, r.JobID)
 	}
@@ -1677,31 +1696,41 @@ func (w world) fillMove(r *row) {
 // sessionMove is moveText for a session's transcript. The watcher asks for
 // every session every few seconds, so the answer is kept until the
 // transcript changes.
-func (w world) sessionMove(id, state string) string {
+func (w world) sessionMove(id, state string) (text, last string) {
 	path := transcripts.get(id, time.Hour, func() string { return transcriptPath(w.projectsDir, id) })
 	if path == "" {
 		transcripts.forget(id) // not written yet: look again next time
-		return moveText(nil, state)
+		return moveText(nil, state), ""
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		return moveText(nil, state)
+		return moveText(nil, state), ""
 	}
 	stamp := fmt.Sprintf("%s %d %d", state, fi.ModTime().UnixNano(), fi.Size())
 	moves.mu.Lock()
 	defer moves.mu.Unlock()
 	if m, ok := moves.m[path]; ok && m.stamp == stamp {
-		return m.text
+		return m.text, m.last
 	}
 	if moves.m == nil {
 		moves.m = map[string]move{}
 	}
-	text := moveText(lastMessages(path, 512<<10), state)
-	moves.m[path] = move{stamp, text} // one per transcript, replaced as it grows
-	return text
+	msgs := lastMessages(path, 512<<10)
+	text = moveText(msgs, state)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" && msgs[i].Text != "" {
+			// Enough for a preview; the session has the rest.
+			if last = msgs[i].Text; len(last) > 6000 {
+				last = last[:6000]
+			}
+			break
+		}
+	}
+	moves.m[path] = move{stamp, text, last} // one per transcript, replaced as it grows
+	return text, last
 }
 
-type move struct{ stamp, text string }
+type move struct{ stamp, text, last string }
 
 var (
 	transcripts memo[string]

@@ -41,6 +41,7 @@ var groups = []struct {
 
 const (
 	red     = "\033[31m"
+	cyan    = "\033[36m"
 	yellow  = "\033[33m"
 	green   = "\033[32m"
 	dim     = "\033[2m"
@@ -163,6 +164,9 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 // layout is the screen as lines, and for each line the index in rs of the
 // row it shows, or -1.
 func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) {
+	if !s.wide {
+		return s.compact(rs, footer)
+	}
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
@@ -364,4 +368,224 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(js)
+}
+
+// seg is a piece of a row's tag, with the colour that says what it means:
+// red waits on an answer, green is ready to act on, cyan is Claude at work,
+// yellow is the user's move, dim is the rest.
+type seg struct{ text, colour string }
+
+// tag says in a few words where a row stands. kids are the rows grouped
+// under it: a project's pull requests, or the session reviewing a pull
+// request.
+func tag(r row, kids []row) []seg {
+	var out []seg
+	if r.Kind == "github" {
+		switch {
+		case r.State == "ci-fail":
+			out = append(out, seg{"CI failing", red})
+		case strings.HasSuffix(r.Reason, "requested changes"):
+			out = append(out, seg{"changes requested", red})
+		case r.State == "reply":
+			who, _, _ := strings.Cut(r.Reason, " ")
+			out = append(out, seg{"reply from " + who, ""})
+		default:
+			out = append(out, seg{r.State, ""})
+		}
+		switch r.Stage {
+		case "":
+		case "draft ready":
+			out = append(out, seg{r.Stage, green})
+		case "Claude is working on it":
+			out = append(out, seg{"working", cyan})
+		case "Claude has a question":
+			out = append(out, seg{"question", red})
+		case "draft saved, session stopped":
+			out = append(out, seg{"stopped", yellow})
+		case "not started":
+			out = append(out, seg{r.Stage, yellow})
+		default:
+			out = append(out, seg{"untracked", yellow})
+		}
+		if !r.SnoozedUntil.IsZero() {
+			out = append(out, seg{"snoozed", dim})
+		}
+		return out
+	}
+	switch r.State {
+	case "waiting":
+		out = append(out, seg{"question", red})
+	case "blocked":
+		out = append(out, seg{"blocked", red})
+	case "busy":
+		out = append(out, seg{"working", cyan})
+	case "idle", "idle+shell":
+		out = append(out, seg{"idle", yellow})
+	case "stalled", "untracked":
+		out = append(out, seg{r.State, yellow})
+	case "finished":
+		out = append(out, seg{"finished", green})
+	case "no-claude":
+		out = append(out, seg{"shell only", dim})
+	default:
+		out = append(out, seg{"no session", dim})
+	}
+	if r.WavesTotal > 0 {
+		if r.WaveN > 0 {
+			out = append(out, seg{fmt.Sprintf("wave %d/%d", r.WaveN, r.WavesTotal), dim})
+		} else {
+			out = append(out, seg{"waves done", green})
+		}
+	}
+	n, colour := 0, yellow
+	for _, k := range kids {
+		if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+			n++
+			if k.Level == act {
+				colour = red
+			}
+		}
+	}
+	switch {
+	case n == 1:
+		out = append(out, seg{"1 PR", colour})
+	case n > 1:
+		out = append(out, seg{fmt.Sprintf("%d PRs", n), colour})
+	}
+	if !r.SnoozedUntil.IsZero() {
+		out = append(out, seg{"snoozed", dim})
+	}
+	return out
+}
+
+// kidsOf are the rows grouped under a lead row.
+func kidsOf(rs []row, lead row) []row {
+	if !lead.Lead {
+		return nil
+	}
+	var out []row
+	for _, r := range rs {
+		if r.Parent != "" && r.Parent == lead.Name() {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// compact is the list at a glance: one line per piece of work, as a name, a
+// short coloured tag and how long it has waited. The sentences (titles, what
+// Claude last said) are for the preview and for -w.
+func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, s.summary(counts(rs)))
+	if s.account != "" {
+		put(-1, s.account)
+	}
+	if len(s.projects) > 0 {
+		put(-1, "")
+		put(-1, s.paint(bold, "PROJECTS"))
+		for _, l := range s.projects {
+			put(-1, l)
+		}
+	}
+
+	leads := map[string]bool{}
+	for _, r := range rs {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
+	// A row grouped under one that is listed is part of that row's tag.
+	var top []int
+	for i, r := range rs {
+		if (r.Parent == "" || !leads[r.Parent]) && (r.Level != quiet || s.all) {
+			top = append(top, i)
+		}
+	}
+	plain := func(segs []seg) string {
+		var t []string
+		for _, g := range segs {
+			t = append(t, g.text)
+		}
+		return strings.Join(t, " · ")
+	}
+	pad := func(text string, w int) string { return strings.Repeat(" ", max(0, w-len([]rune(text)))) }
+	nameW, tagW, ageW := 0, 0, 0
+	for _, i := range top {
+		nameW = max(nameW, len([]rune(rs[i].Name())))
+		tagW = max(tagW, len([]rune(plain(tag(rs[i], kidsOf(rs, rs[i]))))))
+		ageW = max(ageW, len(ago(s.now.Sub(rs[i].since()))))
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		// The name is what the row is; the tag gives way first, to a point.
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+
+	for _, g := range groups {
+		first := true
+		for _, i := range top {
+			r := rs[i]
+			if r.Level != g.level {
+				continue
+			}
+			if first {
+				put(-1, "")
+				put(-1, s.paint(bold+g.colour, g.title))
+				first = false
+			}
+			name := short(r.Name(), nameW)
+			segs := tag(r, kidsOf(rs, r))
+			whole := short(plain(segs), tagW)
+			age := ago(s.now.Sub(r.since()))
+			if s.selected && i == s.sel {
+				text := "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
+				put(i, reverse+bold+text+pad(text, s.width)+reset)
+				continue
+			}
+			var t []string
+			used := 0
+			for _, sg := range segs {
+				text := sg.text
+				if room := tagW - used; len([]rune(text)) > room {
+					if room < 2 {
+						break
+					}
+					text = short(text, room)
+				}
+				used += len([]rune(text)) + 3
+				t = append(t, s.paint(sg.colour, text))
+			}
+			ageColour := dim
+			if r.Level == act && r.State != "waiting" && r.State != "blocked" {
+				ageColour = red // it has waited past its limit
+			}
+			nameColour := ""
+			if r.Level == quiet {
+				nameColour = dim
+			}
+			put(i, s.paint(levelColour(r.Level), "●")+" "+s.paint(nameColour, name)+pad(name, nameW)+"  "+
+				strings.Join(t, s.paint(dim, " · "))+pad(whole, tagW)+"  "+pad(age, ageW)+s.paint(ageColour, age))
+		}
+	}
+
+	if s.next != "" || len(footer) > 0 {
+		put(-1, "")
+	}
+	if s.next != "" {
+		next := s.next
+		if s.width > 0 {
+			next = short(next, s.width)
+		}
+		put(-1, s.paint(bold, next))
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
 }
