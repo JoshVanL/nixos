@@ -462,7 +462,7 @@ drafts only; nothing is posted. Options after "--" are passed to claude.`,
 		Long: `Open the control Claude in this terminal, starting it if needed. With a
 question, it is typed in for you, so the answer appears when the view opens.
 The control Claude can see every session and the GitHub inbox, suggests what to
-do next, and can message a session after you approve it. Ctrl+\\ leaves it
+do next, and can message a session after you approve it. Ctrl+\ leaves it
 running and remembering the conversation.`,
 		Example: `  ws ask
   ws ask 'what should I do next?'
