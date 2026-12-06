@@ -2,7 +2,10 @@ package main
 
 import (
 	"fmt"
+	tea "github.com/charmbracelet/bubbletea"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -568,6 +571,7 @@ func TestProject(t *testing.T) {
 		}
 	}
 	setProject := func(s string) {
+		projects, touched = memo[map[string]project]{}, memo[time.Time]{} // forget what was read
 		write(filepath.Join(dir, "PROJECT.md"), s)
 		for _, f := range []string{"PROJECT.md", "dapr/.git/refs/heads/feat/x", "dapr/.git/packed-refs", ""} {
 			if err := os.Chtimes(filepath.Join(dir, f), base, base); err != nil {
@@ -759,5 +763,420 @@ func TestWorkspace(t *testing.T) {
 	}
 	if _, err := workspace(cfg, root, "task", []string{"not-a-repo"}); err == nil {
 		t.Errorf("a repo without an owner was accepted")
+	}
+}
+
+func TestDashConfig(t *testing.T) {
+	ps := map[string]project{
+		"proj": {Name: "proj", branches: map[string]map[string]bool{"dapr": {"feat": true, "old": true}, "docs": {"feat": true}}},
+		"bare": {Name: "bare"},
+	}
+	got := dashConfig(ps)
+	for _, want := range []string{
+		`filters: "is:open user-review-requested:@me"`, `title: "proj"`, `filters: "author:@me head:feat"`,
+		"command: ws open {{.RepoName}}#{{.PrNumber}}", "smartFilteringAtLaunch: false",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `"bare"`) || strings.Contains(got, "\t") {
+		t.Errorf("a project with no branch has a section, or the YAML has tabs:\n%s", got)
+	}
+	if u, err := prURL("dapr/dapr#12"); err != nil || u != "https://github.com/dapr/dapr/pull/12" {
+		t.Errorf("prURL: %q, %v", u, err)
+	}
+	if _, err := prURL("my-workspace"); err == nil {
+		t.Errorf("a workspace name was taken for a pull request")
+	}
+}
+
+func TestPrivateOverHTTPS(t *testing.T) {
+	dir := t.TempDir()
+	for repo, url := range map[string]string{"cloudgrid": "https://github.com/diagridio/cloudgrid", "dapr": "https://github.com/dapr/dapr"} {
+		if out, err := exec.Command("git", "init", "-q", filepath.Join(dir, repo)).CombinedOutput(); err != nil {
+			t.Skipf("git: %s", out)
+		}
+		if out, err := exec.Command("git", "-C", filepath.Join(dir, repo), "remote", "add", "origin", url).CombinedOutput(); err != nil {
+			t.Fatalf("%s", out)
+		}
+	}
+	cfg := config{OwnerTokens: map[string]string{"diagridio": "GH_TOKEN_DIAGRIDIO", "evil": "x; rm -rf"}}
+	privateOverHTTPS(cfg, dir)
+	privateOverHTTPS(cfg, dir) // a second run adds nothing
+	private, _ := os.ReadFile(filepath.Join(dir, "cloudgrid", ".git", "config"))
+	if strings.Count(string(private), `[url "https://github.com/diagridio/"]`) != 1 || !strings.Contains(string(private), "GH_TOKEN_DIAGRIDIO") {
+		t.Errorf("private clone:\n%s", private)
+	}
+	if public, _ := os.ReadFile(filepath.Join(dir, "dapr", ".git", "config")); strings.Contains(string(public), "insteadOf") {
+		t.Errorf("public clone was changed:\n%s", public)
+	}
+}
+
+func TestUI(t *testing.T) {
+	now := time.Now()
+	m := ui{width: 100, height: 30, now: now, loaded: true, rs: []row{
+		{Kind: "session", SessionID: "a", Level: act, State: "waiting", Workspace: "proj", Sandbox: "proj", Project: "proj", Lead: true, Since: now},
+		{Kind: "github", Level: act, State: "reply", PR: "dapr/dapr#1", Project: "proj", Parent: "proj", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "dapr/dapr#2", Since: now},
+		{Kind: "session", SessionID: "h", Level: turn, State: "idle", Workspace: "/keep/etc/nixos", Since: now},
+		{Kind: "workspace", Level: quiet, State: "-", Workspace: "old", Since: now},
+	}}
+	m.render()
+	if r, _ := m.selected(); r.SessionID != "a" {
+		t.Fatalf("first row not selected: %+v", r)
+	}
+	press := func(keys ...string) {
+		for _, k := range keys {
+			next, _ := m.key(k)
+			m = next.(ui)
+		}
+	}
+	// Down walks the rows in screen order and stops at the last one shown.
+	press("j")
+	if r, _ := m.selected(); r.PR != "dapr/dapr#1" {
+		t.Errorf("after j: %+v", r)
+	}
+	press("j", "j", "j", "j")
+	if r, _ := m.selected(); r.Workspace != "/keep/etc/nixos" {
+		t.Errorf("at the end: %+v (quiet rows are not listed)", r)
+	}
+	press("a", "G")
+	if r, _ := m.selected(); r.Workspace != "old" {
+		t.Errorf("with quiet rows: %+v", r)
+	}
+	// The filter narrows, and the selection moves to a row that is left.
+	press("/", "#", "2", "enter")
+	if r, _ := m.selected(); len(m.shown) != 1 || r.PR != "dapr/dapr#2" {
+		t.Errorf("filter: %d rows, selected %+v", len(m.shown), r)
+	}
+	press("esc")
+	if len(m.shown) != 5 {
+		t.Errorf("esc left the filter on: %d rows", len(m.shown))
+	}
+	// A click selects the line's row.
+	line := slices.Index(m.rowOf, 2)
+	next, _ := m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: line - m.top})
+	m = next.(ui)
+	if r, _ := m.selected(); r.PR != "dapr/dapr#2" {
+		t.Errorf("click: %+v", r)
+	}
+	if !strings.Contains(m.View(), reverse) || !strings.Contains(m.View(), "enter open") {
+		t.Errorf("view has no highlighted row or key line:\n%s", m.View())
+	}
+
+	for _, c := range []struct {
+		key  string
+		row  int
+		want string
+	}{
+		{"enter", 0, "open proj"},        // its sandbox
+		{"enter", 1, "open dapr/dapr#1"}, // the pull request's session
+		{"enter", 3, ""},                 // a session outside ws
+		{"n", 0, "next proj"},
+		{"n", 2, ""},
+		{"v", 2, "view dapr/dapr#2"},
+		{"f", 2, "diff dapr/dapr#2"},
+		{"v", 0, ""},
+		{"p", 1, "project proj"},
+		{"p", 2, ""},
+		{"d", 2, "done dapr/dapr#2"},
+		{"d", 0, "done proj"},
+		{"z", 0, "snooze proj"},
+	} {
+		a := keyAction(c.key, m.rs[c.row])
+		got := strings.Join(append(a.run, a.quiet...), " ")
+		if got != c.want || (c.want == "" && a.note == "") {
+			t.Errorf("%s on row %d: got %q (note %q), want %q", c.key, c.row, got, a.note, c.want)
+		}
+	}
+}
+
+func TestReviewFixes(t *testing.T) {
+	// After a switch the cached email still names the old account; when
+	// Anthropic cannot be asked, .current decides, and a switch is refused.
+	home := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	a := accounts{home: home, whois: func(string) (string, error) { return "", fmt.Errorf("offline") }}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	creds := func(tok string) string {
+		return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"expiresAt":%d}}`, tok, time.Now().Add(time.Hour).UnixMilli())
+	}
+	for name, email := range map[string]string{"a": "a@x", "b": "b@x", "c": "c@x"} {
+		write(a.creds(name), creds(name))
+		write(filepath.Join(a.dir(), name, "oauth-account.json"), fmt.Sprintf(`{"emailAddress":%q}`, email))
+	}
+	write(a.live(), creds("b"))
+	write(filepath.Join(a.dir(), ".current"), "b\n")
+	write(filepath.Join(home, ".claude.json"), `{"oauthAccount":{"emailAddress":"a@x"}}`) // stale
+	if got := a.liveName(); got != "b" {
+		t.Errorf("liveName = %q, want b", got)
+	}
+	if err := a.use("c"); err == nil {
+		t.Errorf("switched without knowing whose login is live")
+	}
+	if tok, _ := token(a.creds("a")); tok != "a" {
+		t.Errorf("account a's saved login was overwritten with %q", tok)
+	}
+
+	// The trust question is confirmed only with the cursor on Yes.
+	if trustOnYes("❯ No, exit\n  Yes, I trust this folder") || !trustOnYes("  No, exit\n❯ Yes, I trust this folder") {
+		t.Errorf("trustOnYes")
+	}
+
+	// A pull request from a default branch belongs to no workspace.
+	root := t.TempDir()
+	head := filepath.Join(root, "task", "dapr", ".git", "HEAD")
+	write(head, "ref: refs/heads/master\n")
+	if ws := prWorkspace(root, ghItem{PR: "dapr/dapr#5", HeadRef: "master"}, nil); ws != "" {
+		t.Errorf("a master pull request was tied to %q", ws)
+	}
+	write(head, "ref: refs/heads/feat\n")
+	if ws := prWorkspace(root, ghItem{PR: "dapr/dapr#5", HeadRef: "feat"}, nil); ws != "task" {
+		t.Errorf("a feature branch pull request: %q", ws)
+	}
+
+	// A repo named twice is cloned once; two repos for one directory are refused.
+	if _, err := workspace(config{Groups: map[string][]string{"g": {"x/one"}}}, root, "w", []string{"y/one", "g"}); err == nil || !strings.Contains(err.Error(), "both") {
+		t.Errorf("two repos into one directory: %v", err)
+	}
+	for _, bad := range []string{".", ".."} {
+		if _, err := workspace(config{}, root, bad, nil); err == nil {
+			t.Errorf("workspace %q was accepted", bad)
+		}
+	}
+
+	// The other accounts' saved logins are hidden from the sandbox.
+	write(a.creds("a"), creds("a"))
+	args := strings.Join(sandboxArgs(config{}, home, "josh", 1000, "/w/a", false), " ")
+	if !strings.Contains(args, "--tmpfs "+a.dir()) {
+		t.Errorf("sandbox can read the saved logins:\n%s", args)
+	}
+}
+
+func TestSnapshot(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	now := time.Now()
+	w := world{statePath: filepath.Join(t.TempDir(), "state.json")}
+	if _, ok := w.latest(now); ok {
+		t.Fatalf("a snapshot with none written")
+	}
+	writeSnapshot(snapshot{At: now, Rows: []row{
+		{Kind: "workspace", Workspace: "gone", Level: turn, Since: now},
+		{Kind: "github", PR: "dapr/dapr#1", Level: turn, Since: now.Add(-time.Hour)},
+		{Kind: "github", PR: "dapr/dapr#2", Level: turn, Since: now.Add(-time.Hour)},
+		{Kind: "session", Workspace: "proj", Level: act, Raised: true, RaisedSince: now.Add(-48 * time.Hour), Since: now, Move: "[wave 1 of 2] go"},
+	}, Views: []projectView{{Name: "proj"}}})
+	// Marked done or snoozed after the snapshot was written.
+	st := state{Parked: map[string]int64{"gone": now.UnixMilli(), "dapr/dapr#1": now.UnixMilli()}, Snoozed: map[string]int64{"dapr/dapr#2": now.Add(time.Hour).UnixMilli()}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := w.latest(now.Add(2 * time.Second))
+	if !ok || len(s.Rows) != 2 || s.Rows[0].PR != "dapr/dapr#2" || s.Rows[0].Level != quiet || len(s.Views) != 1 {
+		t.Fatalf("got %v %+v", ok, s.Rows)
+	}
+	if r := s.Rows[1]; !r.since().Equal(r.RaisedSince) || r.Move != "[wave 1 of 2] go" || now.Sub(r.since()) < 47*time.Hour {
+		t.Errorf("row lost fields in the snapshot: %+v", r)
+	}
+	if _, ok := w.latest(now.Add(time.Minute)); ok {
+		t.Errorf("a stale snapshot was used")
+	}
+}
+
+func TestUIReview(t *testing.T) {
+	now := time.Now()
+	m := ui{width: 100, height: 30, now: now, loaded: true, rs: []row{
+		{Kind: "session", SessionID: "a", Level: act, State: "idle", Workspace: "proj", Sandbox: "proj", Project: "proj", Lead: true, Since: now},
+		{Kind: "github", Level: act, State: "reply", PR: "dapr/dapr#1", Project: "proj", Parent: "proj", Since: now},
+	}}
+	m.render()
+	press := func(keys ...string) tea.Cmd {
+		var cmd tea.Cmd
+		for _, k := range keys {
+			var next tea.Model
+			next, cmd = m.key(k)
+			m = next.(ui)
+		}
+		return cmd
+	}
+	// A filter that keeps only a project's pull request still shows it.
+	press("/", "#", "1", "enter")
+	if r, ok := m.selected(); !ok || r.PR != "dapr/dapr#1" || !slices.Contains(m.rowOf, 0) {
+		t.Errorf("the filtered pull request is not on screen: %+v %v", r, m.rowOf)
+	}
+	if !strings.Contains(strings.Join(m.lines, "\n"), "●  reply") {
+		t.Errorf("an orphaned pull request is not drawn as a row of its own:\n%s", strings.Join(m.lines, "\n"))
+	}
+	// Ctrl+C quits even while a filter is typed.
+	press("/")
+	if cmd := press("ctrl+c"); cmd == nil {
+		t.Errorf("ctrl+c did nothing in the filter")
+	}
+	// With the keys shown, a row key does nothing.
+	m.filtering = false
+	press("?")
+	if cmd := press("d"); cmd != nil || m.lastDone != "" || !m.help {
+		t.Errorf("d acted behind the help")
+	}
+	press("esc")
+	if m.help {
+		t.Errorf("esc left the help open")
+	}
+	// A failed read is shown once, with no reload.
+	next, cmd := m.Update(failMsg("state.json: broken"))
+	if m = next.(ui); cmd != nil || m.note == "" || m.loading {
+		t.Errorf("failMsg: cmd %v note %q loading %v", cmd != nil, m.note, m.loading)
+	}
+}
+
+func TestReviewsAndResume(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, "sandbox", "workspace")
+	projectsDir := filepath.Join(home, ".claude", "projects")
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ws := range []string{"dapr-pr-1", "dapr-pr-2", "dapr-pr-3"} {
+		write(filepath.Join(root, ws, "CLAUDE.md"), "x")
+	}
+	// dapr-pr-2 was reviewed earlier by claude-d and has no session now.
+	dir2 := filepath.Join(root, "dapr-pr-2")
+	write(filepath.Join(projectsDir, notAlnum.ReplaceAllString(dir2, "-"), "old.jsonl"), `{"permissionMode":"default"}`)
+	newer := filepath.Join(projectsDir, notAlnum.ReplaceAllString(dir2, "-"), "new.jsonl")
+	write(newer, `{"permissionMode":"default"}`+"\n"+`{"permissionMode":"bypassPermissions"}`)
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(newer, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if got := resumeCommand(projectsDir, dir2, ""); got != "claude-d --resume 'new'" {
+		t.Errorf("resumeCommand = %q", got)
+	}
+	if got := resumeCommand(projectsDir, filepath.Join(root, "dapr-pr-3"), ""); got != "" {
+		t.Errorf("a workspace with no conversation resumes %q", got)
+	}
+
+	now := time.Now()
+	idle := session{SessionID: "s1", Cwd: filepath.Join(root, "dapr-pr-1"), Status: "idle", StatusUpdatedAt: now.Add(-10 * time.Minute).UnixMilli()}
+	rs := rows(root, nil, []session{idle}, nil, nil, ghCache{Items: []ghItem{
+		{PR: "dapr/dapr#1", State: "review", Reason: "Review requested by @a", Since: now.Add(-time.Hour)},
+		{PR: "dapr/dapr#2", State: "review", Reason: "Review requested by @b", Since: now.Add(-2 * time.Hour)},
+		{PR: "dapr/dapr#3", State: "review", Reason: "Review requested by @c", Since: now.Add(-3 * time.Hour)},
+		{PR: "dapr/dapr#4", State: "review", Reason: "Review requested by @d", Since: now.Add(-4 * time.Hour)},
+	}}, state{}, now)
+	stage := map[string]string{}
+	for i, r := range rs {
+		if r.Kind == "github" {
+			stage[r.PR] = r.Stage
+		}
+		// The session reviewing #1 sits right under it.
+		if r.SessionID == "s1" && (r.Parent != "dapr/dapr#1" || rs[i-1].PR != "dapr/dapr#1") {
+			t.Errorf("the review session is not under its pull request: %+v after %+v", r, rs[i-1])
+		}
+	}
+	want := map[string]string{"dapr/dapr#1": "draft ready", "dapr/dapr#2": "draft saved, session stopped", "dapr/dapr#3": "not started", "dapr/dapr#4": ""}
+	if !maps.Equal(stage, want) {
+		t.Errorf("stages = %v, want %v", stage, want)
+	}
+	if c := counts(rs); c[turn] != 4 {
+		t.Errorf("counts = %v: a review and its session are one thing to do", c)
+	}
+
+	// The list of running sandboxes survives everything stopping.
+	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
+	hs := []holder{{Name: "dapr-pr-1", Dir: filepath.Join(root, "dapr-pr-1")}, {Name: "control", Dir: "/c"}}
+	noteRunning(statePath, hs, []row{{Sandbox: "dapr-pr-1", SessionID: "s1"}})
+	noteRunning(statePath, nil, nil) // a logout: nothing running
+	got := stopped(statePath, nil)
+	if len(got) != 1 || got[0].Session != "s1" || got[0].Dir != filepath.Join(root, "dapr-pr-1") {
+		t.Errorf("stopped = %+v", got)
+	}
+	if len(warnings(statePath, nil)) != 1 || len(stopped(statePath, hs)) != 0 {
+		t.Errorf("warnings or stopped with it running again")
+	}
+	forgetRunning(statePath, filepath.Join(root, "dapr-pr-1")) // ws kill
+	if len(stopped(statePath, nil)) != 0 {
+		t.Errorf("a killed sandbox is still listed for resume")
+	}
+}
+
+func TestDrafts(t *testing.T) {
+	text := `# Replies (not posted)
+
+## dapr/dapr#11146
+
+https://github.com/dapr/dapr/pull/11146#discussion_r4574618995 (go.mod block)
+Restored the block verbatim.
+
+Second paragraph.
+
+https://github.com/dapr/dapr/pull/11146#discussion_r4574619052
+One line.
+
+## 3. Fenced (Copilot, fixed)
+https://github.com/dapr/dapr/pull/11147#discussion_r4574623103
+
+<!-- reply 4574623103 -->
+## A heading inside
+Body.
+<!-- end -->
+Notes for Josh, not posted.
+
+https://github.com/dapr/dapr/pull/11146
+A comment on the pull request.
+
+## Notes
+https://github.com/dapr/dapr/pull/11146#issuecomment-99 (context)
+Not a reply.
+
+https://github.com/dapr/dapr/pull/11146#discussion_r5
+`
+	ds := parseDrafts("f.md", text)
+	if len(ds) != 4 {
+		t.Fatalf("got %d drafts: %+v", len(ds), ds)
+	}
+	if d := ds[0]; d.PR != "dapr/dapr#11146" || d.Thread != 4574618995 || d.Label != "go.mod block" || d.Body != "Restored the block verbatim.\n\nSecond paragraph." {
+		t.Errorf("first: %+v", d)
+	}
+	if d := ds[2]; d.PR != "dapr/dapr#11147" || d.Body != "## A heading inside\nBody." {
+		t.Errorf("fenced: %+v", d)
+	}
+	if d := ds[3]; d.Thread != 0 || d.Body != "A comment on the pull request." {
+		t.Errorf("comment: %+v", d)
+	}
+
+	c := func(id, replyTo int64, who string) reviewComment {
+		r := reviewComment{ID: id, InReplyTo: replyTo, Path: "a.go", Line: 7, Body: "why?"}
+		r.User.Login = who
+		return r
+	}
+	got := []draft{{Thread: 1}, {Thread: 2}, {Thread: 3}, {Thread: 9}, {}}
+	annotate(got, []reviewComment{c(1, 0, "bob"), c(2, 0, "bob"), c(20, 2, "Josh"), c(30, 0, "bob"), c(3, 30, "amy")}, "josh")
+	if got[0].Skip != "" || !strings.Contains(got[0].Context, "a.go:7  @bob wrote:") {
+		t.Errorf("open thread: %+v", got[0])
+	}
+	if got[1].Skip == "" {
+		t.Errorf("a thread the user already answered is offered again")
+	}
+	if got[2].Thread != 30 || got[2].Skip != "" {
+		t.Errorf("a link to a reply must attach to the thread's first comment: %+v", got[2])
+	}
+	if got[3].Skip == "" || got[4].Skip != "" {
+		t.Errorf("missing thread or pull request comment: %+v %+v", got[3], got[4])
 	}
 }

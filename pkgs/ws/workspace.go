@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -71,7 +72,7 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 	if strings.HasPrefix(name, "-") {
 		return "", fmt.Errorf("unknown option: %s", name)
 	}
-	if name == controlName || strings.ContainsAny(name, "/") {
+	if name == controlName || name == "." || name == ".." || strings.ContainsAny(name, "/") {
 		return "", fmt.Errorf("a workspace cannot be named %q", name)
 	}
 	dir := filepath.Join(root, name)
@@ -89,11 +90,24 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 	}
 	// All of them before any clone starts: a typo must not leave clones
 	// running behind an error.
+	// A repo named twice (directly and through a group, or by two groups)
+	// is cloned once.
+	byDir := map[string]string{}
+	var once []string
 	for _, repo := range all {
-		if owner, reponame, ok := strings.Cut(repo, "/"); !ok || owner == "" || reponame == "" || strings.Contains(reponame, "/") {
+		owner, reponame, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || reponame == "" || strings.Contains(reponame, "/") {
 			return "", fmt.Errorf("%q is neither a repo group nor owner/repo", repo)
 		}
+		switch other, seen := byDir[reponame]; {
+		case seen && other != repo:
+			return "", fmt.Errorf("%s and %s would both be cloned into %s", other, repo, reponame)
+		case !seen:
+			byDir[reponame] = repo
+			once = append(once, repo)
+		}
 	}
+	all = once
 	var wg sync.WaitGroup
 	failed := make(chan string, len(all))
 	for _, repo := range all {
@@ -154,3 +168,43 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 	}
 	return dir, nil
 }
+
+// privateOverHTTPS keeps the clones of owners with a token (private repos)
+// on HTTPS with that token, in every clone of the workspace at dir. The
+// user's own git config sends such owners over SSH, which a sandbox cannot
+// use (it has no key) and which on the host asks for the hardware key on
+// every connection. The "fork" remote is left alone: pushing is the user's.
+//
+// The rewrite of the owner's URL to itself wins over the user's rule by
+// being one character longer. The token is the owner's in a sandbox, and
+// gh's own on the host. cdpr sets the same on its review clones.
+func privateOverHTTPS(cfg config, dir string) {
+	configs, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "config"))
+	for _, f := range configs {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for owner, env := range cfg.OwnerTokens {
+			url := "https://github.com/" + owner + "/"
+			if !strings.Contains(string(b), "github.com/"+owner+"/") && !strings.Contains(string(b), "github.com:"+owner+"/") {
+				continue
+			}
+			if strings.Contains(string(b), `[url "`+url+`"]`) || !envName.MatchString(env) {
+				continue
+			}
+			clone := filepath.Dir(filepath.Dir(f))
+			for k, v := range map[string]string{
+				"url." + url + ".insteadOf":            url,
+				"credential.https://github.com.helper": `!f() { echo username=x-access-token; echo "password=${` + env + `:-${GH_TOKEN:-$(gh auth token 2>/dev/null)}}"; }; f`,
+			} {
+				if out, err := exec.Command("git", "-C", clone, "config", k, v).CombinedOutput(); err != nil {
+					fmt.Fprintf(os.Stderr, "ws: %s: git config %s: %s\n", clone, k, strings.TrimSpace(string(out)))
+				}
+			}
+		}
+	}
+}
+
+// envName is a name that is safe to put in a shell snippet.
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

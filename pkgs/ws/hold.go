@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -123,26 +124,65 @@ func trust(name, dir string) {
 		} `json:"projects"`
 	}
 	if b, err := os.ReadFile(filepath.Join(home, ".claude.json")); err == nil && json.Unmarshal(b, &cfg) == nil {
-		if cfg.Projects[dir].Trusted || cfg.Projects[resolve(dir)].Trusted {
-			return // it will not ask
+		// Trust in a directory covers those inside it.
+		for _, d := range []string{dir, resolve(dir)} {
+			for ; d != "/" && d != "."; d = filepath.Dir(d) {
+				if cfg.Projects[d].Trusted {
+					return // it will not ask
+				}
+			}
 		}
 	}
 	target := "=" + name + ":"
-	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+	began := time.Now()
+	// Claude can take a while to start on a busy machine.
+	for end := began.Add(90 * time.Second); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
 		screen, err := tmux("capture-pane", "-p", "-t", target).Output()
 		if err != nil {
 			return
 		}
+		// Its status file is written once it is past any first question.
+		files, _ := filepath.Glob(filepath.Join(sessionsFolder(home, dir), "*.json"))
+		for _, f := range files {
+			if fi, err := os.Stat(f); err == nil && fi.ModTime().After(began.Add(-2*time.Second)) {
+				return
+			}
+		}
 		if !strings.Contains(string(screen), "Yes, I trust this folder") {
 			continue
 		}
-		// The cursor starts on "No, exit"; "Yes" is the next line.
-		_ = tmux("send-keys", "-t", target, "Down").Run()
-		time.Sleep(200 * time.Millisecond)
-		_ = tmux("send-keys", "-t", target, "Enter").Run()
+		// The dialog ignores keys for a moment after it opens, and Enter on
+		// "No, exit" would quit Claude: confirm only once the cursor is seen
+		// on "Yes". The cursor wraps, so Down is pressed only while it is not.
+		for range 20 {
+			time.Sleep(400 * time.Millisecond)
+			screen, _ = tmux("capture-pane", "-p", "-t", target).Output()
+			switch {
+			case !strings.Contains(string(screen), "Yes, I trust this folder"):
+				return // answered
+			case trustOnYes(string(screen)):
+				_ = tmux("send-keys", "-t", target, "Enter").Run()
+			default:
+				_ = tmux("send-keys", "-t", target, "Down").Run()
+			}
+		}
 		return
 	}
 }
+
+// trustOnYes reports whether the trust question's cursor is on "Yes".
+func trustOnYes(screen string) bool {
+	for _, l := range strings.Split(screen, "\n") {
+		if strings.Contains(l, "Yes, I trust this folder") {
+			return strings.Contains(l, "❯")
+		}
+	}
+	return false
+}
+
+// errStuck is send's error for a message that was typed in but left the
+// session on a menu.
+var errStuck = errors.New("stuck on a menu")
 
 // holderIn returns the sandbox running for the workspace at dir, or for dir
 // itself outside the workspaces. A workspace has at most one sandbox: every
@@ -178,6 +218,7 @@ func start(root, dir, command string) (string, error) {
 	if h, ok := holderIn(root, dir); ok {
 		return "", fmt.Errorf("%s already has a sandbox running: ws open %s", filepath.Base(dir), h.Name)
 	}
+	privateOverHTTPS(loadConfig(), dir)
 	// tmux reserves "." and ":" in session names.
 	name := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
 	if name == controlName { // `ws control` finds its session by that name
@@ -252,12 +293,12 @@ func attach(h holder) error {
 }
 
 // open shows the sandbox for the workspace at dir, starting it when the
-// workspace has none. A sandbox another window already shows is shown here
-// too, never duplicated.
-func open(root, dir string) error {
+// workspace has none, with command run in it first. A sandbox another window
+// already shows is shown here too, never duplicated.
+func open(root, dir, command string) error {
 	h, ok := holderIn(root, dir)
 	if !ok {
-		name, err := start(root, dir, "")
+		name, err := start(root, dir, command)
 		if err != nil {
 			return err
 		}
@@ -447,7 +488,7 @@ func send(root, sessionsDir, home, name, text string) error {
 	time.Sleep(1500 * time.Millisecond)
 	for _, s := range sessionsIn(h, sessionsDir) {
 		if s.Status == "waiting" {
-			return fmt.Errorf("sent, but %s is now showing a menu or question and is stuck until it is answered: ws open %s", name, name)
+			return fmt.Errorf("sent, but %s is now showing a menu or question and is stuck until it is answered: ws open %s%.0w", name, name, errStuck)
 		}
 	}
 	return nil
@@ -517,6 +558,17 @@ func prep(root, pr string, claudeArgs []string) (string, error) {
 	if h, ok := holderIn(root, filepath.Join(root, ws)); ok {
 		fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
 		return h.Name, nil
+	}
+
+	// Work already done on it is carried on, not started over.
+	home, _ := os.UserHomeDir()
+	if cmd := resumeCommand(filepath.Join(home, ".claude", "projects"), filepath.Join(root, ws), ""); cmd != "" && len(claudeArgs) == 0 {
+		name, err := start(root, filepath.Join(root, ws), cmd)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(os.Stderr, "started %s on %s, resuming its earlier conversation\n", name, pr)
+		return name, nil
 	}
 
 	words := []string{"claude"}

@@ -1,0 +1,546 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+// The interactive list: what `ws` shows on a terminal. The same screen as
+// `ws -1` prints, kept current, with a selected row to act on. Every action
+// runs the ws command the user could have typed, so the list has no rules of
+// its own (one sandbox per workspace included).
+
+type ui struct {
+	w    world
+	home string
+
+	rs    []row
+	gh    ghCache
+	jobs  []job
+	views []projectView
+	acct  string
+	warn  []string // workspaces left with two sandboxes
+	now   time.Time
+
+	sel        string // key of the selected row, which survives a refresh
+	top        int    // first line shown
+	width      int
+	height     int
+	all        bool // list QUIET rows
+	sessions   bool // only workspaces and sessions that need the user
+	filter     string
+	filtering  bool   // typing the filter
+	help       bool   // the keys are shown
+	note       string // the result of the last action
+	lastDone   string // for undo
+	lines      []string
+	rowOf      []int // per line, index into shown, or -1
+	shown      []row
+	refreshing bool
+	loading    bool // a load is under way; the next tick waits for it
+	loaded     bool
+}
+
+type (
+	rowsMsg struct {
+		rs    []row
+		gh    ghCache
+		views []projectView
+		warn  []string
+		now   time.Time
+	}
+	acctMsg  string
+	failMsg  string // the rows could not be read; no reload, which would fail the same way at once
+	jobsMsg  []job
+	noteMsg  string
+	tickMsg  time.Time
+	fetchMsg struct{ err error }
+)
+
+// key identifies a row across refreshes.
+func rowKey(r row) string {
+	if r.SessionID != "" {
+		return "s:" + r.SessionID
+	}
+	return r.Kind + ":" + r.Name()
+}
+
+func (m ui) Init() tea.Cmd {
+	// The rows first: the slower lookups would only compete with them.
+	return tea.Batch(m.load(), tick())
+}
+
+func tick() tea.Cmd {
+	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+// load gathers the rows off the UI's thread. Background jobs are slow to
+// list, so they come from their own, rarer command.
+func (m ui) load() tea.Cmd {
+	w, jobs := m.w, m.jobs
+	return func() tea.Msg {
+		now := time.Now()
+		c, _ := loadGitHub()
+		// The watcher's snapshot when there is one: instant.
+		if s, ok := w.latest(now); ok {
+			return rowsMsg{rs: s.Rows, gh: c, views: s.Views, warn: s.Warn, now: now}
+		}
+		st, err := loadState(w.statePath)
+		if err != nil {
+			return failMsg(err.Error())
+		}
+		ps := loadProjects(w.root)
+		hs := holders(w.root)
+		rs := rows(w.root, ps, liveSessions(w.sessionsDir), jobs, hs, c, st, now)
+		w.fill(rs)
+		return rowsMsg{rs: rs, gh: c, views: projectViews(ps, c.Mine, rs, now), warn: warnings(w.statePath, hs), now: now}
+	}
+}
+
+// Background sessions and the account's usage are slow to ask for (the
+// Claude CLI, the network), so they come on their own, about once a minute.
+func (m ui) loadJobs() tea.Cmd {
+	home := m.home
+	return tea.Batch(
+		func() tea.Msg { return jobsMsg(blockedJobs()) },
+		func() tea.Msg {
+			return acctMsg(accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), screen{colour: true}))
+		},
+	)
+}
+
+// ws runs a ws command on the terminal, with the list put aside meanwhile.
+func (m ui) ws(args ...string) tea.Cmd {
+	self, err := exec.LookPath("ws")
+	if err != nil {
+		self, _ = os.Executable()
+	}
+	// What prints and exits would vanish with the list drawn back over it:
+	// a page stays until Enter, and so does any command's error.
+	script := `"$0" "$@" || { printf '\n[that failed; Enter to go back to ws] '; read -r _; }`
+	if args[0] == "project" || args[0] == "view" || args[0] == "diff" || args[0] == "post" {
+		script = `"$0" "$@"; printf '\n[Enter to go back to ws] '; read -r _`
+	}
+	cmd := exec.Command("sh", append([]string{"-c", script, self}, args...)...)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if err != nil {
+			return noteMsg(fmt.Sprintf("ws %s: %s", strings.Join(args, " "), err))
+		}
+		return noteMsg("")
+	})
+}
+
+// quiet runs a ws command that prints nothing worth a screen, and shows
+// what it said.
+func (m ui) quiet(done string, args ...string) tea.Cmd {
+	return func() tea.Msg {
+		self, err := exec.LookPath("ws")
+		if err != nil {
+			self, _ = os.Executable()
+		}
+		out, err := exec.Command(self, args...).CombinedOutput()
+		if err != nil {
+			return noteMsg(strings.TrimSpace(string(out)))
+		}
+		return noteMsg(done)
+	}
+}
+
+// action is what a key does to the selected row: a ws command to show on the
+// terminal (run), one to run out of sight (quiet, with the note to show
+// after), or just a note when the key does not apply to the row.
+type action struct {
+	run   []string
+	quiet []string
+	note  string
+}
+
+// target is the name `ws open`, `ws next` and the like take for a row.
+func target(r row) string {
+	switch {
+	case r.Kind == "github":
+		return r.PR
+	case r.Sandbox != "":
+		return r.Sandbox
+	case r.Workspace != "" && !filepath.IsAbs(r.Workspace):
+		return r.Workspace
+	}
+	return ""
+}
+
+func keyAction(key string, r row) action {
+	name := target(r)
+	outside := fmt.Sprintf("%s runs in a plain terminal, outside ws: go to its window", r.Name())
+	switch key {
+	case "enter":
+		if name == "" {
+			return action{note: outside}
+		}
+		return action{run: []string{"open", name}}
+	case "n":
+		if r.Kind == "github" || name == "" {
+			return action{note: "n asks a session for your next steps: pick a session or workspace row"}
+		}
+		return action{run: []string{"next", name}}
+	case "v", "f", "P":
+		if r.Kind != "github" {
+			return action{note: "v, f and P are for a pull request: pick a GitHub row"}
+		}
+		return action{run: []string{map[string]string{"v": "view", "f": "diff", "P": "post"}[key], r.PR}}
+	case "p":
+		if r.Project == "" {
+			return action{note: r.Name() + " is not part of a project"}
+		}
+		return action{run: []string{"project", r.Project}}
+	case "d":
+		k := r.Name()
+		if r.Kind != "github" {
+			k = r.Workspace
+		}
+		return action{quiet: []string{"done", k}, note: "done: " + k + " (u to undo)"}
+	case "z":
+		return action{quiet: []string{"snooze", r.Name()}, note: "snoozed " + r.Name() + " for 1h"}
+	}
+	return action{}
+}
+
+func (m ui) selected() (row, bool) {
+	for _, r := range m.shown {
+		if rowKey(r) == m.sel {
+			return r, true
+		}
+	}
+	return row{}, false
+}
+
+// move moves the selection by n rows among those on screen.
+func (m *ui) move(n int) {
+	if len(m.shown) == 0 {
+		return
+	}
+	// In the order the screen lists them, which groups children under
+	// their project.
+	var order []string
+	for _, i := range m.rowOf {
+		if i >= 0 {
+			order = append(order, rowKey(m.shown[i]))
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+	at := slices.Index(order, m.sel)
+	if at < 0 {
+		at = 0
+	} else {
+		at = min(max(at+n, 0), len(order)-1)
+	}
+	m.sel = order[at]
+}
+
+// render lays the screen out again from the rows and settings.
+func (m *ui) render() {
+	m.shown = m.shown[:0]
+	for _, r := range m.rs {
+		if m.sessions && (r.Kind == "github" || (r.Level != act && r.Level != turn)) {
+			continue
+		}
+		if m.filter != "" && !strings.Contains(strings.ToLower(r.Name()+" "+r.State+" "+r.Move+" "+r.Project), strings.ToLower(m.filter)) {
+			continue
+		}
+		m.shown = append(m.shown, r)
+	}
+	s := screen{now: m.now, colour: true, width: m.width, all: m.all, account: m.acct, selected: true, sel: -1}
+	if m.sel == "" || !slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel && (r.Level != quiet || m.all) }) {
+		m.sel = ""
+		for _, r := range m.shown {
+			if r.Level != quiet || m.all {
+				m.sel = rowKey(r)
+				break
+			}
+		}
+	}
+	s.sel = slices.IndexFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel })
+	s.projects = projectTable(m.views, s)
+	s.next = nextLine(m.rs, m.now)
+	m.lines, m.rowOf = s.layout(m.shown, m.warn)
+
+	// Keep the selected line in view, with the headings above it when the
+	// selection is near the top.
+	body := max(1, m.height-2)
+	at := slices.Index(m.rowOf, s.sel)
+	switch {
+	case at < 0 || len(m.lines) <= body:
+		m.top = 0
+	case at < m.top+1:
+		m.top = max(0, at-1)
+	case at >= m.top+body:
+		m.top = at - body + 1
+	}
+	if at >= 0 && at < body {
+		m.top = 0
+	}
+}
+
+func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+	case rowsMsg:
+		first := !m.loaded
+		m.loading, m.loaded = false, true
+		if first {
+			m.rs, m.gh, m.views, m.warn, m.now = msg.rs, msg.gh, msg.views, msg.warn, msg.now
+			m.render()
+			return m, m.loadJobs()
+		}
+		m.rs, m.gh, m.views, m.warn, m.now = msg.rs, msg.gh, msg.views, msg.warn, msg.now
+	case acctMsg:
+		m.acct = string(msg)
+	case jobsMsg:
+		m.jobs = msg
+	case failMsg:
+		m.loading, m.loaded, m.note = false, true, string(msg)
+	case noteMsg:
+		m.note = string(msg)
+		m.render()
+		return m, m.load()
+	case fetchMsg:
+		m.refreshing = false
+		m.note = "GitHub refreshed"
+		if msg.err != nil {
+			m.note = "GitHub not refreshed: " + msg.err.Error()
+		}
+		m.render()
+		return m, m.load()
+	case tickMsg:
+		cmds := []tea.Cmd{tick()}
+		if !m.loading {
+			m.loading = true
+			cmds = append(cmds, m.load())
+		}
+		if time.Time(msg).Second() < 3 { // about once a minute
+			cmds = append(cmds, m.loadJobs())
+		}
+		return m, tea.Batch(cmds...)
+	case tea.MouseMsg:
+		if msg.Action != tea.MouseActionPress || m.help {
+			break
+		}
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.move(-1)
+		case tea.MouseButtonWheelDown:
+			m.move(1)
+		case tea.MouseButtonLeft:
+			if l := m.top + msg.Y; l >= 0 && l < len(m.rowOf) && m.rowOf[l] >= 0 {
+				k := rowKey(m.shown[m.rowOf[l]])
+				if k == m.sel { // a click on the selected row opens it
+					return m.key("enter")
+				}
+				m.sel = k
+			}
+		}
+	case tea.KeyMsg:
+		// Typed text can arrive several characters at once (a paste, or
+		// fast typing), which is not a key with a name.
+		if m.filtering && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace) {
+			m.filter += string(msg.Runes)
+			m.render()
+			return m, nil
+		}
+		return m.key(msg.String())
+	}
+	m.render()
+	return m, nil
+}
+
+func (m ui) key(k string) (tea.Model, tea.Cmd) {
+	if k == "ctrl+c" {
+		return m, tea.Quit
+	}
+	// With the keys shown, nothing may act on the row hidden behind them.
+	if m.help {
+		switch k {
+		case "q":
+			return m, tea.Quit
+		case "?", "esc", "enter":
+			m.help = false
+		}
+		m.render()
+		return m, nil
+	}
+	if m.filtering {
+		switch k {
+		case "enter":
+			m.filtering = false
+		case "esc":
+			m.filtering, m.filter = false, ""
+		case "backspace":
+			if r := []rune(m.filter); len(r) > 0 {
+				m.filter = string(r[:len(r)-1])
+			}
+		default:
+			if len([]rune(k)) == 1 {
+				m.filter += k
+			}
+		}
+		m.render()
+		return m, nil
+	}
+	m.note = ""
+	var cmd tea.Cmd
+	switch k {
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "esc":
+		m.filter, m.help = "", false
+	case "?":
+		m.help = !m.help
+	case "up", "k":
+		m.move(-1)
+	case "down", "j":
+		m.move(1)
+	case "pgup":
+		m.move(-10)
+	case "pgdown":
+		m.move(10)
+	case "home", "g":
+		m.move(-1 << 20)
+	case "end", "G":
+		m.move(1 << 20)
+	case "a":
+		m.all = !m.all
+	case "s":
+		m.sessions = !m.sessions
+	case "/":
+		m.filtering = true
+	case "t":
+		// A shell on the host in the row's directory: for diffs, commits and
+		// pushes, which the sandbox is not for. Exiting it comes back here.
+		r, ok := m.selected()
+		name := target(r)
+		if r.Kind != "github" && r.Workspace != "" {
+			name = r.Workspace
+		}
+		dir, err := pathOf(m.w, name)
+		if !ok || name == "" || err != nil {
+			if dir = r.Workspace; !filepath.IsAbs(dir) {
+				m.note = "no directory for this row yet"
+				if err != nil {
+					m.note = err.Error()
+				}
+				break
+			}
+		}
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		c := exec.Command(shell)
+		c.Dir = dir
+		c.Env = append(os.Environ(), "WS_SHELL="+filepath.Base(dir))
+		cmd = tea.ExecProcess(c, func(error) tea.Msg { return noteMsg("") })
+	case "c":
+		cmd = m.ws("control")
+	case "H":
+		cmd = m.ws("gh")
+	case "r":
+		if !m.refreshing {
+			m.refreshing, m.note = true, "refreshing GitHub..."
+			cmd = func() tea.Msg { _, err := refreshGitHub(); return fetchMsg{err} }
+		}
+	case "u":
+		if m.lastDone == "" {
+			m.note = "nothing to undo"
+		} else {
+			cmd, m.lastDone = m.quiet("back: "+m.lastDone, "undone", m.lastDone), ""
+		}
+	default:
+		r, ok := m.selected()
+		if !ok {
+			break
+		}
+		a := keyAction(k, r)
+		switch {
+		case a.run != nil:
+			cmd = m.ws(a.run...)
+		case a.quiet != nil:
+			if a.quiet[0] == "done" {
+				m.lastDone = a.quiet[1]
+			}
+			cmd = m.quiet(a.note, a.quiet...)
+		default:
+			m.note = a.note
+		}
+	}
+	m.render()
+	return m, cmd
+}
+
+const uiKeys = "enter open   t terminal there   n next steps   v view PR   f diff   P post   d done   z snooze   p project   c control   H GitHub   / filter   ? keys   q quit"
+
+const uiHelp = `
+  enter, click   open the row: its sandbox (started if needed), or for a pull
+                 request its Claude session, prepared if there is none.
+                 Ctrl+\ in a sandbox comes back here.
+  t              a shell on the host in the row's directory (a pull request:
+                 its clone), for diffs, commits and pushes; exit comes back
+  n              ask the row's session for your exact next steps (ws next)
+  v, f           view the pull request with comments and checks; its diff
+  P              post what its session drafted (replies, a pending review),
+                 each after you confirm it
+  p              the row's project: waves and pull requests
+  d, u           done: hide the row (a pull request until new activity); undo
+  z              snooze the row for an hour
+  c              the control Claude
+  H              GitHub dashboard (gh-dash)
+  s              only workspaces and sessions that need you, no GitHub rows
+  a              also list quiet rows
+  /              filter by text; esc clears
+  r              fetch GitHub now
+  j k, arrows, wheel, g G   move
+  q              quit
+`
+
+func (m ui) View() string {
+	if m.width == 0 {
+		return ""
+	}
+	if !m.loaded {
+		return "ws: reading sessions, projects and the GitHub inbox..."
+	}
+	if m.help {
+		return bold + "ws keys" + reset + "\n" + uiHelp + "\n" + dim + "? or esc to go back" + reset
+	}
+	body := max(1, m.height-2)
+	end := min(len(m.lines), m.top+body)
+	out := append([]string{}, m.lines[min(m.top, end):end]...)
+	for len(out) < body {
+		out = append(out, "")
+	}
+	status := m.note
+	switch {
+	case m.filtering:
+		status = "filter: " + m.filter + "█  (enter to keep, esc to clear)"
+	case status == "" && m.filter != "":
+		status = "filter: " + m.filter + "  (esc to clear)"
+	case status == "" && m.sessions:
+		status = "only workspaces and sessions that need you (s for everything)"
+	}
+	return strings.Join(out, "\n") + "\n" + bold + short(status, m.width) + reset + "\n" + dim + short(uiKeys, m.width) + reset
+}
+
+// interactive runs the list until the user quits.
+func interactive(w world, home string, all, sessions bool) error {
+	m := ui{w: w, home: home, all: all, sessions: sessions, now: time.Now(), loading: true}
+	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
+	return err
+}

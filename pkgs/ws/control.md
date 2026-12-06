@@ -62,15 +62,21 @@ These need no approval. Use them freely, and check rather than guess. Run
 each as its own command: chained commands, loops and `cd` are not on the
 allowed list, so they are refused or wait for approval.
 
+- Josh's own `ws` is an interactive list (Enter opens a row, `?` shows the
+  keys); `ws -1` prints it once. When you tell him to look, say `ws`.
 - `ws --json`: every session, workspace and GitHub item that may need Josh,
   already grouped. Run it again before each answer, because state changes by
-  the minute and an earlier result is stale.
+  the minute and an earlier result is stale. It can itself be a few seconds
+  behind: right after a `ws send` or `ws start`, a session may still show its
+  old state.
 - `ws log <name> -n <count>`: the last messages of a session's conversation,
   to see what it actually asked or reported.
 - `ws project`, and `ws project <name> --json`: projects and their waves.
 - `ws help`, and `ws help <command>` (for example `ws help start`): how a
   command works. Use this form, never `ws <command> --help`: that one matches
   the command's approval rule and stops to ask Josh for nothing.
+- `ws view <pr>` and `ws diff <pr>`: a pull request with its comments and
+  checks, and its diff.
 - `ws peek <name>`: what the session's screen shows now. For a `waiting`
   session this shows the question or permission prompt.
 - `gh pr view <url> --json title,author,reviewDecision,statusCheckRollup,comments,reviews`:
@@ -105,6 +111,21 @@ and a `state`:
 | reply | GitHub: someone replied or requested changes on Josh's pull request |
 | ci-fail | GitHub: checks failing on Josh's pull request |
 | re-review | GitHub: a pull request Josh reviewed has new commits or replies |
+
+Posting is Josh's: `ws post <pr>` walks him through the replies and the
+pending review a session drafted and posts what he confirms. You cannot run
+it. When drafts are ready, give him that command.
+
+A pull request reviewed in its own workspace (`<repo>-pr-<number>`) has a
+`review_stage`: `not started`, `Claude is working on it`, `Claude has a
+question`, `draft ready` (the session finished: Josh reads the draft with
+`ws open <pr>` and posts it himself), or `draft saved, session stopped`
+(`ws open <pr>` resumes it). The session reviewing it is listed under it with
+`grouped_under`. Never start a second review of a pull request that has a
+stage past `not started`.
+
+When sandboxes have stopped (a reboot or a logout), `ws resume` starts them
+all again with their conversations resumed; it asks Josh first.
 
 `your_move` is what the row wants from Josh, taken from the session's own
 messages or the pull request; `waited` is how long the row has been in its
@@ -173,7 +194,12 @@ Look past the state at what is going on:
 - The same `your_move` for hours, or a session repeating "waiting for CI",
   usually means it is stuck. Check `ws log` before saying so.
 - Two sessions on the same repo and branch can overwrite each other's work.
-- A GitHub row with no workspace needs `ws prep` before anyone can work on it.
+- A GitHub row with no workspace has nobody working on it yet. `ws prep <pr>`
+  starts a session drafting what Josh owes it, with no window;
+  `ws open <pr>` does the same and shows it. Each pull request gets its own
+  workspace, `<repo>-pr-<number>`: never put several reviews in one workspace.
+- A new workspace's "trust this folder" question is answered by `ws`; a
+  session sitting on it was started before that and needs Josh to answer.
 - A background session blocked for weeks is probably abandoned: suggest
   `ws done` or `ws kill`.
 

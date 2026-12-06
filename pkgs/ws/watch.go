@@ -17,6 +17,8 @@ type watcher struct {
 	level  map[string]string // row ID to last seen level
 	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
 	warned map[string]bool   // account limits already warned about, by limit and reset
+
+	toldStopped bool // the popup about stopped sandboxes was shown
 }
 
 // usageNotes warns once per limit and reset when the live account passes
@@ -55,7 +57,8 @@ func (w *watcher) step(sessions []session, focused string) (notes []string) {
 		if where == "" {
 			where = filepath.Clean(s.Cwd)
 		}
-		if s.Status == "busy" || where == focused || w.status[s.SessionID] != "busy" {
+		// Both resolved: the session records its directory without symlinks.
+		if s.Status == "busy" || resolve(where) == resolve(focused) || w.status[s.SessionID] != "busy" {
 			continue
 		}
 		name := ws
@@ -137,26 +140,50 @@ func watch(w world, home string) {
 	var usageText string
 	var jobs []job
 	var jobsAt, ghAt, briefAt time.Time
-	briefKey, briefing := "", make(chan struct{}, 1)
+	briefing := make(chan struct{}, 1)
+	// Slow work (the Claude CLI, the network) runs beside the loop and hands
+	// its result over here, so the bar's clock and the popups keep moving.
+	jobsDone := make(chan []job, 1)
+	usageDone := make(chan []account, 1)
 	last := ""
 	for {
 		now := time.Now()
 		// Listing background sessions starts the Claude CLI; once a minute.
 		if now.Sub(jobsAt) > time.Minute {
-			jobs, jobsAt = blockedJobs(), now
+			jobsAt = now
+			go func() {
+				select {
+				case jobsDone <- blockedJobs():
+				default: // the last result was not taken yet
+				}
+			}()
+		}
+		select {
+		case jobs = <-jobsDone:
+		default:
 		}
 		var notes []string
 		// The live account's usage, every 5 minutes: shown in the bar from
 		// 75% of any limit.
 		if now.Sub(usageAt) > 5*time.Minute {
-			usageAt, usageText = now, ""
-			list := accs.list(5 * time.Minute)
+			usageAt = now
+			go func() {
+				select {
+				case usageDone <- accs.list(5 * time.Minute):
+				default:
+				}
+			}()
+		}
+		select {
+		case list := <-usageDone:
+			usageText = ""
 			notes = append(notes, wt.usageNotes(list)...)
 			for _, acc := range list {
 				if top, ok := acc.Usage.highest(); acc.Live && ok && top.Percent >= 75 {
 					usageText = fmt.Sprintf("%s %.0f%%", top.Label, top.Percent)
 				}
 			}
+		default:
 		}
 		// Slow, so not in this loop: the bar's clock must keep moving.
 		if now.Sub(ghAt) > 5*time.Minute {
@@ -176,14 +203,30 @@ func watch(w world, home string) {
 			notes = append(notes, wt.newPRs(gh.Items)...)
 		}
 		sessions := liveSessions(w.sessionsDir)
-		rs := rows(w.root, loadProjects(w.root), sessions, jobs, holders(w.root), gh, st, now)
+		ps, hs := loadProjects(w.root), holders(w.root)
+		rs := rows(w.root, ps, sessions, jobs, hs, gh, st, now)
+		// For every command that shows the list (see snapshot.go).
+		w.fill(rs)
+		noteRunning(w.statePath, hs, rs)
+		warn := warnings(w.statePath, hs)
+		if n := len(stopped(w.statePath, hs)); n > 0 {
+			if !wt.toldStopped {
+				wt.toldStopped = true
+				notes = append(notes, fmt.Sprintf("%d sandboxes have stopped: ws resume", n))
+			}
+		} else {
+			wt.toldStopped = false
+		}
+		writeSnapshot(snapshot{At: now, Rows: rs, Views: projectViews(ps, gh.Mine, rs, now), Warn: warn})
 
 		// Keep the control Claude's suggestion current: when what needs the
 		// user changes, at most every 15 minutes, on the cheaper model.
-		if key := attentionKey(rs); key != "" && key != briefKey && now.Sub(briefAt) > 15*time.Minute {
+		// Compared with the brief on disk, which only a brief that worked
+		// writes: one that failed is tried again.
+		if key := attentionKey(rs); key != "" && key != briefedKey() && now.Sub(briefAt) > 15*time.Minute {
 			select {
 			case briefing <- struct{}{}:
-				briefKey, briefAt = key, now
+				briefAt = now
 				go func() {
 					defer func() { <-briefing }()
 					if _, err := brief(home, key, []string{"--model", "sonnet"}, nil); err != nil {

@@ -82,6 +82,12 @@ func parseProject(name, s string) project {
 
 // loadProjects reads every project under root, by workspace name.
 func loadProjects(root string) map[string]project {
+	return projects.get(root, 10*time.Second, func() map[string]project { return readProjects(root) })
+}
+
+var projects memo[map[string]project]
+
+func readProjects(root string) map[string]project {
 	ps := map[string]project{}
 	files, _ := filepath.Glob(filepath.Join(root, "*", "PROJECT.md"))
 	for _, f := range files {
@@ -333,7 +339,8 @@ func projectViews(ps map[string]project, mine []myPR, rs []row, now time.Time) [
 			}
 			// The session's own time in its state; its pull requests have their own column.
 			if r.Kind != "github" && v.State == "" {
-				v.State, v.Waited, v.Next, v.Level = r.State, ago(now.Sub(r.Since)), r.Move, r.Level
+				// Without the wave prefix: the wave has its own place here.
+				v.State, v.Waited, v.Next, v.Level = r.State, ago(now.Sub(r.Since)), strings.TrimPrefix(r.Move, wavePrefix(r)), r.Level
 			}
 			if r.Parent != "" && (r.Level == act || r.Level == turn) {
 				v.PullsWaiting++
@@ -405,21 +412,26 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 	if _, ok := ps[name]; name != "" && !ok {
 		return fmt.Errorf("no project named %q; a project is a workspace with a PROJECT.md (ws project new)", name)
 	}
-	// Not collect: it lists background sessions and reads every transcript.
-	c, _ := loadGitHub()
-	rs, err := w.fast(s.now, ps, c)
-	if err != nil {
-		return err
-	}
-	for i := range rs {
-		if rs[i].Project != "" && rs[i].Kind != "github" {
-			w.fillMove(&rs[i])
-			if rs[i].Move == "" {
-				rs[i].Move = rs[i].Wave
+	var views []projectView
+	if snap, ok := w.latest(s.now); ok {
+		views = snap.Views
+	} else {
+		// Not collect: it lists background sessions and reads every transcript.
+		c, _ := loadGitHub()
+		rs, err := w.fast(s.now, ps, c)
+		if err != nil {
+			return err
+		}
+		for i := range rs {
+			if rs[i].Project != "" && rs[i].Kind != "github" {
+				w.fillMove(&rs[i])
+				if rs[i].Move == "" {
+					rs[i].Move = rs[i].Wave
+				}
 			}
 		}
+		views = projectViews(ps, c.Mine, rs, s.now)
 	}
-	views := projectViews(ps, c.Mine, rs, s.now)
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	if name != "" {

@@ -21,6 +21,13 @@ When the `CDGO_WORKSPACE` environment variable is set, keep `$CDGO_WORKSPACE/HAN
 - A line starting `Next: ` with the single next step, and who it waits on (e.g. `Next: Josh to post the review on dapr/dapr#1234`).
 - Update the `Next:` line whenever the next step changes, and before you stop to wait for input. Create the file if it is missing. The rest of the file is free-form notes.
 
+When you draft replies to review comments on a pull request, write them to a Markdown file at the top of `$CDGO_WORKSPACE` (for example `replies-dapr-11146.md`) in this form, which Josh's `ws post` reads to post them after he confirms each one. Never post them yourself.
+
+- One reply per thread: a line with only the thread's link (`https://github.com/<owner>/<repo>/pull/<n>#discussion_r<id>`, optionally followed by a short label in parentheses), then the reply text on the following lines.
+- A comment on the pull request itself: the same, with the pull request's plain link (`https://github.com/<owner>/<repo>/pull/<n>`).
+- The text runs to the next link or Markdown heading. If a reply needs a heading inside it, put the text between `<!-- reply -->` and `<!-- end -->` lines.
+- Write the reply exactly as it should appear, in Josh's voice. Notes for Josh go under a heading, not in a reply.
+
 When `$CDGO_WORKSPACE/PROJECT.md` exists, the workspace is a project landing in waves of pull requests, and the same dashboard tracks it from that file. Keep it current; never create it unasked.
 
 - Line 1: `# <the goal>`. Leave it unless Josh changes the goal.

@@ -100,6 +100,21 @@ in {
         # `ws send` takes free text, which zsh would otherwise glob: "(...)",
         # "?" and "*" in a message fail with "no matches" or similar.
         alias ws='noglob ws'
+        # `ws cd <name>` goes to a workspace or a pull request's clone on the
+        # host; only a shell function can change this shell's directory.
+        # "function": a plain "ws()" here would have the alias expanded in it.
+        function ws {
+          if [[ "$1" == cd && $# -eq 2 && "$2" != -* ]]; then
+            local d
+            d="$(command ws cd "$2")" && cd "$d"
+          else
+            command ws "$@"
+          fi
+        }
+        # In a shell the ws list opened (key t): say where, and how to go back.
+        if [ -n "''${WS_SHELL:-}" ]; then
+          PROMPT="[ws:$WS_SHELL, exit returns] $PROMPT"
+        fi
         # A file rather than $(...), which would swallow --help and the
         # interactive shell of --sandbox.
         cdpr() {

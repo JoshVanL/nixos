@@ -142,6 +142,20 @@ func (a accounts) email(name string) string {
 	return oa.EmailAddress
 }
 
+// confirmed reports whether Anthropic says who the live login belongs to.
+// With no way to ask, the cached email is all there is and is taken as is.
+func (a accounts) confirmed() bool {
+	if a.whois == nil {
+		return true
+	}
+	tok, _ := token(a.live())
+	if tok == "" {
+		return false
+	}
+	_, err := a.whois(tok)
+	return err == nil
+}
+
 // liveEmail is the email of the live login: what Anthropic says its token
 // belongs to. The account cache Claude Code keeps in ~/.claude.json is only
 // the fallback, because it still names the previous account after a switch.
@@ -169,7 +183,10 @@ func (a accounts) liveEmail() string {
 func (a accounts) liveName() string {
 	b, _ := os.ReadFile(filepath.Join(a.dir(), ".current"))
 	cur, live := strings.TrimSpace(string(b)), a.liveEmail()
-	if cur != "" && (live == "" || strings.EqualFold(a.email(cur), live)) {
+	// When Anthropic cannot be asked (no network, an expired token), the
+	// email is Claude Code's cached one, which still names the previous
+	// account right after a switch: .current is the better record then.
+	if cur != "" && (live == "" || !a.confirmed() || strings.EqualFold(a.email(cur), live)) {
 		if _, err := os.Stat(a.creds(cur)); err == nil {
 			return cur
 		}
@@ -356,6 +373,10 @@ func (a accounts) use(name string) error {
 	if cur == name {
 		return nil
 	}
+	// The live login is about to be saved over cur's: be sure it is cur's.
+	if !a.confirmed() {
+		return fmt.Errorf("cannot confirm which account the live login belongs to (no network, or its token has expired): open any Claude session once, then try again")
+	}
 	if cur == "" {
 		return fmt.Errorf("the live login (%s) is not saved; save it first with `ws account save <name>`", a.liveEmail())
 	}
@@ -506,10 +527,15 @@ func printAccounts(out io.Writer, accs []account, s screen, now time.Time) {
 		}
 		r := []string{live, name, acc.Email}
 		for _, label := range labels {
-			cell := "-"
+			// Anthropic lists a limit only while it applies to the account.
+			cell := "no limit now"
+			if acc.Usage == nil {
+				cell = "unknown"
+			}
 			if l, ok := acc.Usage.get(label); ok {
 				if now.After(l.Resets) {
-					cell = "reset since"
+					// A saved reading whose window has since ended.
+					cell = "0% (has reset)"
 				} else {
 					cell = fmt.Sprintf("%.0f%% until %s", l.Percent, resetTime(l.Resets, now))
 				}

@@ -40,12 +40,13 @@ var groups = []struct {
 }
 
 const (
-	red    = "\033[31m"
-	yellow = "\033[33m"
-	green  = "\033[32m"
-	dim    = "\033[2m"
-	bold   = "\033[1m"
-	reset  = "\033[0m"
+	red     = "\033[31m"
+	yellow  = "\033[33m"
+	green   = "\033[32m"
+	dim     = "\033[2m"
+	bold    = "\033[1m"
+	reverse = "\033[7m"
+	reset   = "\033[0m"
 )
 
 func levelOf(r row, now time.Time) string {
@@ -123,6 +124,9 @@ type screen struct {
 	width    int      // terminal width to fit, 0 for no limit
 	colour   bool
 	now      time.Time
+
+	selected bool // the interactive list: the row at sel is highlighted
+	sel      int
 }
 
 func (s screen) paint(colour, text string) string {
@@ -150,17 +154,40 @@ func (s screen) summary(c map[string]int) string {
 // print writes the rows grouped under coloured headings, the groups that need
 // the user first. QUIET rows are only counted unless all is set.
 func (s screen) print(out io.Writer, rs []row, footer []string) {
-	fmt.Fprintln(out, s.summary(counts(rs)))
+	lines, _ := s.layout(rs, footer)
+	for _, l := range lines {
+		fmt.Fprintln(out, l)
+	}
+}
+
+// layout is the screen as lines, and for each line the index in rs of the
+// row it shows, or -1.
+func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, s.summary(counts(rs)))
 	if s.account != "" {
-		fmt.Fprintln(out, s.account)
+		put(-1, s.account)
 	}
 	if len(s.projects) > 0 {
-		fmt.Fprintln(out)
-		fmt.Fprintln(out, s.paint(bold, "PROJECTS"))
+		put(-1, "")
+		put(-1, s.paint(bold, "PROJECTS"))
 		for _, l := range s.projects {
-			fmt.Fprintln(out, l)
+			put(-1, l)
 		}
 	}
+
+	// A project's pull request is listed under the project's row only when
+	// that row is among these: a filter, or a project marked done, can leave
+	// the pull request without it, and then it stands on its own.
+	leads := map[string]bool{}
+	for _, r := range rs {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
+	child := func(r row) bool { return r.Parent != "" && leads[r.Parent] }
 
 	header := []string{"", "STATE", "WAITED", "NAME", "MOVE"}
 	if s.wide {
@@ -168,7 +195,7 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 	}
 	cells := func(r row) []string {
 		mark := "●"
-		if r.Parent != "" {
+		if child(r) {
 			mark = "└"
 		}
 		c := []string{mark, r.State, ago(s.now.Sub(r.since())), r.Name()}
@@ -211,28 +238,33 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 
 	for _, g := range groups {
 		// A project's GitHub rows follow it, in its group.
-		var in []row
+		var in []int
 		inGroup := false
-		for _, r := range rs {
-			if r.Parent == "" {
+		for i, r := range rs {
+			if !child(r) {
 				inGroup = r.Level == g.level
 			}
 			if inGroup && (r.Level != quiet || s.all) {
-				in = append(in, r)
+				in = append(in, i)
 			}
 		}
 		if len(in) == 0 {
 			continue
 		}
-		fmt.Fprintln(out)
-		fmt.Fprintln(out, s.paint(bold+g.colour, g.title))
+		put(-1, "")
+		put(-1, s.paint(bold+g.colour, g.title))
 		if s.wide {
-			fmt.Fprintln(out, s.paint(dim, s.line(header, widths)))
+			put(-1, s.paint(dim, s.line(header, widths)))
 		}
-		for _, r := range in {
+		for _, i := range in {
+			r := rs[i]
 			c := cells(r)
 			c[last] = short(c[last], widths[last])
 			text := s.line(c, widths)
+			if s.selected && i == s.sel {
+				put(i, reverse+text+strings.Repeat(" ", max(0, s.width-len([]rune(text))))+reset)
+				continue
+			}
 			// The dot carries the row's colour; NEEDS YOU NOW rows are bold.
 			dot := s.paint(levelColour(r.Level), c[0])
 			rest := strings.TrimPrefix(text, c[0])
@@ -242,25 +274,26 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 			case quiet:
 				rest = s.paint(dim, rest)
 			}
-			fmt.Fprintln(out, dot+rest)
+			put(i, dot+rest)
 		}
 	}
 
 	if s.next != "" || len(footer) > 0 {
-		fmt.Fprintln(out)
+		put(-1, "")
 	}
 	if s.next != "" {
 		next := s.next
 		if s.width > 0 {
 			next = short(next, s.width)
 		}
-		fmt.Fprintln(out, s.paint(bold, next))
+		put(-1, s.paint(bold, next))
 	}
 	if len(footer) > 0 {
 		for _, f := range footer {
-			fmt.Fprintln(out, s.paint(dim, f))
+			put(-1, s.paint(dim, f))
 		}
 	}
+	return lines, rowOf
 }
 
 // line pads cells to their column widths. Padding is counted in runes, so
@@ -309,6 +342,7 @@ type jsonRow struct {
 	Wave         string `json:"wave,omitempty"`
 	WavesDone    int    `json:"waves_done,omitempty"`
 	WavesTotal   int    `json:"waves_total,omitempty"`
+	Stage        string `json:"review_stage,omitempty"`
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time) error {
@@ -320,7 +354,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Name: r.Name(), Workspace: r.Workspace, Sandbox: r.Sandbox, Attached: r.Attached,
 			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
-			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal,
+			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
 		}
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)

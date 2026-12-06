@@ -21,6 +21,7 @@ type config struct {
 	ContainersStorageConf string              `json:"containersStorageConf"` // podman storage config; "" for no podman
 	ClaudeMD              string              `json:"claudeMd"`              // the CLAUDE.md copied into a new workspace
 	Tokens                map[string]string   `json:"tokens"`                // environment variables for every sandbox, each read from a file
+	OwnerTokens           map[string]string   `json:"ownerTokens"`           // for an owner with private repos: the Tokens variable that reads them
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 }
 
@@ -177,6 +178,12 @@ func sandboxArgs(cfg config, home, username string, uid int, dir string, podman 
 		// and those start from 1 in every sandbox. Sharing the folder made
 		// sandboxes overwrite each other's files, hiding sessions from ws.
 		args = append(args, "--bind", sessionsFolder(home, dir), filepath.Join(claude, "sessions"))
+		// The saved logins of the other Claude accounts (`ws account`) are
+		// not for code a session builds and runs. The live login stays: the
+		// session needs it.
+		if accounts := filepath.Join(claude, "accounts"); exists(accounts) {
+			args = append(args, "--tmpfs", accounts)
+		}
 	}
 	if f := filepath.Join(home, ".claude.json"); exists(f) {
 		args = append(args, "--bind", f, f)

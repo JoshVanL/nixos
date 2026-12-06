@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -61,7 +62,7 @@ func controlArgs(home string) ([]string, error) {
 // anything.
 var readOnlyTools = []string{
 	"Bash(ws --json)", "Bash(ws --json *)", "Bash(ws log *)", "Bash(ws peek *)",
-	"Bash(ws account --json)", "Bash(ws project)", "Bash(ws project --json)", "Bash(ws project * --json)", "Bash(ws help)", "Bash(ws help *)", "Bash(gh pr view *)", "Read",
+	"Bash(ws account --json)", "Bash(ws project)", "Bash(ws project --json)", "Bash(ws project * --json)", "Bash(ws help)", "Bash(ws help *)", "Bash(ws view *)", "Bash(ws diff *)", "Bash(gh pr view *)", "Read",
 }
 
 // cleanEnv is the environment without the markers of a Claude session ws may
@@ -111,7 +112,10 @@ func ask(w world, home, question string) error {
 		}
 	}
 	if question != "" {
-		if err := send(w.root, w.sessionsDir, home, controlName, question); err != nil {
+		if err := send(w.root, w.sessionsDir, home, controlName, question); errors.Is(err, errStuck) {
+			fmt.Fprintf(os.Stderr, "ws: %s\n", err)
+			time.Sleep(2 * time.Second)
+		} else if err != nil {
 			fmt.Fprintf(os.Stderr, "ws: your question was not typed in, type it there: %s\n", err)
 			time.Sleep(2 * time.Second)
 		}
@@ -229,6 +233,14 @@ func brief(home, key string, claudeArgs []string, progress io.Writer) (string, e
 	return text, nil
 }
 
+// briefedKey is the attentionKey the last brief was made for.
+func briefedKey() string {
+	var c briefCache
+	b, _ := os.ReadFile(briefPath())
+	_ = json.Unmarshal(b, &c)
+	return c.Key
+}
+
 // nextLine is the first line of the last brief, with its age, while it is
 // still about the same rows.
 func nextLine(rs []row, now time.Time) string {
@@ -272,8 +284,11 @@ func handoff(name string, now time.Time) string {
 	var c briefCache
 	var about []string
 	if b, err := os.ReadFile(briefPath()); err == nil && json.Unmarshal(b, &c) == nil && now.Sub(c.At) < 2*time.Hour {
+		// The whole name: "docs" must not pick up "docs-update-version" or
+		// "dapr/docs#12".
+		whole := regexp.MustCompile(`(^|[^\w./#-])` + regexp.QuoteMeta(name) + `($|[^\w/#-])`)
 		for _, it := range briefItems(c.Text) {
-			if strings.Contains(it, name) {
+			if whole.MatchString(it) {
 				// Without the ws command and time estimate, which are for the user.
 				about = append(about, oneLine(forUser.ReplaceAllString(item0.ReplaceAllString(it, ""), "")))
 			}

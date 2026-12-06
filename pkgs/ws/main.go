@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -45,8 +46,12 @@ func main() {
 	cmd := &cobra.Command{
 		Use:   "ws",
 		Short: "Show what every cdgo workspace and Claude Code session is doing",
-		Long: `List live Claude Code sessions and recently touched workspaces, with what
-needs you first.`,
+		Long: `List live Claude Code sessions, projects, recently touched workspaces and the
+GitHub inbox, with what needs you first.
+
+On a terminal the list is interactive: move with the arrows or the mouse,
+Enter opens the row, ? shows every key. With -1, or when piped, it is printed
+once.`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -62,6 +67,25 @@ needs you first.`,
 		RunE: func(c *cobra.Command, _ []string) error {
 			now := time.Now()
 			refresh, _ := c.Flags().GetBool("refresh")
+			// On a terminal, the list to act on; printed once for pipes,
+			// scripts and the control Claude, or when asked.
+			once := false
+			for _, f := range []string{"once", "json", "wide", "projects", "refresh"} {
+				if set, _ := c.Flags().GetBool(f); set {
+					once = true
+				}
+			}
+			if cols, _ := termSize(); cols > 0 && !once && term(os.Stdin) {
+				all, _ := c.Flags().GetBool("all")
+				sessions, _ := c.Flags().GetBool("sessions")
+				return interactive(w, home, all, sessions)
+			}
+			// Before the rows are gathered: the projects need far less.
+			if only, _ := c.Flags().GetBool("projects"); only {
+				asJSON, _ := c.Flags().GetBool("json")
+				cols, _ := termSize()
+				return showProjects(w, "", asJSON, os.Stdout, screen{now: now, colour: cols > 0 && os.Getenv("NO_COLOR") == "", width: cols})
+			}
 			rs, gh, err := w.collect(now, refresh)
 			if err != nil {
 				return err
@@ -101,19 +125,25 @@ needs you first.`,
 			if cols > 0 {
 				s.next = nextLine(rs, now)
 				s.account = accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s)
-				footer = append(footer, "Control Claude: ws control    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
-				footer = append(duplicates(holders(root)), footer...)
+				footer = append(footer, "Control Claude: ws control    GitHub: ws gh    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
+				if snap, ok := w.latest(now); ok {
+					footer = append(snap.Warn, footer...)
+				} else {
+					footer = append(warnings(statePath, holders(root)), footer...)
+				}
 				if !gh.Fetched.IsZero() {
 					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
 				}
 			}
-			s.projects = projectTable(projectViews(loadProjects(root), gh.Mine, all, now), s)
+			s.projects = projectTable(w.views(all, gh, now), s)
 			s.print(os.Stdout, rs, footer)
 			return nil
 		},
 	}
+	cmd.Flags().BoolP("once", "1", false, "print the list once and exit, as when piped, instead of the interactive list")
 	cmd.Flags().BoolP("wide", "w", false, "show every column, without shortening")
 	cmd.Flags().BoolP("all", "a", false, "also list QUIET rows: no session, snoozed or parked")
+	cmd.Flags().BoolP("projects", "p", false, "only the projects: where each is in its waves and what it needs")
 	cmd.Flags().BoolP("sessions", "s", false, "only the workspaces and sessions that need you: no GitHub, working or quiet rows")
 	cmd.Flags().Bool("json", false, "print every row as JSON, for scripts and the control Claude")
 	cmd.Flags().Bool("refresh", false, "fetch the GitHub inbox now rather than use the last fetch")
@@ -282,9 +312,10 @@ passed to claude as they are:
 
 			command := ""
 			prompt, _ := c.Flags().GetString("prompt")
-			if prompt != "" || len(claudeArgs) > 0 {
+			skip, _ := c.Flags().GetBool("skip-permissions")
+			if prompt != "" || len(claudeArgs) > 0 || skip {
 				words := []string{"claude"}
-				if skip, _ := c.Flags().GetBool("skip-permissions"); skip {
+				if skip {
 					words[0] = "claude-d"
 				}
 				for _, a := range claudeArgs {
@@ -304,7 +335,6 @@ passed to claude as they are:
 					fmt.Printf("%s is already running; `ws open %s` to see it\n", h.Name, h.Name)
 					return nil
 				}
-				skip, _ := c.Flags().GetBool("skip-permissions")
 				if err := run(root, sessionsDir, home, h, command, prompt, skip || len(claudeArgs) > 0); err != nil {
 					return err
 				}
@@ -354,7 +384,7 @@ passed to claude as they are:
 			msgs := lastMessages(path, 4<<20)
 			cols, _ := termSize()
 			s := screen{colour: cols > 0 && os.Getenv("NO_COLOR") == ""}
-			for _, m := range msgs[max(0, len(msgs)-n):] {
+			for _, m := range msgs[max(0, len(msgs)-max(n, 0)):] {
 				who := map[string]string{"user": "you", "assistant": "claude"}[m.Role]
 				fmt.Println(s.paint(bold, fmt.Sprintf("── %s, %s", who, m.At.Local().Format("02/01 15:04"))))
 				if m.Text != "" {
@@ -403,7 +433,9 @@ The name is the one in the NAME column. "ws snooze <name> 0" ends a snooze.`,
 				delete(st.Snoozed, name)
 				return st.save(statePath)
 			}
-			rs, err := w.collectFast(now)
+			// Live: the row may be a session that has just started.
+			gh, _ := loadGitHub()
+			rs, err := w.fast(now, loadProjects(root), gh)
 			if err != nil {
 				return err
 			}
@@ -638,7 +670,113 @@ you now after 7.`,
 		},
 	})
 
+	onePR := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+		if len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		return prNames(nil), cobra.ShellCompDirectiveNoFileComp
+	}
 	cmd.AddCommand(
+		&cobra.Command{
+			Use:   "cd <name>",
+			Short: "Go to a workspace's directory on the host, or to a pull request's clone",
+			Long: `Change to the directory of a workspace, sandbox or project, on the host and
+outside the sandbox: the place to look at diffs, commit and push. For a pull
+request it is the clone of its repo, in its project's or its review workspace.
+
+The ws shell function does the cd; run directly, this prints the directory.`,
+			Args: cobra.ExactArgs(1),
+			ValidArgsFunction: func(c *cobra.Command, args []string, s string) ([]string, cobra.ShellCompDirective) {
+				names, d := workspaceNames(c, args, s)
+				if len(args) == 0 {
+					names = append(names, prNames(nil)...)
+				}
+				return names, d
+			},
+			RunE: func(_ *cobra.Command, args []string) error {
+				dir, err := pathOf(w, args[0])
+				if err == nil {
+					fmt.Println(dir)
+				}
+				return err
+			},
+		},
+		&cobra.Command{
+			Use:   "resume [workspace]...",
+			Short: "Start the sandboxes that stopped (reboot, logout) again, each with its conversation resumed",
+			Long: `Start again every sandbox that was running and no longer is, such as after a
+reboot, each with its Claude conversation resumed where it stopped. A resumed
+session waits at its prompt. Sandboxes you stopped with ws kill are left alone.
+
+With workspace names, only those: each starts with the last conversation held
+in that workspace.`,
+			ValidArgsFunction: workspaceNames,
+			RunE:              func(_ *cobra.Command, args []string) error { return resume(w, args) },
+		},
+		&cobra.Command{
+			Use:   "gh",
+			Short: "GitHub in the terminal: your inbox and each project's pull requests (gh-dash)",
+			Long: `Open gh-dash, a terminal dashboard for GitHub, with a section for each part of
+your inbox and one per project. It acts as you: comment, approve and merge from
+the keyboard (? lists the keys).
+
+Three keys come back into ws for the selected pull request:
+  O  ws open: the Claude session for it, prepared if there is none
+  D  ws done: hide it from ws until it has new activity
+  Z  ws snooze: quiet for an hour`,
+			Args:              cobra.NoArgs,
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE:              func(*cobra.Command, []string) error { return dash(root, home) },
+		},
+		&cobra.Command{
+			Use:               "view <pull request>",
+			Short:             "Print a pull request with its comments and checks",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: onePR,
+			RunE: func(_ *cobra.Command, args []string) error {
+				url, err := prURL(args[0])
+				if err != nil {
+					return err
+				}
+				if err := gh("pr", "view", url, "--comments"); err != nil {
+					return err
+				}
+				_ = gh("pr", "checks", url) // exits non-zero when a check fails
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:   "post <pull request>",
+			Short: "Post what a session drafted for a pull request, each after you confirm it",
+			Long: `Go through what was drafted for a pull request and post what you confirm, as
+you, from your own GitHub login:
+
+  - replies to review threads and comments on the pull request, which its
+    session wrote in a Markdown file in the workspace. Each is shown with the
+    comment it answers; y posts it, n skips it, e opens it in $EDITOR first.
+    A thread where you already have the last word is skipped.
+  - a pending review staged on GitHub (inline comments nobody sees yet): shown
+    in full, then submitted as a comment, an approval or a request for changes.
+
+It runs only on a terminal, and sessions cannot use it: nothing is posted
+without your key press.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: onePR,
+			RunE:              func(_ *cobra.Command, args []string) error { return post(w, args[0]) },
+		},
+		&cobra.Command{
+			Use:               "diff <pull request>",
+			Short:             "Show a pull request's diff",
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: onePR,
+			RunE: func(_ *cobra.Command, args []string) error {
+				url, err := prURL(args[0])
+				if err != nil {
+					return err
+				}
+				return gh("pr", "diff", url)
+			},
+		},
 		projectCmd,
 		nextCmd,
 		accountCmd,
@@ -670,11 +808,13 @@ you now after 7.`,
 it running.
 
 Given a workspace with no sandbox running, it starts the workspace's sandbox
-(as cdgo-sandbox does) and shows it. A workspace has one sandbox, so this never
-makes a second.
+and shows it, with the Claude conversation it last held resumed. A workspace
+has one sandbox, so this never makes a second.
 
 Given a pull request from the list, it opens the sandbox already running in
-the pull request's workspace, or else does what ws prep does and opens that.`,
+the pull request's workspace, or else does what ws prep does and opens that:
+an earlier review of it is resumed, not started again.
+Each review gets its own workspace, <repo>-pr-<number>.`,
 			Args: cobra.ExactArgs(1),
 			ValidArgsFunction: func(c *cobra.Command, args []string, s string) ([]string, cobra.ShellCompDirective) {
 				names, d := workspaceNames(c, args, s)
@@ -721,6 +861,7 @@ the pull request's workspace, or else does what ws prep does and opens that.`,
 				if err != nil {
 					return err
 				}
+				forgetRunning(statePath, h.Dir) // stopped on purpose: not for `ws resume`
 				return tmux("kill-session", "-t", "="+h.Name).Run()
 			},
 		},
@@ -752,7 +893,7 @@ the pull request's workspace, or else does what ws prep does and opens that.`,
 			Use:    "sandbox <workspace dir>",
 			Hidden: true,
 			Args:   cobra.ExactArgs(1),
-			RunE:   func(_ *cobra.Command, args []string) error { return open(root, args[0]) },
+			RunE:   func(_ *cobra.Command, args []string) error { return open(root, args[0], "") },
 		},
 		&cobra.Command{
 			// What a holder runs: becomes the sandbox itself.
@@ -778,7 +919,9 @@ func openName(w world, name string) error {
 		// Opening a workspace always works: with no sandbox running, it
 		// starts the workspace's sandbox, as cdgo-sandbox does.
 		if ws := strings.TrimRight(name, "/"); err != nil && !filepath.IsAbs(ws) && !strings.Contains(ws, "/") && exists(w.root, ws) {
-			return open(w.root, filepath.Join(w.root, ws))
+			// With the conversation it last held carried on.
+			dir := filepath.Join(w.root, ws)
+			return open(w.root, dir, resumeCommand(w.projectsDir, dir, ""))
 		}
 		if err != nil {
 			return err
@@ -801,7 +944,7 @@ func openName(w world, name string) error {
 	}
 	ws := projectOf(loadProjects(w.root), c.Mine, pr, head)
 	if ws == "" {
-		ws = prWorkspace(w.root, ghItem{PR: pr, HeadRef: head})
+		ws = prWorkspace(w.root, ghItem{PR: pr, HeadRef: head}, nil)
 	}
 	if ws != "" {
 		if h, ok := holderIn(w.root, filepath.Join(w.root, ws)); ok {
@@ -817,6 +960,47 @@ func openName(w world, name string) error {
 		return err
 	}
 	return attach(h)
+}
+
+// pathOf is the directory on the host for a name ws shows: a workspace's, a
+// sandbox's, or for a pull request the clone of its repo in the workspace
+// that works on it.
+func pathOf(w world, name string) (string, error) {
+	pr, isPR := prKey(name)
+	if !isPR {
+		if ws := strings.TrimRight(name, "/"); !filepath.IsAbs(ws) && !strings.Contains(ws, "/") && exists(w.root, ws) {
+			return filepath.Join(w.root, ws), nil
+		}
+		h, err := findHolder(w.root, name)
+		if err != nil {
+			return "", fmt.Errorf("no workspace or sandbox named %q", name)
+		}
+		return h.Dir, nil
+	}
+	c, _ := loadGitHub()
+	head := ""
+	for _, m := range c.Mine {
+		if strings.EqualFold(m.PR, pr) {
+			pr, head = m.PR, m.HeadRef
+		}
+	}
+	for _, it := range c.Items {
+		if strings.EqualFold(it.PR, pr) {
+			pr, head = it.PR, it.HeadRef
+		}
+	}
+	ws := projectOf(loadProjects(w.root), c.Mine, pr, head)
+	if ws == "" {
+		ws = prWorkspace(w.root, ghItem{PR: pr, HeadRef: head}, nil)
+	}
+	if ws == "" {
+		return "", fmt.Errorf("%s has no workspace yet; ws open %s makes one", pr, pr)
+	}
+	dir := filepath.Join(w.root, ws)
+	if clone := filepath.Join(dir, prRE.FindStringSubmatch(pr)[2]); exists(w.root, clone) {
+		return clone, nil
+	}
+	return dir, nil
 }
 
 // duplicates warns about workspaces with more than one sandbox, which ws no
@@ -1100,16 +1284,25 @@ type row struct {
 	// GitHub rows have Project and Parent, the name of the row they follow.
 	Project, Parent, Goal, Wave  string
 	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
-	lead                         bool      // the row the project's GitHub rows follow
+	Lead                         bool      // the row the project's GitHub rows follow
+	Stage                        string    // a pull request reviewed in its own workspace: how far that is
+	Drafted                      bool      // its review workspace holds a conversation, running or not
 	Raised                       bool      // its level was raised by one of its GitHub rows
-	raisedSince                  time.Time // how long the rows that raised it have waited
+	RaisedSince                  time.Time // how long the rows that raised it have waited
+}
+
+// reviewWorkspace reports whether ws is the workspace cdpr makes for
+// reviewing the pull request.
+func reviewWorkspace(ws, pr string) bool {
+	m := prRE.FindStringSubmatch(pr)
+	return m != nil && ws == m[2]+"-pr-"+m[3]
 }
 
 // since is when the row began to wait on the user: for a project raised by
 // its pull requests, as long as they have.
 func (r row) since() time.Time {
 	if r.Raised {
-		return r.raisedSince
+		return r.RaisedSince
 	}
 	return r.Since
 }
@@ -1226,6 +1419,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		}
 	}
 
+	heads := cloneHeads{}
 	for _, it := range gh.Items {
 		// Done hides a pull request until it has new activity.
 		if at, ok := st.Parked[it.PR]; ok && !it.Since.After(time.UnixMilli(at)) {
@@ -1235,11 +1429,19 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			Kind: "github", State: it.State, PR: it.PR, URL: it.URL, Title: it.Title, Reason: it.Reason,
 			Since: it.Since, Workspace: projectOf(ps, gh.Mine, it.PR, it.HeadRef), Move: it.Reason + ": " + it.Title,
 		}
+		// Only a project that owns the pull request groups it; a workspace
+		// that merely has its branch checked out does not.
+		r.Project = r.Workspace
 		if r.Workspace == "" {
-			r.Workspace = prWorkspace(root, it)
+			r.Workspace = prWorkspace(root, it, heads)
 		}
-		if _, ok := ps[r.Workspace]; ok {
-			r.Project = r.Workspace
+		if reviewWorkspace(r.Workspace, r.PR) {
+			dir := filepath.Join(root, r.Workspace)
+			r.Drafted = drafted.get(dir, 30*time.Second, func() bool {
+				home, _ := os.UserHomeDir()
+				id, _ := lastConversation(filepath.Join(home, ".claude", "projects"), dir)
+				return id != ""
+			})
 		}
 		out = append(out, r)
 	}
@@ -1286,7 +1488,7 @@ func classify(rs []row, st state, now time.Time) {
 	for i := range rs {
 		if p := rs[i].Project; p != "" && rs[i].Kind != "github" {
 			if _, ok := lead[p]; !ok {
-				lead[p], rs[i].lead = i, true
+				lead[p], rs[i].Lead = i, true
 			}
 		}
 	}
@@ -1302,9 +1504,53 @@ func classify(rs []row, st state, now time.Time) {
 		case !p.SnoozedUntil.IsZero():
 			rs[i].Level = quiet
 		case k < pk:
-			p.Level, p.Raised, p.raisedSince = rs[i].Level, true, rs[i].Since
-		case k == pk && p.Raised && rs[i].Since.Before(p.raisedSince):
-			p.raisedSince = rs[i].Since
+			p.Level, p.Raised, p.RaisedSince = rs[i].Level, true, rs[i].Since
+		case k == pk && p.Raised && rs[i].Since.Before(p.RaisedSince):
+			p.RaisedSince = rs[i].Since
+		}
+	}
+
+	// A pull request being reviewed in its own workspace (<repo>-pr-<n>) is
+	// one piece of work with the session reviewing it: the session goes
+	// under the pull request's row, which says how far the review is.
+	for i := range rs {
+		g := &rs[i]
+		if g.Kind != "github" || g.Parent != "" || !reviewWorkspace(g.Workspace, g.PR) {
+			continue
+		}
+		g.Stage = "not started"
+		if g.Drafted {
+			g.Stage = "draft saved, session stopped"
+		}
+		for j := range rs {
+			s := &rs[j]
+			if s.Kind == "github" || s.Workspace != g.Workspace || s.Parent != "" {
+				continue
+			}
+			g.Lead, s.Parent = true, g.Name()
+			switch s.State {
+			case "busy":
+				g.Stage = "Claude is working on it"
+			case "waiting", "blocked":
+				g.Stage = "Claude has a question"
+				if g.SnoozedUntil.IsZero() {
+					g.Level = act
+				}
+			case "idle", "idle+shell":
+				g.Stage = "draft ready"
+			case "untracked":
+				g.Stage = "Claude is on it (state unknown)"
+			case "no-claude":
+				g.Stage = "sandbox open, no Claude"
+			default: // the workspace alone
+				s.Level = quiet
+			}
+			if !g.SnoozedUntil.IsZero() {
+				s.Level = quiet
+			}
+		}
+		if g.Stage != "" {
+			g.Move = "[" + g.Stage + "] " + g.Move
 		}
 	}
 
@@ -1330,7 +1576,7 @@ func classify(rs []row, st state, now time.Time) {
 	for _, r := range top {
 		out = append(out, r)
 		for _, k := range kids {
-			if r.lead && k.Project == r.Project {
+			if r.Lead && k.Parent == r.Name() {
 				out = append(out, k)
 			}
 		}
@@ -1346,6 +1592,10 @@ type world struct {
 // comes from the cache `ws watch` keeps, fetched here when there is none yet
 // or when refresh is set.
 func (w world) collect(now time.Time, refresh bool) ([]row, ghCache, error) {
+	if s, ok := w.latest(now); ok && !refresh {
+		c, _ := loadGitHub()
+		return s.Rows, c, nil
+	}
 	st, err := loadState(w.statePath)
 	if err != nil {
 		return nil, ghCache{}, err
@@ -1368,6 +1618,12 @@ func (w world) collect(now time.Time, refresh bool) ([]row, ghCache, error) {
 	sessions, hs := liveSessions(w.sessionsDir), holders(w.root)
 	c := <-gh
 	rs := rows(w.root, loadProjects(w.root), sessions, <-jobs, hs, c, st, now)
+	w.fill(rs)
+	return rs, c, nil
+}
+
+// fill sets what each row wants from the user.
+func (w world) fill(rs []row) {
 	for i := range rs {
 		w.fillMove(&rs[i])
 		if rs[i].Move == "" {
@@ -1375,12 +1631,22 @@ func (w world) collect(now time.Time, refresh bool) ([]row, ghCache, error) {
 		}
 		rs[i].Move = wavePrefix(rs[i]) + rs[i].Move
 	}
-	return rs, c, nil
+}
+
+// views is every project with its pull requests and state.
+func (w world) views(rs []row, c ghCache, now time.Time) []projectView {
+	if s, ok := w.latest(now); ok {
+		return s.Views
+	}
+	return projectViews(loadProjects(w.root), c.Mine, rs, now)
 }
 
 // collectFast is collect without background jobs and moves, for completion
 // and for the watcher, which run often.
 func (w world) collectFast(now time.Time) ([]row, error) {
+	if s, ok := w.latest(now); ok {
+		return s.Rows, nil
+	}
 	c, _ := loadGitHub()
 	return w.fast(now, loadProjects(w.root), c)
 }
@@ -1396,7 +1662,7 @@ func (w world) fast(now time.Time, ps map[string]project, c ghCache) ([]row, err
 func (w world) fillMove(r *row) {
 	switch r.Kind {
 	case "session":
-		r.Move = moveText(lastMessages(transcriptPath(w.projectsDir, r.SessionID), 512<<10), r.State)
+		r.Move = w.sessionMove(r.SessionID, r.State)
 	case "job":
 		r.Move = jobNeeds(w.jobsDir, r.JobID)
 	}
@@ -1408,10 +1674,50 @@ func (w world) fillMove(r *row) {
 	}
 }
 
+// sessionMove is moveText for a session's transcript. The watcher asks for
+// every session every few seconds, so the answer is kept until the
+// transcript changes.
+func (w world) sessionMove(id, state string) string {
+	path := transcripts.get(id, time.Hour, func() string { return transcriptPath(w.projectsDir, id) })
+	if path == "" {
+		transcripts.forget(id) // not written yet: look again next time
+		return moveText(nil, state)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return moveText(nil, state)
+	}
+	stamp := fmt.Sprintf("%s %d %d", state, fi.ModTime().UnixNano(), fi.Size())
+	moves.mu.Lock()
+	defer moves.mu.Unlock()
+	if m, ok := moves.m[path]; ok && m.stamp == stamp {
+		return m.text
+	}
+	if moves.m == nil {
+		moves.m = map[string]move{}
+	}
+	text := moveText(lastMessages(path, 512<<10), state)
+	moves.m[path] = move{stamp, text} // one per transcript, replaced as it grows
+	return text
+}
+
+type move struct{ stamp, text string }
+
+var (
+	transcripts memo[string]
+	moves       struct {
+		mu sync.Mutex
+		m  map[string]move
+	}
+)
+
 // findSession returns the session or background job row with this name,
 // workspace or session name.
 func (w world) findSession(name string) (row, error) {
-	rs, _, err := w.collect(time.Now(), false)
+	// The live state, not the watcher's snapshot: the session may have
+	// started a second ago.
+	c, _ := loadGitHub()
+	rs, err := w.fast(time.Now(), loadProjects(w.root), c)
 	if err != nil {
 		return row{}, err
 	}
@@ -1539,15 +1845,79 @@ func branches(dir string) string {
 // lastTouched is the newest change time of the workspace directory, its
 // HANDOVER.md and PROJECT.md, and the HEAD of each repo clone (which moves on checkout).
 func lastTouched(dir string) time.Time {
+	return touched.get(dir, 30*time.Second, func() time.Time { return readTouched(dir) })
+}
+
+var (
+	touched memo[time.Time]
+	drafted memo[bool]
+)
+
+// memo keeps a value per key for a while. The watcher and the interactive
+// list ask every few seconds for things that take hundreds of file reads
+// across all workspaces and change rarely.
+type memo[T any] struct {
+	mu sync.Mutex
+	m  map[string]memoed[T]
+}
+
+type memoed[T any] struct {
+	at time.Time
+	v  T
+}
+
+func (c *memo[T]) get(key string, ttl time.Duration, read func() T) T {
+	c.mu.Lock()
+	e, ok := c.m[key]
+	c.mu.Unlock()
+	if ok && time.Since(e.at) < ttl {
+		return e.v
+	}
+	v := read()
+	c.mu.Lock()
+	if c.m == nil {
+		c.m = map[string]memoed[T]{}
+	}
+	c.m[key] = memoed[T]{time.Now(), v}
+	c.mu.Unlock()
+	return v
+}
+
+func (c *memo[T]) forget(key string) {
+	c.mu.Lock()
+	delete(c.m, key)
+	c.mu.Unlock()
+}
+
+func readTouched(dir string) time.Time {
 	paths := []string{dir, filepath.Join(dir, "HANDOVER.md"), filepath.Join(dir, "PROJECT.md")}
-	heads, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "HEAD"))
 	var last time.Time
-	for _, p := range append(paths, heads...) {
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil && fi.ModTime().After(last) {
+			last = fi.ModTime()
+		}
+	}
+	// ponytail: a workspace whose own files have not changed for two months
+	// is taken as that old without looking at each clone, which is most of
+	// the reading when there are a hundred workspaces. A checkout alone in
+	// one that old goes unseen until something else there changes.
+	if time.Since(last) > 60*24*time.Hour {
+		return last
+	}
+	heads, _ := filepath.Glob(filepath.Join(dir, "*", ".git", "HEAD"))
+	for _, p := range heads {
 		if fi, err := os.Stat(p); err == nil && fi.ModTime().After(last) {
 			last = fi.ModTime()
 		}
 	}
 	return last
+}
+
+// term reports whether f is a terminal.
+func term(f *os.File) bool {
+	var ws struct{ Row, Col, X, Y uint16 }
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws)))
+	return errno == 0
 }
 
 // termSize returns the size of the terminal on stdout, or zeros.

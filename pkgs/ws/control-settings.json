@@ -15,7 +15,9 @@
       "Bash(ws project)",
       "Bash(ws project *)",
       "Bash(ws help)",
-      "Bash(ws help *)"
+      "Bash(ws help *)",
+      "Bash(ws view *)",
+      "Bash(ws diff *)"
     ],
     "ask": [
       "Bash(ws send *)",
@@ -28,11 +30,15 @@
       "Bash(ws account use *)",
       "Bash(ws account save *)",
       "Bash(ws next *)",
-      "Bash(ws project new *)"
+      "Bash(ws project new *)",
+      "Bash(ws resume)",
+      "Bash(ws resume *)"
     ],
     "deny": [
       "Edit(~/sandbox/workspace/**)",
-      "Bash(ws account add *)"
+      "Bash(ws account add *)",
+      "Bash(ws post *)",
+      "Bash(ws post)"
     ]
   }
 }

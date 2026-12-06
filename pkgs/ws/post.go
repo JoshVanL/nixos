@@ -1,0 +1,352 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// `ws post <pr>` posts what a session drafted for a pull request: replies to
+// review threads, a comment on the pull request, and a pending review. It
+// posts as the user, from the user's own gh login, and only what the user
+// confirms one by one on a terminal. Sessions cannot post: their tokens are
+// read-only, and this command refuses to run without a terminal.
+
+// A draft is one reply a session wrote, in a Markdown file in the workspace:
+// a line with the link to the thread (or to the pull request, for a comment
+// on the pull request itself), then the text to post.
+//
+//	https://github.com/dapr/dapr/pull/11146#discussion_r4574618995 (go.mod block)
+//	Restored the block verbatim.
+//
+// The text runs to the next link or heading. A session may instead fence it,
+// to allow headings inside: <!-- reply --> ... <!-- end -->.
+type draft struct {
+	PR      string // owner/repo#number
+	Thread  int64  // the review comment replied to; 0 for a comment on the pull request
+	Label   string
+	Body    string
+	File    string
+	Context string // filled in when posting: who said what, where
+	Skip    string // filled in when posting: why it is not offered
+}
+
+var draftLink = regexp.MustCompile(`^\s*(?:[-*]\s+|#+\s+)?<?https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:#(discussion_r|issuecomment-)(\d+))?>?\s*(?:\((.*)\))?\s*:?\s*$`)
+
+// parseDrafts reads the drafts in one file.
+func parseDrafts(file, text string) []draft {
+	var out []draft
+	var cur *draft
+	var body []string
+	fenced := false
+	flush := func() {
+		if cur != nil {
+			cur.Body = strings.TrimSpace(strings.Join(body, "\n"))
+			if cur.Body != "" {
+				out = append(out, *cur)
+			}
+		}
+		cur, body, fenced = nil, nil, false
+	}
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if m := draftLink.FindStringSubmatch(line); m != nil && !fenced {
+			flush()
+			// A link to another comment on the pull request is context, not
+			// a place a reply can go: only threads and the pull request are.
+			if m[4] == "issuecomment-" {
+				continue
+			}
+			cur = &draft{PR: fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3]), Label: m[6], File: file}
+			cur.Thread, _ = strconv.ParseInt(m[5], 10, 64)
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "<!-- reply"):
+			fenced, body = true, nil
+		case t == "<!-- end -->":
+			flush()
+		case !fenced && strings.HasPrefix(t, "#"):
+			flush()
+		default:
+			body = append(body, line)
+		}
+	}
+	flush()
+	return out
+}
+
+// findDrafts reads the drafts for a pull request from the Markdown files at
+// the top of a workspace.
+func findDrafts(dir, pr string) []draft {
+	var out []draft
+	files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, d := range parseDrafts(f, string(b)) {
+			if strings.EqualFold(d.PR, pr) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+type reviewComment struct {
+	ID        int64  `json:"id"`
+	InReplyTo int64  `json:"in_reply_to_id"`
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Body      string `json:"body"`
+	User      struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// ghJSON runs gh api and decodes its output.
+func ghJSON(out any, args ...string) error {
+	b, err := exec.Command("gh", append([]string{"api"}, args...)...).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return fmt.Errorf("gh api %s: %s", args[len(args)-1], strings.TrimSpace(string(ee.Stderr)))
+		}
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(b, out)
+}
+
+// annotate fills in each draft's thread: where it is, what was said, and
+// whether the user already had the last word there.
+func annotate(ds []draft, comments []reviewComment, me string) {
+	byID := map[int64]reviewComment{}
+	last := map[int64]reviewComment{} // per thread root, its newest comment
+	for _, c := range comments {
+		byID[c.ID] = c
+		root := c.ID
+		if c.InReplyTo != 0 {
+			root = c.InReplyTo
+		}
+		last[root] = c
+	}
+	for i := range ds {
+		d := &ds[i]
+		if d.Thread == 0 {
+			d.Context = "a comment on the pull request itself"
+			continue
+		}
+		c, ok := byID[d.Thread]
+		if !ok {
+			d.Skip = "its thread was not found (deleted, or the link is wrong)"
+			continue
+		}
+		if c.InReplyTo != 0 { // replies attach to the thread's first comment
+			d.Thread = c.InReplyTo
+			c = byID[d.Thread]
+		}
+		where := c.Path
+		if c.Line > 0 {
+			where += ":" + strconv.Itoa(c.Line)
+		}
+		d.Context = fmt.Sprintf("%s  @%s wrote:\n%s", where, c.User.Login, quote(c.Body, 8))
+		if l := last[d.Thread]; strings.EqualFold(l.User.Login, me) {
+			d.Skip = "you already have the last word in this thread: " + oneLine(short(l.Body, 80))
+		}
+	}
+}
+
+// quote indents text as a quotation, cut to n lines.
+func quote(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = append(lines[:n], "...")
+	}
+	return "    > " + strings.Join(lines, "\n    > ")
+}
+
+// post walks the user through what was drafted for a pull request and posts
+// what they confirm.
+func post(w world, name string) error {
+	pr, ok := prKey(name)
+	if !ok {
+		return fmt.Errorf("%q is not a pull request (owner/repo#number, or its URL)", name)
+	}
+	if !term(os.Stdin) || !term(os.Stdout) {
+		return fmt.Errorf("ws post asks you to confirm each thing it posts, so it runs only on a terminal")
+	}
+	m := prRE.FindStringSubmatch(pr)
+	repo, num := m[1]+"/"+m[2], m[3]
+
+	var me struct {
+		Login string `json:"login"`
+	}
+	if err := ghJSON(&me, "user"); err != nil {
+		return err
+	}
+	in := bufio.NewReader(os.Stdin)
+	ask := func(prompt string) string {
+		fmt.Print(prompt)
+		s, _ := in.ReadString('\n')
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+	posted := 0
+
+	// Replies and comments a session drafted in the workspace.
+	var ds []draft
+	if dir, err := pathOf(w, pr); err == nil {
+		if ws := workspaceOf(w.root, dir); ws != "" {
+			ds = findDrafts(filepath.Join(w.root, ws), pr)
+		}
+	}
+	if len(ds) > 0 {
+		var comments []reviewComment
+		// --slurp gives one array of pages.
+		var pages [][]reviewComment
+		if err := ghJSON(&pages, "--paginate", "--slurp", "repos/"+repo+"/pulls/"+num+"/comments?per_page=100"); err != nil {
+			return err
+		}
+		for _, p := range pages {
+			comments = append(comments, p...)
+		}
+		annotate(ds, comments, me.Login)
+	}
+	for i, d := range ds {
+		fmt.Printf("\n%s[%d/%d] %s%s", bold, i+1, len(ds), pr, reset)
+		if d.Label != "" {
+			fmt.Printf("  (%s)", d.Label)
+		}
+		fmt.Printf("\n%s\n\n%sYour reply%s (from %s):\n%s\n\n", d.Context, bold, reset, filepath.Base(d.File), indent(d.Body))
+		if d.Skip != "" {
+			fmt.Printf("%sSkipped: %s%s\n", dim, d.Skip, reset)
+			continue
+		}
+	answer:
+		for {
+			switch ask("Post this as @" + me.Login + "? [y]es  [n]o  [e]dit  [q]uit: ") {
+			case "y", "yes":
+				var err error
+				if d.Thread != 0 {
+					err = ghJSON(nil, "-X", "POST", "-f", "body="+d.Body, fmt.Sprintf("repos/%s/pulls/%s/comments/%d/replies", repo, num, d.Thread))
+				} else {
+					err = ghJSON(nil, "-X", "POST", "-f", "body="+d.Body, "repos/"+repo+"/issues/"+num+"/comments")
+				}
+				if err != nil {
+					fmt.Printf("%sNot posted: %s%s\n", red, err, reset)
+					continue
+				}
+				fmt.Println(green + "Posted." + reset)
+				posted++
+				break answer
+			case "n", "no", "":
+				break answer
+			case "e", "edit":
+				if edited, err := edit(d.Body); err != nil {
+					fmt.Printf("%s%s%s\n", red, err, reset)
+				} else {
+					d.Body = edited
+					fmt.Printf("\n%s\n\n", indent(d.Body))
+				}
+			case "q", "quit":
+				fmt.Printf("\n%d posted.\n", posted)
+				return nil
+			}
+		}
+	}
+
+	// A review a session staged on GitHub (the draft-pr-review skill), which
+	// nobody else sees until it is submitted.
+	var reviews []struct {
+		ID    int64  `json:"id"`
+		State string `json:"state"`
+		Body  string `json:"body"`
+		User  struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := ghJSON(&reviews, "repos/"+repo+"/pulls/"+num+"/reviews?per_page=100"); err != nil {
+		return err
+	}
+	pending := false
+	for _, r := range reviews {
+		if r.State != "PENDING" || !strings.EqualFold(r.User.Login, me.Login) {
+			continue
+		}
+		pending = true
+		var cs []reviewComment
+		_ = ghJSON(&cs, fmt.Sprintf("repos/%s/pulls/%s/reviews/%d/comments?per_page=100", repo, num, r.ID))
+		fmt.Printf("\n%sPending review on %s%s: %d inline comments\n", bold, pr, reset, len(cs))
+		if strings.TrimSpace(r.Body) != "" {
+			fmt.Printf("%s\n", indent(r.Body))
+		}
+		for _, c := range cs {
+			where := c.Path
+			if c.Line > 0 {
+				where += ":" + strconv.Itoa(c.Line)
+			}
+			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
+		}
+		event := map[string]string{"c": "COMMENT", "a": "APPROVE", "r": "REQUEST_CHANGES"}[ask("\nSubmit it as @"+me.Login+"? [c]omment  [a]pprove  [r]equest changes  [n]o: ")]
+		if event == "" {
+			continue
+		}
+		if err := ghJSON(nil, "-X", "POST", "-f", "event="+event, fmt.Sprintf("repos/%s/pulls/%s/reviews/%d/events", repo, num, r.ID)); err != nil {
+			fmt.Printf("%sNot submitted: %s%s\n", red, err, reset)
+			continue
+		}
+		fmt.Println(green + "Submitted." + reset)
+		posted++
+	}
+
+	if len(ds) == 0 && !pending {
+		fmt.Printf("Nothing drafted for %s: no replies in its workspace's Markdown files, and no pending review on GitHub.\nHave its session draft them: ws open %s\n", pr, pr)
+		return nil
+	}
+	fmt.Printf("\n%d posted.\n", posted)
+	return nil
+}
+
+func indent(s string) string {
+	return "    " + strings.ReplaceAll(strings.TrimSpace(s), "\n", "\n    ")
+}
+
+// edit opens text in the user's editor and returns what they saved.
+func edit(text string) (string, error) {
+	f, err := os.CreateTemp("", "ws-reply-*.md")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	_, _ = f.WriteString(text + "\n")
+	f.Close()
+	editor := os.Getenv("EDITOR")
+	if editor == "" {
+		editor = "vi"
+	}
+	cmd := exec.Command("sh", "-c", editor+` "$1"`, "sh", f.Name())
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s: %w", editor, err)
+	}
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(string(b)) == "" {
+		return "", fmt.Errorf("the reply is empty; keeping the earlier text")
+	}
+	return strings.TrimSpace(string(b)), nil
+}

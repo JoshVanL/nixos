@@ -1,5 +1,6 @@
 { buildGoModule
 , bubblewrap
+, gh-dash
 , git
 , go_1_26_latest
 , installShellFiles
@@ -19,14 +20,14 @@
   version = "0.1.0";
 
   src = ./.;
-  vendorHash = "sha256-7K17JaXFsjf163g5PXCb5ng2gYdotnZ2IDKk8KFjNj0=";
+  vendorHash = "sha256-olsRWpkQO8snVeJrbDnJ6iW0JHKrcZLg1K0YIjxUQdk=";
 
   nativeBuildInputs = [ installShellFiles makeWrapper ];
   postInstall = ''
     installShellCompletion --cmd ws --zsh <($out/bin/ws completion zsh)
     install -Dm444 -t $out/share/ws tmux.conf control.md control-settings.json
     wrapProgram $out/bin/ws \
-      --prefix PATH : ${lib.makeBinPath [ bubblewrap gh git libnotify tmux xprop ]} \
+      --prefix PATH : ${lib.makeBinPath [ bubblewrap gh gh-dash git libnotify tmux xprop ]} \
       --set WS_TMUX_CONF $out/share/ws/tmux.conf \
       --set WS_CONTROL_PROMPT $out/share/ws/control.md \
       --set WS_CONTROL_SETTINGS $out/share/ws/control-settings.json

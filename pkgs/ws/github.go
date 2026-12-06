@@ -69,11 +69,20 @@ func refreshGitHub() (ghCache, error) {
 	if err := os.MkdirAll(filepath.Dir(ghCachePath()), 0o700); err != nil {
 		return c, err
 	}
-	tmp := ghCachePath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	// Its own temporary file: `ws --refresh` and the watcher can fetch at once.
+	f, err := os.CreateTemp(filepath.Dir(ghCachePath()), "github-*.tmp")
+	if err != nil {
 		return c, err
 	}
-	return c, os.Rename(tmp, ghCachePath())
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return c, err
+	}
+	return c, os.Rename(f.Name(), ghCachePath())
 }
 
 const ghQuery = `query($q: String!) {
@@ -413,9 +422,40 @@ func prKey(s string) (string, bool) {
 	return fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3]), true
 }
 
+// cloneHeads is, per repo name, the branch each workspace's clone of it is
+// on (and its default branch), read once for a whole list of pull requests.
+type cloneHeads map[string][]cloneHead
+
+type cloneHead struct{ ws, head, def string }
+
+func (c cloneHeads) of(root, repo string) []cloneHead {
+	if hs, ok := c[repo]; ok {
+		return hs
+	}
+	var hs []cloneHead
+	heads, _ := filepath.Glob(filepath.Join(root, "*", repo, ".git", "HEAD"))
+	for _, h := range heads {
+		b, err := os.ReadFile(h)
+		if err != nil {
+			continue
+		}
+		def, _ := os.ReadFile(filepath.Join(filepath.Dir(h), "refs", "remotes", "origin", "HEAD"))
+		hs = append(hs, cloneHead{
+			ws:   filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(h)))),
+			head: strings.TrimPrefix(strings.TrimSpace(string(b)), "ref: refs/heads/"),
+			def:  strings.TrimPrefix(strings.TrimSpace(string(def)), "ref: refs/remotes/origin/"),
+		})
+	}
+	if c != nil {
+		c[repo] = hs
+	}
+	return hs
+}
+
 // prWorkspace finds the workspace for a pull request: cdpr's
 // <repo>-pr-<number>, or a clone of the repo on the pull request's branch.
-func prWorkspace(root string, it ghItem) string {
+// heads may be nil; given, it saves reading the clones for every pull request.
+func prWorkspace(root string, it ghItem, heads cloneHeads) string {
 	m := prRE.FindStringSubmatch(it.PR)
 	if m == nil {
 		return ""
@@ -423,13 +463,14 @@ func prWorkspace(root string, it ghItem) string {
 	if ws := m[2] + "-pr-" + m[3]; exists(root, ws) {
 		return ws
 	}
-	if it.HeadRef == "" {
+	// A default branch says nothing: every fresh clone is on it, and a
+	// contributor's fork often sends its pull request from one.
+	if it.HeadRef == "" || it.HeadRef == "main" || it.HeadRef == "master" {
 		return ""
 	}
-	heads, _ := filepath.Glob(filepath.Join(root, "*", m[2], ".git", "HEAD"))
-	for _, h := range heads {
-		if b, err := os.ReadFile(h); err == nil && strings.TrimSpace(string(b)) == "ref: refs/heads/"+it.HeadRef {
-			return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(h))))
+	for _, c := range heads.of(root, m[2]) {
+		if c.head == it.HeadRef && c.def != it.HeadRef {
+			return c.ws
 		}
 	}
 	return ""
