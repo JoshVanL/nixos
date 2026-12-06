@@ -7,7 +7,7 @@
 }:
 
 # Installed by the cdgo module (modules/shell/cdgo), whose cdpr shell function
-# runs __cdpr and whose __cdgo and __cdgo_sandbox it finds on PATH.
+# runs __cdpr. --sandbox hands over to ws, found on PATH.
 (buildGoModule.override { go = go_1_26_latest; }) {
   pname = "cdpr";
   version = "0.1.0";

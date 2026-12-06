@@ -74,7 +74,7 @@ func TestRows(t *testing.T) {
 	busy := sess("a", "busy-ws", "busy-ws", "busy", 5*time.Minute)
 	busy.PidDomain = "linux::pid:[7]"
 
-	got := rows(root,
+	got := rows(root, nil,
 		[]session{
 			busy,
 			sess("b", "waiting-ws", "ask", "waiting", 2*time.Minute),
@@ -545,6 +545,14 @@ func TestProject(t *testing.T) {
 	if w := p.Waves[2]; w.Text != "" || !slices.Equal(w.PRs, []string{"dapr/go-sdk#7"}) {
 		t.Errorf("wave 3: %+v", w)
 	}
+	// Sub-headings inside the section group waves; they do not end it.
+	if p := parseProject("proj", "# Goal\n## Waves\n### Runtime\n- [x] 1. One\n### SDKs\n- [ ] 2. Two\n## Notes\n- [ ] no\n"); len(p.Waves) != 2 {
+		t.Errorf("waves under sub-headings: %+v", p.Waves)
+	}
+	// Checkboxes outside "## Waves" are notes, not waves.
+	if p := parseProject("proj", "# Goal\n- [ ] before\n## Waves\n- [ ] 1. One\n## Notes\n- [ ] ask Bob\n"); len(p.Waves) != 1 || p.Waves[0].Text != "1. One" {
+		t.Errorf("waves outside the section: %+v", p.Waves)
+	}
 
 	// A workspace whose files and branches last moved at base.
 	base := time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
@@ -595,7 +603,7 @@ func TestProject(t *testing.T) {
 	reply := ghItem{PR: "dapr/dapr#10", HeadRef: "feat/x", State: "reply", Reason: "@bob replied"}
 	at := func(d time.Duration, items []ghItem, sessions []session) []row {
 		now := base.Add(d)
-		return rows(root, sessions, nil, nil, ghCache{Items: items, Mine: mine}, state{}, now)
+		return rows(root, loadProjects(root), sessions, nil, nil, ghCache{Items: items, Mine: mine}, state{}, now)
 	}
 
 	// Quiet while recent, stalled after 3 days, needs you after 7.
@@ -621,6 +629,19 @@ func TestProject(t *testing.T) {
 	rs := at(time.Hour, []ghItem{reply, {PR: "dapr/dapr#99", State: "review", Since: base}}, nil)
 	if len(rs) != 3 || rs[0].Workspace != "proj" || rs[0].Level != act || !rs[0].Raised || rs[1].Parent != "proj" || rs[1].PR != "dapr/dapr#10" || rs[2].Parent != "" {
 		t.Fatalf("grouping: %+v", rs)
+	}
+	// It waits as long as the pull request that raised it.
+	if !rs[0].since().Equal(reply.Since) {
+		t.Errorf("raised row waits since %v, want %v", rs[0].since(), reply.Since)
+	}
+	// Someone else's pull request on a branch of the same name stays out.
+	others := at(time.Hour, []ghItem{{PR: "dapr/dapr#77", HeadRef: "feat/x", State: "review", Since: base}}, nil)
+	if len(others) != 2 || others[0].Parent != "" || others[1].Parent != "" || others[0].Project+others[1].Project != "proj" {
+		t.Errorf("another author's pull request was grouped: %+v", others)
+	}
+	if lines := projectTable(projectViews(loadProjects(root), mine, rs, base.Add(time.Hour)), screen{}); len(lines) != 1 ||
+		!strings.Contains(lines[0], "wave 2 of 2") || !strings.Contains(lines[0], "1 pull request needs you") {
+		t.Errorf("projects block: %q", lines)
 	}
 	if c := counts(rs); c[act] != 1 || c[turn] != 1 {
 		t.Errorf("counts: %v", c)
@@ -654,5 +675,89 @@ func TestProject(t *testing.T) {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, b.String())
 		}
+	}
+}
+
+func TestOneSandboxPerWorkspace(t *testing.T) {
+	// Two sandboxes with the same process ID each keep their own status file.
+	home := t.TempDir()
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
+	for _, ws := range []string{"a", "b"} {
+		dir := sessionsFolder(home, "/w/"+ws)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Alive: this process, in this namespace.
+		s := fmt.Sprintf(`{"pid":%d,"procStart":%q,"sessionId":%q,"cwd":"/w/%s","status":"idle","pidDomain":"linux::%s"}`,
+			os.Getpid(), procStart(os.Getpid()), ws, ws, ownNS)
+		if err := os.WriteFile(filepath.Join(dir, "59.json"), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := liveSessions(filepath.Join(home, ".claude", "sessions")); len(got) != 2 {
+		t.Errorf("got %d sessions, want both: %+v", len(got), got)
+	}
+
+	if got := duplicates([]holder{{Name: "x", Workspace: "x"}, {Name: "x-2", Workspace: "x"}, {Name: "y", Workspace: "y"}, {Name: "control"}}); len(got) != 1 || !strings.Contains(got[0], "x, x-2") {
+		t.Errorf("duplicates: %v", got)
+	}
+
+	// The lock a sandbox holds keeps a second one out.
+	lock := filepath.Join(t.TempDir(), "lock")
+	if ok, err := lockFile(lock); !ok || err != nil {
+		t.Fatalf("first lock: %v %v", ok, err)
+	}
+	if ok, _ := lockFile(lock); ok {
+		t.Errorf("second lock was granted")
+	}
+
+	args := strings.Join(sandboxArgs(config{ExtraRoBinds: []string{"/proc", "/nonexistent"}}, home, "josh", 1000, "/w/a", false), " ")
+	for _, want := range []string{
+		"--bind /w/a /w/a", "--die-with-parent", "--ro-bind /proc /proc", "--setenv CDGO_WORKSPACE /w/a",
+		"--bind " + sessionsFolder(home, "/w/a") + " " + filepath.Join(home, ".claude", "sessions"),
+	} {
+		if !strings.Contains(args, want) {
+			t.Errorf("sandbox arguments lack %q", want)
+		}
+	}
+	if strings.Contains(args, "/nonexistent") || strings.Contains(args, "CONTAINERS_STORAGE_CONF") {
+		t.Errorf("sandbox arguments have a missing bind or podman without its config")
+	}
+}
+
+func TestWorkspace(t *testing.T) {
+	root := t.TempDir()
+	md := filepath.Join(t.TempDir(), "CLAUDE.md")
+	if err := os.WriteFile(md, []byte("template\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{ClaudeMD: md}
+	dir, err := workspace(cfg, root, "task", nil)
+	if err != nil || dir != filepath.Join(root, "task") {
+		t.Fatalf("got %q, %v", dir, err)
+	}
+	// A second call keeps what the user and sessions have edited.
+	if err := os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspace(cfg, root, "task", nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "CLAUDE.md")); string(b) != "edited\n" {
+		t.Errorf("CLAUDE.md was overwritten: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, ".claude", "settings.json")); !strings.Contains(string(b), `"Bash(git push *)"`) {
+		t.Errorf("settings.json: %q", b)
+	}
+	if dir, err := workspace(cfg, root, "", nil); err != nil || len(filepath.Base(dir)) != 10 {
+		t.Errorf("random name: %q, %v", dir, err)
+	}
+	for _, bad := range []string{"--groups", "control", "a/b"} {
+		if _, err := workspace(cfg, root, bad, nil); err == nil {
+			t.Errorf("workspace %q was accepted", bad)
+		}
+	}
+	if _, err := workspace(cfg, root, "task", []string{"not-a-repo"}); err == nil {
+		t.Errorf("a repo without an owner was accepted")
 	}
 }

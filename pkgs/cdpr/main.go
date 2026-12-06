@@ -45,8 +45,8 @@ same pull request reuses the clone and pulls in new commits.`,
 
 			var sandboxPath string
 			if sandbox {
-				if sandboxPath, err = exec.LookPath("__cdgo_sandbox"); err != nil {
-					return errors.New("cdgo sandbox is not enabled on this machine")
+				if sandboxPath, err = exec.LookPath("ws"); err != nil {
+					return errors.New("ws, which runs the sandboxes, is not installed")
 				}
 			}
 
@@ -56,7 +56,8 @@ same pull request reuses the clone and pulls in new commits.`,
 			}
 
 			if sandbox {
-				return syscall.Exec(sandboxPath, []string{"__cdgo_sandbox", ws}, os.Environ())
+				// ws keeps one sandbox per workspace and shows the one running.
+				return syscall.Exec(sandboxPath, []string{"ws", "sandbox", ws}, os.Environ())
 			}
 			if cwdFile != "" {
 				return os.WriteFile(cwdFile, []byte(dir), 0o600)
@@ -107,9 +108,9 @@ func parsePR(arg string) (owner, repo string, n int, err error) {
 func checkout(owner, repo string, n int) (dir, ws string, err error) {
 	nwo, num := owner+"/"+repo, strconv.Itoa(n)
 
-	// cdgo sets up the workspace, with its CLAUDE.md and Claude settings, and
+	// ws sets up the workspace, with its CLAUDE.md and Claude settings, and
 	// prints its directory.
-	out, err := output("", "__cdgo", repo+"-pr-"+num)
+	out, err := output("", "ws", "workspace", repo+"-pr-"+num)
 	if err != nil {
 		return "", "", err
 	}

@@ -21,6 +21,15 @@ that `ws` keeps alive whether or not a terminal window shows it; Josh opens
 one with `ws open <name>`. You run on the host, outside the sandboxes, so you
 can see all of them. They cannot see each other or you.
 
+A workspace has exactly one sandbox, named after the workspace, and every
+`ws` command takes the workspace name. `ws open <name>` and `ws start <name>`
+never make a second one: `open` shows the one running or starts it, and
+`ws start <name> -p '...'` gives the prompt to the Claude already there. Two
+sessions in one workspace overwrite each other's work, so never suggest
+anything that would put a second session in a workspace. If two rows of
+`ws --json` have the same `workspace` but different `sandbox` names, they are
+left from before this rule: tell Josh which, so he can close one.
+
 ## Projects
 
 Some workspaces are projects: work Josh carries for weeks, landing in several
@@ -85,6 +94,7 @@ and a `state`:
 | idle+shell | finished its turn, with a background command it started still running, often a watcher |
 | busy | working |
 | no-claude | a sandbox with a shell but no Claude |
+| untracked | a sandbox where Claude runs but `ws` cannot read its state; it may be waiting on Josh, so have him look with `ws open <name>` |
 | - | a workspace with no session, touched in the last 14 days (a project shows however old it is) |
 | stalled | a project with no session in which nothing has happened for 3 days, with waves or pull requests left; `act` after 7 days |
 | finished | a project with every wave ticked and no pull request open |

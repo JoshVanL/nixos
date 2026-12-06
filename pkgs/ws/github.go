@@ -244,17 +244,25 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
 	var lastErr error
 	for _, tok := range tokens {
 		var results [3]ghResult
-		var mine myResult
-		err := ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine)
+		var err error
 		for i, q := range searches {
 			if err == nil {
 				err = ghSearch(tok, ghQuery, q, &results[i])
 			}
 		}
-		if err == nil {
-			return inbox(results[0], results[1], results[2]), mine.prs(), nil
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		lastErr = err
+		// The inbox must not depend on this larger search: when it fails,
+		// the last list of own pull requests is kept.
+		var mine myResult
+		if err := ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine); err != nil {
+			fmt.Fprintf(os.Stderr, "ws: own pull requests not updated, projects use the last list: %s\n", err)
+			old, _ := loadGitHub()
+			return inbox(results[0], results[1], results[2]), old.Mine, nil
+		}
+		return inbox(results[0], results[1], results[2]), mine.prs(), nil
 	}
 	return nil, nil, lastErr
 }

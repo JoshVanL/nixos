@@ -79,38 +79,93 @@ func holders(root string) []holder {
 	return hs
 }
 
+// findHolder returns the sandbox with this name, or the one running in the
+// workspace of this name.
 func findHolder(root, name string) (holder, error) {
-	for _, h := range holders(root) {
+	hs := holders(root)
+	for _, h := range hs {
 		if h.Name == name {
 			return h, nil
 		}
 	}
-	return holder{}, fmt.Errorf("no running sandbox named %q (see `ws`)", name)
+	var in []holder
+	for _, h := range hs {
+		if h.Workspace != "" && h.Workspace == strings.TrimRight(name, "/") {
+			in = append(in, h)
+		}
+	}
+	switch len(in) {
+	case 0:
+		return holder{}, fmt.Errorf("no running sandbox named %q (see `ws`)", name)
+	case 1:
+		return in[0], nil
+	}
+	var names []string
+	for _, h := range in {
+		names = append(names, h.Name)
+	}
+	return holder{}, fmt.Errorf("%s has %d sandboxes from before ws kept one per workspace (%s); name one, and `ws kill` the other when it is done",
+		name, len(in), strings.Join(names, ", "))
 }
 
-// start runs a new sandbox for the workspace at dir in a detached holder and
-// returns its name. A non-empty command runs in the sandbox before the shell.
-func start(root, dir, command string) (string, error) {
-	sandbox, err := exec.LookPath("__cdgo_sandbox")
-	if err != nil {
-		return "", err
-	}
-	taken := map[string]bool{controlName: true} // `ws ask` finds its session by that name
+// holderIn returns the sandbox running for the workspace at dir, or for dir
+// itself outside the workspaces. A workspace has at most one sandbox: every
+// way of starting one looks here first.
+func holderIn(root, dir string) (holder, bool) {
+	dir = filepath.Clean(dir)
+	ws := workspaceOf(root, dir)
 	for _, h := range holders(root) {
-		taken[h.Name] = true
+		if (ws != "" && h.Workspace == ws) || (ws == "" && h.Workspace == "" && filepath.Clean(h.Dir) == dir) {
+			return h, true
+		}
+	}
+	return holder{}, false
+}
+
+// start runs the sandbox for the workspace at dir in a detached holder named
+// after the workspace, and returns that name. It refuses when the workspace
+// already has a sandbox, so callers look with holderIn first. A non-empty
+// command runs in the sandbox before the shell.
+func start(root, dir, command string) (string, error) {
+	// The packaged ws, whose wrapper puts bwrap on the PATH.
+	sandbox, err := exec.LookPath("ws")
+	if err != nil {
+		if sandbox, err = os.Executable(); err != nil {
+			return "", err
+		}
+	}
+	// Before tmux: what fails inside the pane is lost with it.
+	if !loadConfig().Sandbox {
+		return "", fmt.Errorf("cdgo sandbox is not enabled on this machine")
+	}
+	hs := holders(root)
+	if h, ok := holderIn(root, dir); ok {
+		return "", fmt.Errorf("%s already has a sandbox running: ws open %s", filepath.Base(dir), h.Name)
 	}
 	// tmux reserves "." and ":" in session names.
-	base := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
-	name := base
-	for i := 2; taken[name]; i++ {
-		name = fmt.Sprintf("%s-%d", base, i)
+	name := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
+	if name == controlName { // `ws ask` finds its session by that name
+		return "", fmt.Errorf("a workspace cannot be named %q", controlName)
+	}
+	for _, h := range hs {
+		if h.Name == name {
+			return "", fmt.Errorf("the sandbox name %s is taken by the sandbox of %s; stop that one first (ws kill %s)", name, h.Dir, name)
+		}
 	}
 	args := []string{"new-session", "-d", "-s", name, "-c", dir}
 	if command != "" {
 		args = append(args, "-e", "CDGO_SANDBOX_CMD="+command)
 	}
-	if out, err := tmux(append(args, sandbox, dir)...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("failed to start sandbox: %s", strings.TrimSpace(string(out)))
+	if c := os.Getenv("WS_CONFIG"); c != "" { // the tmux server has its own environment
+		args = append(args, "-e", "WS_CONFIG="+c)
+	}
+	if out, err := tmux(append(args, sandbox, "__sandbox", dir)...).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("failed to start sandbox %s: %s", name, strings.TrimSpace(string(out)))
+	}
+	// Never report a sandbox that did not come up.
+	time.Sleep(500 * time.Millisecond)
+	if tmux("has-session", "-t", "="+name).Run() != nil {
+		return "", fmt.Errorf("the sandbox for %s stopped as soon as it started; run `ws __sandbox %s` to see why", name, dir)
 	}
 	return name, nil
 }
@@ -144,30 +199,118 @@ func attach(h holder) error {
 	return cmd.Run()
 }
 
-// open attaches to a sandbox for the workspace at dir: one that is running
-// with no window if there is one, otherwise a new one.
+// open shows the sandbox for the workspace at dir, starting it when the
+// workspace has none. A sandbox another window already shows is shown here
+// too, never duplicated.
 func open(root, dir string) error {
-	dir = filepath.Clean(dir)
-	ws := workspaceOf(root, dir)
-	for _, h := range holders(root) {
-		same := h.Workspace == ws
-		if ws == "" { // outside the workspaces: only the same directory
-			same = filepath.Clean(h.Dir) == dir
+	h, ok := holderIn(root, dir)
+	if !ok {
+		name, err := start(root, dir, "")
+		if err != nil {
+			return err
 		}
-		if same && !h.Attached {
-			return attach(h)
+		if h, err = findHolder(root, name); err != nil {
+			return err
 		}
-	}
-	name, err := start(root, dir, "")
-	if err != nil {
-		return err
-	}
-	h, err := findHolder(root, name)
-	if err != nil {
-		return err
 	}
 	return attach(h)
 }
+
+// sessionsIn returns the live Claude sessions running in a holder.
+func sessionsIn(h holder, sessionsDir string) []session {
+	var in []session
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
+	for _, s := range liveSessions(sessionsDir) {
+		if h.owns(s, ownNS) {
+			in = append(in, s)
+		}
+	}
+	return in
+}
+
+// atShell reports whether a holder's terminal is at its shell prompt, with
+// nothing running in the foreground: the terminal's foreground process group
+// (field 8 of the pane process's stat) is led by a shell.
+func atShell(h holder) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", h.PanePID))
+	if err != nil {
+		return false
+	}
+	// The fields after the command name, which may itself contain spaces.
+	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
+	if len(f) < 6 {
+		return false
+	}
+	// The sandbox's shell is `zsh -l`. The `zsh -lic <command>` that `ws
+	// start` runs first is a command starting up, not a prompt.
+	cmdline, _ := os.ReadFile("/proc/" + f[5] + "/cmdline")
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	return len(args) == 2 && filepath.Base(args[0]) == "zsh" && args[1] == "-l"
+}
+
+// run has the sandbox already running for a workspace take a command meant
+// for a new one, since a workspace never gets a second sandbox: the prompt
+// goes to its Claude session when there is one, and otherwise the command is
+// typed at its shell prompt.
+//
+// options says claude options were given: they cannot apply to a Claude that
+// is already running, so that is refused rather than silently dropped.
+func run(root, sessionsDir, home string, h holder, command, prompt string, options bool) error {
+	_, starting := claudeSandboxes()[h.NS]
+	if len(sessionsIn(h, sessionsDir)) > 0 || starting {
+		switch {
+		case options:
+			return fmt.Errorf("%s already has Claude running, so its model and permission options cannot be changed from here; send the prompt alone with `ws send %s '...'`, or restart Claude in `ws open %s`", h.Name, h.Name, h.Name)
+		case prompt == "":
+			return fmt.Errorf("%s is already running with Claude in it: ws open %s", h.Name, h.Name)
+		}
+		// Fails clearly when that Claude is starting, busy or untracked.
+		return send(root, sessionsDir, home, h.Name, prompt)
+	}
+	if !atShell(h) {
+		return fmt.Errorf("%s is already running and busy with something other than Claude: ws open %s", h.Name, h.Name)
+	}
+	target := "=" + h.Name + ":"
+	for _, step := range [][]string{{"send-keys", "-l", "-t", target, command}, {"send-keys", "-t", target, "Enter"}} {
+		if out, err := tmux(step...).CombinedOutput(); err != nil {
+			return fmt.Errorf("tmux %s: %s", step[0], strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// claudeSandboxes finds the PID namespaces with a Claude Code process in
+// them, and how long the oldest one there has run.
+func claudeSandboxes() map[string]time.Duration {
+	out := map[string]time.Duration{}
+	var up float64
+	if b, err := os.ReadFile("/proc/uptime"); err == nil {
+		up, _ = strconv.ParseFloat(strings.Fields(string(b))[0], 64)
+	}
+	links, _ := filepath.Glob("/proc/[0-9]*/ns/pid")
+	for _, l := range links {
+		proc := filepath.Dir(filepath.Dir(l))
+		// The packaged binary runs as ".claude-wrapped".
+		if comm, _ := os.ReadFile(filepath.Join(proc, "comm")); !strings.Contains(string(comm), "claude") {
+			continue
+		}
+		ns, err := os.Readlink(l)
+		if err != nil {
+			continue
+		}
+		pid, _ := strconv.Atoi(filepath.Base(proc))
+		ticks, _ := strconv.ParseFloat(procStart(pid), 64)
+		// Clock ticks since boot; USER_HZ is 100 on Linux.
+		if age := time.Duration((up - ticks/100) * float64(time.Second)); age > out[ns] {
+			out[ns] = max(age, time.Nanosecond)
+		}
+	}
+	return out
+}
+
+// How long a Claude may run before its missing status file means ws cannot
+// track it, rather than that it is still starting.
+const untrackedAfter = 2 * time.Minute
 
 // peek prints what a holder's terminal shows. A screen too small to read (a
 // window squeezed by the tiling layout, or left at that size when it closed)
@@ -209,15 +352,13 @@ func send(root, sessionsDir, home, name, text string) error {
 	if err != nil {
 		return err
 	}
-	var in []session
-	ownNS, _ := os.Readlink("/proc/self/ns/pid")
-	for _, s := range liveSessions(sessionsDir) {
-		if h.owns(s, ownNS) {
-			in = append(in, s)
-		}
-	}
+	name = h.Name // the name given may have been the workspace's
+	in := sessionsIn(h, sessionsDir)
 	switch {
 	case len(in) == 0:
+		if _, ok := claudeSandboxes()[h.NS]; ok {
+			return fmt.Errorf("%s has Claude running but ws cannot see its state: it is still starting, or it shares a status file with another sandbox from before each had its own; type it in with `ws open %s`", name, name)
+		}
 		return fmt.Errorf("%s has no Claude session running", name)
 	case len(in) > 1:
 		return fmt.Errorf("%s has %d Claude sessions; cannot tell which one the terminal shows", name, len(in))
@@ -267,6 +408,11 @@ func vimMode(home string) bool {
 func prep(root, pr string, claudeArgs []string) (string, error) {
 	m := prRE.FindStringSubmatch(pr)
 	url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
+	// cdpr checks the pull request out again, under whoever works there.
+	if h, ok := holderIn(root, filepath.Join(root, m[2]+"-pr-"+m[3])); ok {
+		fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
+		return h.Name, nil
+	}
 
 	skill := ""
 	if c, ok := loadGitHub(); ok {
@@ -308,11 +454,9 @@ func prep(root, pr string, claudeArgs []string) (string, error) {
 	if ws == "" {
 		return "", fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
 	}
-	for _, h := range holders(root) {
-		if h.Workspace == ws {
-			fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
-			return h.Name, nil
-		}
+	if h, ok := holderIn(root, filepath.Join(root, ws)); ok {
+		fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
+		return h.Name, nil
 	}
 
 	words := []string{"claude"}

@@ -44,13 +44,24 @@ var prRefRE = regexp.MustCompile(`(?:https://github\.com/)?([\w.-]+)/([\w.-]+)(?
 
 func parseProject(name, s string) project {
 	p := project{Name: name}
+	waves := 0 // the level of the "## Waves" heading while inside its section: checkboxes elsewhere are notes
 	for _, line := range strings.Split(s, "\n") {
 		t := strings.TrimSpace(line)
 		if p.Goal == "" {
 			p.Goal = strings.TrimSpace(strings.TrimLeft(t, "# "))
 			continue
 		}
-		if len(t) < 6 || (t[0] != '-' && t[0] != '*') || t[1] != ' ' || t[2] != '[' || t[4] != ']' {
+		if strings.HasPrefix(t, "#") {
+			level := len(t) - len(strings.TrimLeft(t, "#"))
+			switch {
+			case strings.HasPrefix(strings.ToLower(strings.TrimLeft(t, "# ")), "wave") && (waves == 0 || level <= waves):
+				waves = level
+			case level <= waves: // a sub-heading inside the section groups waves; this ends it
+				waves = 0
+			}
+			continue
+		}
+		if waves == 0 || len(t) < 6 || (t[0] != '-' && t[0] != '*') || t[1] != ' ' || t[2] != '[' || t[4] != ']' {
 			continue
 		}
 		w := wave{Done: t[3] == 'x' || t[3] == 'X'}
@@ -127,21 +138,25 @@ func localBranches(dir string) (map[string]map[string]bool, time.Time) {
 }
 
 // owns reports whether a pull request is part of the project: a wave names
-// it, or its head branch is a local branch of the project's clone of its repo.
-func (p project) owns(pr, headRef string) bool {
+// it, or it is the user's own and its head branch is a local branch of the
+// project's clone of its repo. Someone else's pull request can share a branch
+// name, so those belong only when named.
+func (p project) owns(pr, headRef string, own bool) bool {
 	for _, w := range p.Waves {
 		if slices.Contains(w.PRs, pr) {
 			return true
 		}
 	}
 	m := prRE.FindStringSubmatch(pr)
-	return m != nil && headRef != "" && p.branches[m[2]][headRef]
+	return own && m != nil && headRef != "" && p.branches[m[2]][headRef]
 }
 
-// projectOf returns the project a pull request belongs to, or "".
-func projectOf(ps map[string]project, pr, headRef string) string {
+// projectOf returns the project a pull request belongs to, or "". mine is
+// the user's own pull requests.
+func projectOf(ps map[string]project, mine []myPR, pr, headRef string) string {
+	own := slices.ContainsFunc(mine, func(m myPR) bool { return m.PR == pr })
 	for _, name := range slices.Sorted(maps.Keys(ps)) {
-		if ps[name].owns(pr, headRef) {
+		if ps[name].owns(pr, headRef, own) {
 			return name
 		}
 	}
@@ -168,6 +183,9 @@ type projectView struct {
 	Open    int        `json:"open"`
 	Merged  int        `json:"merged"`
 	Moved   time.Time  `json:"last_activity"`
+
+	Level        string `json:"level,omitempty"`                 // of the project's row
+	PullsWaiting int    `json:"pull_requests_waiting,omitempty"` // of its pull requests, how many need the user
 }
 
 // view matches the user's pull requests to the project's waves. A pull
@@ -211,7 +229,7 @@ func (p project) view(mine []myPR) projectView {
 		v.Waves = append(v.Waves, wv)
 	}
 	for _, m := range mine {
-		if !counted[m.PR] && p.owns(m.PR, m.HeadRef) {
+		if !counted[m.PR] && p.owns(m.PR, m.HeadRef, true) {
 			v.Other = append(v.Other, m)
 			count(m)
 		}
@@ -298,62 +316,39 @@ func newProject(root, name, goal string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s\nHave its session plan the waves (a session started before this rule existed needs the format):\n"+
-		"  ws send %s 'Plan this project in PROJECT.md: under \"## Waves\", one \"- [ ] N. name: owner/repo#123\" line per wave of pull requests, in order. Add each pull request to its wave when you open it, tick the wave when all of them have merged, and keep the file current.'\n", path, name)
+	fmt.Fprintf(os.Stderr, "wrote %s\nHave its session plan the waves (this reaches the sandbox already running there, or starts it):\n"+
+		"  ws start %s -p 'Plan this project in PROJECT.md: under \"## Waves\", one \"- [ ] N. name: owner/repo#123\" line per wave of pull requests, in order. Add each pull request to its wave when you open it, tick the wave when all of them have merged, and keep the file current.'\n", path, name)
 	return nil
 }
 
-// showProjects prints every project in a line each, or one project's page.
-func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) error {
-	ps := loadProjects(w.root)
-	names := slices.Sorted(maps.Keys(ps))
-	if name != "" {
-		if _, ok := ps[name]; !ok {
-			return fmt.Errorf("no project named %q; a project is a workspace with a PROJECT.md (ws project new)", name)
-		}
-		names = []string{name}
-	}
-	c, _ := loadGitHub()
-	rs, err := w.collectFast(s.now)
-	if err != nil {
-		return err
-	}
-	var views []projectView
-	for _, n := range names {
-		v := ps[n].view(c.Mine)
+// projectViews is every project with its pull requests and, from its row,
+// where its session stands and what it needs.
+func projectViews(ps map[string]project, mine []myPR, rs []row, now time.Time) []projectView {
+	views := []projectView{}
+	for _, n := range slices.Sorted(maps.Keys(ps)) {
+		v := ps[n].view(mine)
 		for _, r := range rs {
-			if r.Project == n && r.Kind != "github" {
-				if name != "" {
-					w.fillMove(&r)
-				}
-				v.State, v.Waited, v.Next = r.State, ago(s.now.Sub(r.Since)), r.Move
-				break
+			if r.Project != n {
+				continue
+			}
+			// The session's own time in its state; its pull requests have their own column.
+			if r.Kind != "github" && v.State == "" {
+				v.State, v.Waited, v.Next, v.Level = r.State, ago(now.Sub(r.Since)), r.Move, r.Level
+			}
+			if r.Parent != "" && (r.Level == act || r.Level == turn) {
+				v.PullsWaiting++
 			}
 		}
 		views = append(views, v)
 	}
+	return views
+}
 
-	if asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		if name != "" {
-			return enc.Encode(views[0])
-		}
-		if views == nil {
-			views = []projectView{}
-		}
-		return enc.Encode(views)
-	}
-	if name != "" {
-		printProject(out, views[0], s)
-		return nil
-	}
-	if len(views) == 0 {
-		fmt.Fprintln(out, "No projects yet. Make a workspace one: ws project new <workspace> <goal>")
-		return nil
-	}
+// projectTable is the projects in a line each: where each is in its waves,
+// its pull requests, its session, and what it needs from the user.
+func projectTable(views []projectView, s screen) []string {
 	var lines [][]string
-	widths := make([]int, 4)
+	widths := make([]int, 6)
 	for _, v := range views {
 		where := "no waves planned"
 		switch {
@@ -362,14 +357,92 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 		case len(v.Waves) > 0:
 			where = fmt.Sprintf("all %d waves done", len(v.Waves))
 		}
-		l := []string{v.Name, where, fmt.Sprintf("%d open, %d merged", v.Open, v.Merged), stateText(v.State) + " " + v.Waited}
+		needs := ""
+		switch {
+		case v.PullsWaiting == 1:
+			needs = "1 pull request needs you"
+		case v.PullsWaiting > 1:
+			needs = fmt.Sprintf("%d pull requests need you", v.PullsWaiting)
+		}
+		if (v.Level == act || v.Level == turn) && v.State != "" && v.Next != "" {
+			if needs != "" {
+				needs += "; "
+			}
+			// The wave is its own column here.
+			if _, rest, ok := strings.Cut(v.Next, "] "); ok && strings.HasPrefix(v.Next, "[wave ") {
+				needs += rest
+			} else {
+				needs += v.Next
+			}
+		}
+		l := []string{"●", v.Name, where, fmt.Sprintf("%d open, %d merged", v.Open, v.Merged), strings.TrimSpace(stateText(v.State) + " " + v.Waited), needs}
 		for i, c := range l {
 			widths[i] = max(widths[i], len([]rune(c)))
 		}
 		lines = append(lines, l)
 	}
-	for _, l := range lines {
-		fmt.Fprintln(out, s.line(l, widths))
+	var out []string
+	for i, l := range lines {
+		if s.width > 0 {
+			used := 0
+			for _, w := range widths[:5] {
+				used += w + 2
+			}
+			l[5] = short(l[5], max(10, s.width-used))
+		}
+		var b strings.Builder
+		for j, c := range l[1:5] {
+			b.WriteString("  " + c + strings.Repeat(" ", widths[j+1]-len([]rune(c))))
+		}
+		out = append(out, strings.TrimRight(s.paint(levelColour(views[i].Level), "●")+b.String()+"  "+l[5], " "))
+	}
+	return out
+}
+
+// showProjects prints every project in a line each, or one project's page.
+func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) error {
+	ps := loadProjects(w.root)
+	if _, ok := ps[name]; name != "" && !ok {
+		return fmt.Errorf("no project named %q; a project is a workspace with a PROJECT.md (ws project new)", name)
+	}
+	// Not collect: it lists background sessions and reads every transcript.
+	c, _ := loadGitHub()
+	rs, err := w.fast(s.now, ps, c)
+	if err != nil {
+		return err
+	}
+	for i := range rs {
+		if rs[i].Project != "" && rs[i].Kind != "github" {
+			w.fillMove(&rs[i])
+			if rs[i].Move == "" {
+				rs[i].Move = rs[i].Wave
+			}
+		}
+	}
+	views := projectViews(ps, c.Mine, rs, s.now)
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	if name != "" {
+		for _, v := range views {
+			if v.Name != name {
+				continue
+			}
+			if asJSON {
+				return enc.Encode(v)
+			}
+			printProject(out, v, s)
+		}
+		return nil
+	}
+	if asJSON {
+		return enc.Encode(views)
+	}
+	if len(views) == 0 {
+		fmt.Fprintln(out, "No projects yet. Make a workspace one: ws project new <workspace> <goal>")
+		return nil
+	}
+	for _, l := range projectTable(views, s) {
+		fmt.Fprintln(out, l)
 	}
 	return nil
 }

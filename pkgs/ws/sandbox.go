@@ -1,0 +1,281 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// config is what the NixOS module (modules/shell/cdgo) sets for ws.
+type config struct {
+	Groups                map[string][]string `json:"groups"`                // named groups of repos, e.g. daprgo
+	Sandbox               bool                `json:"sandbox"`               // whether sandboxes are enabled on this machine
+	ExtraRoBinds          []string            `json:"extraRoBinds"`          // host paths bound read-only into every sandbox
+	ContainersStorageConf string              `json:"containersStorageConf"` // podman storage config; "" for no podman
+	ClaudeMD              string              `json:"claudeMd"`              // the CLAUDE.md copied into a new workspace
+}
+
+func loadConfig() config {
+	path := os.Getenv("WS_CONFIG")
+	if path == "" {
+		path = "/etc/ws/config.json"
+	}
+	var c config
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &c)
+	}
+	return c
+}
+
+// What runs inside the sandbox: `ws start`'s command (Claude on a prompt)
+// if any, then the shell. Containers are stopped gracefully when the shell
+// exits, before --die-with-parent kills the rest; libpod only exists in the
+// sandbox's private /run/user if podman ran.
+const sandboxInit = `
+  if [ -n "${CDGO_SANDBOX_CMD:-}" ]; then
+    /run/current-system/sw/bin/zsh -lic "$CDGO_SANDBOX_CMD"
+  fi
+  /run/current-system/sw/bin/zsh -l
+  rc=$?
+  if [ -d "$XDG_RUNTIME_DIR/libpod" ]; then
+    /run/current-system/sw/bin/podman stop --all >/dev/null
+  fi
+  exit $rc
+`
+
+// sandboxArgs builds the bwrap arguments for the workspace at dir. Only the
+// workspace, caches and Claude Code's own state are writable. podman says
+// whether the workspace's container store is free for this sandbox.
+func sandboxArgs(cfg config, home, username string, uid int, dir string, podman bool) []string {
+	isDir := func(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() }
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+
+	args := []string{
+		"--unshare-all",
+		"--share-net",
+		// bwrap's init otherwise outlives the shell for as long as any process
+		// inside does (podman's pause process never exits). When the shell
+		// exits, the outer bwrap exits and this kills everything left.
+		"--die-with-parent",
+
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/tmp",
+
+		// All tools live in the Nix store.
+		"--ro-bind", "/nix/store", "/nix/store",
+		"--ro-bind", "/nix/var", "/nix/var",
+		"--ro-bind", "/run/current-system", "/run/current-system",
+		// /bin/sh and /usr/bin/env.
+		"--ro-bind", "/bin", "/bin",
+		"--ro-bind", "/usr/bin", "/usr/bin",
+
+		// Networking and identity.
+		"--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+		"--ro-bind", "/etc/hosts", "/etc/hosts",
+		"--ro-bind", "/etc/ssl", "/etc/ssl",
+		"--ro-bind", "/etc/static", "/etc/static",
+		"--ro-bind", "/etc/passwd", "/etc/passwd",
+		"--ro-bind", "/etc/group", "/etc/group",
+		"--ro-bind", "/etc/nsswitch.conf", "/etc/nsswitch.conf",
+		"--ro-bind", "/etc/profiles", "/etc/profiles",
+		// A symlink chain into the store; without it glibc falls back to UTC.
+		"--ro-bind", "/etc/localtime", "/etc/localtime",
+
+		// An empty home, then selective mounts on top.
+		"--tmpfs", home,
+	}
+
+	// home-manager links the dotfiles from $HOME into one store path, found
+	// through .zshrc. Binding its entries read-only recreates them all, so
+	// zsh, oh-my-zsh and neovim work. .ssh is left out, .config and .local
+	// are handled below.
+	hm := ""
+	if l, err := os.Readlink(filepath.Join(home, ".zshrc")); err == nil && isDir(filepath.Dir(l)) {
+		hm = filepath.Dir(l)
+		entries, _ := os.ReadDir(hm)
+		for _, e := range entries {
+			switch e.Name() {
+			case ".ssh", ".config", ".local":
+				continue
+			}
+			args = append(args, "--ro-bind", filepath.Join(hm, e.Name()), filepath.Join(home, e.Name()))
+		}
+		if isDir(filepath.Join(hm, ".config")) {
+			args = append(args, "--ro-bind", filepath.Join(hm, ".config"), filepath.Join(home, ".config"))
+		}
+	}
+
+	// .local is writable (neovim writes its state there), with home-manager's
+	// entries (fonts, desktop files) read-only on top.
+	args = append(args, "--tmpfs", filepath.Join(home, ".local"))
+	if hm != "" && isDir(filepath.Join(hm, ".local")) {
+		base := filepath.Join(hm, ".local")
+		_ = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(hm, p)
+			depth := strings.Count(rel, string(filepath.Separator))
+			if d.IsDir() {
+				if depth >= 3 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			args = append(args, "--ro-bind", p, filepath.Join(home, rel))
+			return nil
+		})
+	}
+
+	// Podman runs nested inside the sandbox, never through a host socket, so
+	// containers see only what the sandbox sees.
+	if cfg.ContainersStorageConf != "" {
+		args = append(args,
+			"--tmpfs", "/var/tmp",
+			"--ro-bind", "/etc/containers", "/etc/containers",
+			"--ro-bind", "/sys", "/sys",
+			"--dev-bind", "/dev/net/tun", "/dev/net/tun",
+			"--setenv", "CONTAINERS_STORAGE_CONF", cfg.ContainersStorageConf,
+			// Podman rejects a ~/.config it does not own (here the
+			// home-manager store path) unless this is set explicitly.
+			"--setenv", "XDG_CONFIG_HOME", filepath.Join(home, ".config"),
+		)
+		if podman {
+			args = append(args, "--bind", filepath.Join(dir, ".containers"), filepath.Join(home, ".local/share/containers"))
+		}
+	}
+
+	// For oh-my-zsh completions, go-build and the like.
+	if cache := filepath.Join(home, ".cache"); isDir(cache) {
+		args = append(args, "--bind", cache, cache)
+	} else {
+		args = append(args, "--dir", cache)
+	}
+
+	args = append(args,
+		"--bind", dir, dir,
+		// A writable tmpfs so neovim can create sockets. No SSH agent or
+		// other host socket is exposed.
+		"--tmpfs", "/run/user/"+strconv.Itoa(uid),
+	)
+
+	// Claude Code's config and state.
+	claude := filepath.Join(home, ".claude")
+	if exists(claude) {
+		args = append(args, "--bind", claude, claude)
+		// Claude Code names a session's status file after its process ID,
+		// and those start from 1 in every sandbox. Sharing the folder made
+		// sandboxes overwrite each other's files, hiding sessions from ws.
+		args = append(args, "--bind", sessionsFolder(home, dir), filepath.Join(claude, "sessions"))
+	}
+	if f := filepath.Join(home, ".claude.json"); exists(f) {
+		args = append(args, "--bind", f, f)
+	}
+
+	// The Go module cache, read-only.
+	if pkg := filepath.Join(home, "go/pkg"); isDir(pkg) {
+		args = append(args, "--dir", filepath.Join(home, "go"), "--ro-bind", pkg, pkg)
+	}
+	for _, p := range cfg.ExtraRoBinds {
+		if p != "" && exists(p) {
+			args = append(args, "--ro-bind", p, p)
+		}
+	}
+
+	return append(args,
+		"--chdir", dir,
+		"--setenv", "HOME", home,
+		"--setenv", "USER", username,
+		"--setenv", "CDGO_SANDBOX", "1",
+		"--setenv", "CDGO_WORKSPACE", dir,
+		"--", "/run/current-system/sw/bin/bash", "-c", sandboxInit,
+	)
+}
+
+// sessionsFolder is where the sandbox for the workspace at dir keeps its
+// Claude Code session status files.
+func sessionsFolder(home, dir string) string {
+	return filepath.Join(home, ".claude", "sandbox-sessions", strings.ReplaceAll(strings.Trim(filepath.Clean(dir), "/"), "/", "_"))
+}
+
+// lockFile takes an exclusive lock that every process of the sandbox
+// inherits, so it is held until the sandbox is fully gone.
+func lockFile(path string) (bool, error) {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT, 0o644) // no O_CLOEXEC: bwrap keeps it
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		syscall.Close(fd)
+		return false, nil
+	}
+	return true, nil
+}
+
+// sandbox replaces this process with the sandbox for the workspace at dir.
+// It is what a holder runs.
+func sandbox(cfg config, home, dir string) error {
+	if !cfg.Sandbox {
+		return fmt.Errorf("cdgo sandbox is not enabled on this machine")
+	}
+	dir = filepath.Clean(dir)
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("workspace directory does not exist: %s", dir)
+	}
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return err
+	}
+	// One sandbox per workspace, whatever started this one.
+	if ok, err := lockFile(filepath.Join(dir, ".sandbox.lock")); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("%s already has a sandbox running: ws open %s", dir, filepath.Base(dir))
+	}
+
+	podman := false
+	if cfg.ContainersStorageConf != "" {
+		// Image layers keep read-only dirs: delete a workspace with
+		// `chmod -R u+w <ws> && rm -rf <ws>`.
+		if err := os.MkdirAll(filepath.Join(dir, ".containers"), 0o755); err != nil {
+			return err
+		}
+		if podman, err = lockFile(filepath.Join(dir, ".containers", "lock")); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude")); err == nil {
+		for _, d := range []string{sessionsFolder(home, dir), filepath.Join(home, ".claude", "sessions")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+
+	// The tokens go through the inherited environment, never --setenv:
+	// bwrap's argv is world-readable in /proc, its environment is not.
+	env := os.Environ()
+	for name, file := range map[string]string{"GH_TOKEN": "/persist/etc/github/read-only", "GH_TOKEN_DIAGRIDIO": "/persist/etc/github/diagridio-read-only"} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		env = append(env, name+"="+strings.TrimSpace(string(b)))
+	}
+
+	username := os.Getenv("USER")
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	fmt.Fprintf(os.Stderr, ">> Entering sandbox for: %s\n", dir)
+	args := append([]string{"bwrap"}, sandboxArgs(cfg, home, username, os.Getuid(), dir, podman)...)
+	return syscall.Exec(bwrap, args, env)
+}

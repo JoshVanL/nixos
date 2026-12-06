@@ -3,35 +3,23 @@ with lib;
 let
   cfg = config.me.shell.cdgo;
 
-  groupsFile = pkgs.writeText "cdgo-groups.json" (builtins.toJSON cfg.groups);
+  # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
+  # sandboxes.
+  wsConfig = {
+    inherit (cfg) groups;
+    sandbox = cfg.sandbox.enable;
+    inherit (cfg.sandbox) extraRoBinds;
+    # The sandbox maps a single UID, so files owned by other UIDs in images
+    # cannot be chowned. An explicit overlay driver keeps podman off zfs.
+    containersStorageConf = optionalString config.me.networking.podman.enable
+      "${pkgs.writeText "cdgo-containers-storage.conf" ''
+        [storage]
+        driver = "overlay"
 
-  cdgoSH = pkgs.writeShellApplication {
-    name = "__cdgo";
-    runtimeInputs = with pkgs; [ git gh jq coreutils ];
-    runtimeEnv = {
-      CDGO_GROUPS_FILE = "${groupsFile}";
-      CDGO_CLAUDE_MD_FILE = "${./CLAUDE.md}";
-    };
-    text = builtins.readFile ./cdgo.sh;
-  };
-
-  cdgoSandboxSH = pkgs.writeShellApplication {
-    name = "__cdgo_sandbox";
-    runtimeInputs = with pkgs; [ bubblewrap coreutils util-linux ];
-    runtimeEnv = {
-      CDGO_SANDBOX_EXTRA_RO_BINDS = concatStringsSep "\n" cfg.sandbox.extraRoBinds;
-      # The sandbox maps a single UID, so files owned by other UIDs in images
-      # cannot be chowned. An explicit overlay driver keeps podman off zfs.
-      CDGO_CONTAINERS_STORAGE_CONF = optionalString config.me.networking.podman.enable
-        "${pkgs.writeText "cdgo-containers-storage.conf" ''
-          [storage]
-          driver = "overlay"
-
-          [storage.options.overlay]
-          ignore_chown_errors = "true"
-        ''}";
-    };
-    text = builtins.readFile ./cdgo-sandbox.sh;
+        [storage.options.overlay]
+        ignore_chown_errors = "true"
+      ''}";
+    claudeMd = "${./CLAUDE.md}";
   };
 
   claudeDSH = pkgs.writeShellApplication {
@@ -75,11 +63,13 @@ in {
       "d /keep/home/sandbox/control 0755 ${config.me.username} wheel - -"
     ];
 
+    environment.etc."ws/config.json".text = builtins.toJSON wsConfig;
+
     home-manager.users.${config.me.username} = {
-      home.packages = [ cdgoSH pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ cdgoSandboxSH claudeDSH ]);
+      home.packages = [ pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ claudeDSH ]);
 
       programs.zsh.initContent = ''
-        cdgo() { cd "$(__cdgo "$@")" || return; }
+        cdgo() { cd "$(command ws workspace "$@")" || return; }
         # `ws send` takes free text, which zsh would otherwise glob: "(...)",
         # "?" and "*" in a message fail with "no matches" or similar.
         alias ws='noglob ws'
@@ -96,10 +86,10 @@ in {
       '' + (optionalString cfg.sandbox.enable ''
         cdgo-sandbox() {
           local dir
-          dir="$(__cdgo "$@")" || return
-          # Runs __cdgo_sandbox under tmux, so that closing the window leaves
-          # the sandbox running. `ws` lists, reopens and stops them.
-          ws sandbox "$dir"
+          dir="$(command ws workspace "$@")" || return
+          # Shows the workspace's one sandbox, starting it if there is none.
+          # It runs under tmux, so closing the window leaves it running.
+          command ws sandbox "$dir"
         }
         if [ -n "''${CDGO_SANDBOX:-}" ]; then
           PROMPT="[sandbox:$(basename "$CDGO_WORKSPACE")] $PROMPT"

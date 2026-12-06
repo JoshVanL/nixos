@@ -70,7 +70,7 @@ func levelOf(r row, now time.Time) string {
 			return act
 		}
 		return turn
-	case "finished":
+	case "finished", "untracked":
 		return turn
 	}
 	return quiet
@@ -115,13 +115,14 @@ func agoText(d time.Duration) string {
 }
 
 type screen struct {
-	next    string // the control Claude's latest suggestion
-	account string // the live Claude account's usage
-	wide    bool   // every column, nothing shortened
-	all     bool   // list QUIET rows too
-	width   int    // terminal width to fit, 0 for no limit
-	colour  bool
-	now     time.Time
+	next     string   // the control Claude's latest suggestion
+	projects []string // a line per project, shown first
+	account  string   // the live Claude account's usage
+	wide     bool     // every column, nothing shortened
+	all      bool     // list QUIET rows too
+	width    int      // terminal width to fit, 0 for no limit
+	colour   bool
+	now      time.Time
 }
 
 func (s screen) paint(colour, text string) string {
@@ -153,6 +154,13 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 	if s.account != "" {
 		fmt.Fprintln(out, s.account)
 	}
+	if len(s.projects) > 0 {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, s.paint(bold, "PROJECTS"))
+		for _, l := range s.projects {
+			fmt.Fprintln(out, l)
+		}
+	}
 
 	header := []string{"", "STATE", "WAITED", "NAME", "MOVE"}
 	if s.wide {
@@ -163,7 +171,7 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 		if r.Parent != "" {
 			mark = "└"
 		}
-		c := []string{mark, r.State, ago(s.now.Sub(r.Since)), r.Name()}
+		c := []string{mark, r.State, ago(s.now.Sub(r.since())), r.Name()}
 		if s.wide {
 			window := ""
 			if r.Sandbox != "" {
@@ -308,7 +316,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 	for _, r := range rs {
 		j := jsonRow{
 			Level: r.Level, Kind: r.Kind, State: r.State,
-			Since: r.Since.Format(time.RFC3339), Waited: ago(now.Sub(r.Since)),
+			Since: r.since().Format(time.RFC3339), Waited: ago(now.Sub(r.since())),
 			Name: r.Name(), Workspace: r.Workspace, Sandbox: r.Sandbox, Attached: r.Attached,
 			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
