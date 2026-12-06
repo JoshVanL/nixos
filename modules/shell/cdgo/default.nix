@@ -56,6 +56,11 @@ in {
   };
 
   config = mkIf cfg.enable {
+    # `ws` holds the sandboxes in a tmux server under the user's systemd
+    # manager. Without lingering, logging out stops that manager, and with it
+    # every sandbox and the Claude sessions in them.
+    users.users.${config.me.username}.linger = true;
+
     systemd.tmpfiles.rules = [
       "d /keep/home/sandbox 0755 ${config.me.username} wheel - -"
       "L+ /home/${config.me.username}/sandbox - - - - /keep/home/sandbox"
