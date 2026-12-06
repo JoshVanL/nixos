@@ -170,6 +170,76 @@ func trust(name, dir string) {
 	}
 }
 
+// trustDir records in Claude Code's config that the user trusts a workspace
+// directory, so Claude does not stop to ask. Inside a sandbox Claude cannot
+// save that answer itself (its config file is a single bound file, which
+// cannot be replaced from inside), so without this every new sandbox asks
+// again. Only ws's own workspaces are marked: the settings Claude loads from
+// one are those ws wrote, and it runs in the sandbox.
+//
+// ponytail: Claude Code rewrites this file too, and nothing locks it. The
+// file is read and replaced within a moment, and only when the directory is
+// not yet trusted (once per workspace), so a lost update is unlikely; if it
+// happens, Claude loses one write of its own bookkeeping, or asks once more.
+func trustDir(configPath, dir string) error {
+	path := resolve(configPath)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	projects := map[string]map[string]json.RawMessage{}
+	if raw, ok := doc["projects"]; ok {
+		if err := json.Unmarshal(raw, &projects); err != nil {
+			return fmt.Errorf("%s: projects: %w", path, err)
+		}
+	}
+	changed := false
+	for _, d := range []string{dir, resolve(dir)} { // Claude may know it by either
+		if string(projects[d]["hasTrustDialogAccepted"]) == "true" {
+			continue
+		}
+		if projects[d] == nil {
+			projects[d] = map[string]json.RawMessage{}
+		}
+		projects[d]["hasTrustDialogAccepted"] = json.RawMessage("true")
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if doc["projects"], err = json.Marshal(projects); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	// Replaced in one step, from a file beside it.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".claude.json.ws-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(out, '\n')); err == nil {
+		err = tmp.Chmod(fi.Mode().Perm())
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 // trustOnYes reports whether the trust question's cursor is on "Yes".
 func trustOnYes(screen string) bool {
 	for _, l := range strings.Split(screen, "\n") {
@@ -219,6 +289,12 @@ func start(root, dir, command string) (string, error) {
 		return "", fmt.Errorf("%s already has a sandbox running: ws open %s", filepath.Base(dir), h.Name)
 	}
 	privateOverHTTPS(loadConfig(), dir)
+	if home, err := os.UserHomeDir(); err == nil && workspaceOf(root, dir) != "" {
+		if err := trustDir(filepath.Join(home, ".claude.json"), dir); err != nil {
+			// Not fatal: trust() answers the question on screen instead.
+			fmt.Fprintf(os.Stderr, "ws: could not mark %s as trusted for Claude Code: %s\n", dir, err)
+		}
+	}
 	// tmux reserves "." and ":" in session names.
 	name := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
 	if name == controlName { // `ws control` finds its session by that name

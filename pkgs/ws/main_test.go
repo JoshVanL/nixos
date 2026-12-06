@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"maps"
@@ -1287,5 +1288,54 @@ func TestCompactAndPreview(t *testing.T) {
 	next, _ := m.key(" ")
 	if _, _, pw, _ := next.(ui).split(); pw != 0 {
 		t.Errorf("space did not hide the preview")
+	}
+}
+
+func TestTrustDir(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.json")
+	link := filepath.Join(dir, ".claude.json")
+	orig := `{"numStartups":12345678901234567890,"projects":{"/w/old":{"hasTrustDialogAccepted":true,"lastCost":0.1},"/w/new":{"allowedTools":[]}},"userID":"abc"}`
+	if err := os.WriteFile(real, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"/w/new", "/w/fresh", "/w/old", "/w/new"} {
+		if err := trustDir(link, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the config's symlink was replaced by a file")
+	}
+	b, _ := os.ReadFile(real)
+	got := string(b)
+	got = strings.Join(strings.Fields(got), "") // however it is laid out
+	for _, want := range []string{`12345678901234567890`, `"userID":"abc"`, `"lastCost":0.1`, `"allowedTools":[]`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("lost %s in:\n%s", want, got)
+		}
+	}
+	var doc struct {
+		Projects map[string]struct {
+			Trusted bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil || !doc.Projects["/w/new"].Trusted || !doc.Projects["/w/fresh"].Trusted || !doc.Projects["/w/old"].Trusted || len(doc.Projects) != 3 {
+		t.Errorf("projects: %+v (%v)", doc.Projects, err)
+	}
+	if fi, _ := os.Stat(real); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode is now %v", fi.Mode().Perm())
+	}
+	if err := os.WriteFile(real, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if trustDir(link, "/w/x") == nil {
+		t.Errorf("a broken config was rewritten")
+	}
+	if b, _ := os.ReadFile(real); string(b) != "not json" {
+		t.Errorf("a broken config was changed: %q", b)
 	}
 }
