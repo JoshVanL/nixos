@@ -1717,3 +1717,78 @@ func TestMergedReviewGoesQuiet(t *testing.T) {
 		t.Errorf("a question on a merged review was hidden: %+v", rs[0])
 	}
 }
+
+// The grouped view lists each project's rows beneath it, the most urgent
+// project first, then the reviews, the other work and the reminders.
+func TestGroupedView(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", SessionID: "b", Level: act, State: "waiting", Workspace: "beta", Project: "beta", Lead: true, Since: now},
+		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#1", Project: "beta", Parent: "beta", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#9", Since: now},
+		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#8", Since: now},
+		{Kind: "session", SessionID: "p", Level: turn, State: "idle", Workspace: "plain", Since: now},
+		{Kind: "workspace", Level: quiet, State: "-", Workspace: "alpha", Project: "alpha", Since: now},
+		{Kind: "reminder", Level: quiet, State: "reminder", Workspace: "later", Since: now.Add(time.Hour)},
+	}
+	views := []projectView{
+		{Name: "alpha", Waves: []waveView{{Done: true}}},
+		{Name: "beta", Current: 1, Waves: []waveView{{Pulls: []myPR{{PR: "o/r#1", State: "OPEN"}, {PR: "o/r#2", State: "OPEN", Review: "APPROVED"}, {PR: "o/r#3", State: "MERGED"}}}}},
+	}
+	lines, rowOf := screen{now: now, tree: true, views: views}.layout(rs, nil)
+	got := strings.Join(lines[1:], "\n")
+	var want []string
+	for _, w := range []string{"● beta  wave 1/1", "  ● session", "  ● o/r#1", "  ○ o/r#2", "● alpha  waves done", "REVIEWS", "  ● o/r#9", "OTHER", "  ● o/r#8", "  ● plain"} {
+		want = append(want, w)
+	}
+	at := 0
+	for _, w := range want {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	for _, hidden := range []string{"o/r#3", "REMINDERS", "later"} {
+		if strings.Contains(got, hidden) {
+			t.Errorf("%q should not be listed:\n%s", hidden, got)
+		}
+	}
+	// Headers and the dim pull request are not rows to select.
+	n := 0
+	for _, i := range rowOf {
+		if i >= 0 {
+			n++
+		}
+	}
+	if n != 5 {
+		t.Errorf("%d selectable rows, want 5:\n%s", n, got)
+	}
+}
+
+// Tab switches the view, a project's pull request becomes a row to stop on,
+// and the choice is saved for the next run.
+func TestUIGroupedViewIsRemembered(t *testing.T) {
+	now := time.Now()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	m := ui{w: world{statePath: statePath}, width: 100, height: 30, now: now, loaded: true,
+		views: []projectView{{Name: "proj"}},
+		rs: []row{
+			{Kind: "session", SessionID: "a", Level: act, State: "waiting", Workspace: "proj", Project: "proj", Lead: true, Since: now},
+			{Kind: "github", Level: turn, State: "reply", PR: "o/r#1", Project: "proj", Parent: "proj", Since: now},
+		}}
+	m.render()
+	next, _ := m.key("tab")
+	m = next.(ui)
+	m.move(1)
+	if r, _ := m.selected(); r.PR != "o/r#1" {
+		t.Fatalf("the project's pull request is not selectable: %+v", r)
+	}
+	if st, _ := loadState(statePath); st.View != "tree" {
+		t.Fatalf("view not saved: %+v", st)
+	}
+	next, _ = m.key("tab")
+	if st, _ := loadState(statePath); st.View != "" || next.(ui).tree {
+		t.Fatalf("view not switched back: %+v", st)
+	}
+}

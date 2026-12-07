@@ -130,6 +130,9 @@ type screen struct {
 	colour   bool
 	now      time.Time
 
+	tree  bool          // grouped by project (tree.go) instead of by urgency
+	views []projectView // the projects, for the grouped view's headers
+
 	selected bool // the interactive list: the row at sel is highlighted
 	sel      int
 }
@@ -168,6 +171,9 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 // layout is the screen as lines, and for each line the index in rs of the
 // row it shows, or -1.
 func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) {
+	if s.tree && !s.wide {
+		return s.grouped(rs, footer)
+	}
 	if !s.wide {
 		return s.compact(rs, footer)
 	}
@@ -528,7 +534,6 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 		}
 		return strings.Join(t, " · ")
 	}
-	pad := func(text string, w int) string { return strings.Repeat(" ", max(0, w-len([]rune(text)))) }
 	nameW, tagW, ageW := 0, 0, 0
 	for _, i := range top {
 		nameW = max(nameW, len([]rune(rs[i].Name())))
@@ -556,41 +561,7 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 				put(-1, s.paint(bold+g.colour, g.title))
 				first = false
 			}
-			name := short(r.Name(), nameW)
-			segs := tag(r, kidsOf(rs, r))
-			whole := short(plain(segs), tagW)
-			age := ago(s.now.Sub(r.since()))
-			if left := r.since().Sub(s.now); r.Kind == "reminder" && left > 0 {
-				age = until(left) // not yet due
-			}
-			if s.selected && i == s.sel {
-				text := "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
-				put(i, reverse+bold+text+pad(text, s.width)+reset)
-				continue
-			}
-			var t []string
-			used := 0
-			for _, sg := range segs {
-				text := sg.text
-				if room := tagW - used; len([]rune(text)) > room {
-					if room < 2 {
-						break
-					}
-					text = short(text, room)
-				}
-				used += len([]rune(text)) + 3
-				t = append(t, s.paint(sg.colour, text))
-			}
-			ageColour := dim
-			if r.Level == act && r.State != "waiting" && r.State != "blocked" {
-				ageColour = red // it has waited past its limit
-			}
-			nameColour := ""
-			if r.Level == quiet {
-				nameColour = dim
-			}
-			put(i, s.paint(levelColour(r.Level), "●")+" "+s.paint(nameColour, name)+pad(name, nameW)+"  "+
-				strings.Join(t, s.paint(dim, " · "))+pad(whole, tagW)+"  "+pad(age, ageW)+s.paint(ageColour, age))
+			put(i, s.rowLine(i, r, r.Name(), tag(r, kidsOf(rs, r)), "", nameW, tagW, ageW))
 		}
 	}
 
@@ -611,4 +582,53 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 		put(-1, s.paint(dim, f))
 	}
 	return lines, rowOf
+}
+
+// plainTag is a tag's text without colour, for measuring.
+func plainTag(segs []seg) string {
+	var t []string
+	for _, g := range segs {
+		t = append(t, g.text)
+	}
+	return strings.Join(t, " · ")
+}
+
+// rowLine is one row of the list: a dot in its level's colour, its name
+// (label), its tag and how long it has waited, in columns of the widths
+// given, after indent. Row i is the one highlighted when it is selected.
+func (s screen) rowLine(i int, r row, label string, segs []seg, indent string, nameW, tagW, ageW int) string {
+	pad := func(text string, w int) string { return strings.Repeat(" ", max(0, w-len([]rune(text)))) }
+	name := short(label, nameW)
+	whole := short(plainTag(segs), tagW)
+	age := ago(s.now.Sub(r.since()))
+	if left := r.since().Sub(s.now); r.Kind == "reminder" && left > 0 {
+		age = until(left) // not yet due
+	}
+	if s.selected && i == s.sel {
+		text := indent + "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
+		return reverse + bold + text + pad(text, s.width) + reset
+	}
+	var t []string
+	used := 0
+	for _, sg := range segs {
+		text := sg.text
+		if room := tagW - used; len([]rune(text)) > room {
+			if room < 2 {
+				break
+			}
+			text = short(text, room)
+		}
+		used += len([]rune(text)) + 3
+		t = append(t, s.paint(sg.colour, text))
+	}
+	ageColour := dim
+	if r.Level == act && r.State != "waiting" && r.State != "blocked" {
+		ageColour = red // it has waited past its limit
+	}
+	nameColour := ""
+	if r.Level == quiet {
+		nameColour = dim
+	}
+	return indent + s.paint(levelColour(r.Level), "●") + " " + s.paint(nameColour, name) + pad(name, nameW) + "  " +
+		strings.Join(t, s.paint(dim, " · ")) + pad(whole, tagW) + "  " + pad(age, ageW) + s.paint(ageColour, age)
 }

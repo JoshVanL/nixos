@@ -135,7 +135,12 @@ once.`,
 					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
 				}
 			}
-			s.projects = projectTable(w.views(all, gh, now), s)
+			s.views = w.views(all, gh, now)
+			if st, _ := loadState(statePath); st.View == "tree" && !only {
+				s.tree = true // its headers are the projects
+			} else {
+				s.projects = projectTable(s.views, s)
+			}
 			s.print(os.Stdout, rs, footer)
 			return nil
 		},
@@ -1471,6 +1476,7 @@ type state struct {
 	Parked    map[string]int64    `json:"parked"`
 	Snoozed   map[string]int64    `json:"snoozed"`
 	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
+	View      string              `json:"view,omitempty"`      // "tree" for the grouped list, else by urgency
 }
 
 // reminder is something the user asked to be told about later.

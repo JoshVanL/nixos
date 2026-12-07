@@ -34,6 +34,7 @@ type ui struct {
 	width      int
 	height     int
 	all        bool // list QUIET rows
+	tree       bool // grouped by project rather than by urgency
 	sessions   bool // only workspaces and sessions that need the user
 	filter     string
 	filtering  bool   // typing the filter
@@ -289,7 +290,16 @@ func (m *ui) render() {
 		}
 	}
 	listed := func(r row) bool {
-		return (r.Parent == "" || !leads[r.Parent]) && (r.Level != quiet || m.all)
+		// The grouped view lists a project's pull requests beneath it.
+		return (r.Parent == "" || !leads[r.Parent] || (m.tree && r.Kind == "github")) && (r.Level != quiet || m.all)
+	}
+	if s.tree = m.tree; s.tree {
+		// Without the rows a filter hid, a project's header says nothing.
+		for _, v := range m.views {
+			if (m.filter == "" && !m.sessions) || slices.ContainsFunc(m.shown, func(r row) bool { return r.Project == v.Name }) {
+				s.views = append(s.views, v)
+			}
+		}
 	}
 	if m.sel == "" || !slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel && listed(r) }) {
 		// The row left the list (done, snoozed): take the one that was below
@@ -307,23 +317,24 @@ func (m *ui) render() {
 				m.sel = near[i]
 			}
 		}
-		for _, g := range groups { // else the first row on screen
-			for _, r := range m.shown {
-				if m.sel == "" && r.Level == g.level && listed(r) {
-					m.sel = rowKey(r)
-				}
+	}
+	if !s.tree {
+		s.projects = projectTable(m.views, s)
+	}
+	s.next = nextLine(m.rs, m.now)
+	for range 2 {
+		s.sel = slices.IndexFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel })
+		m.lines, m.rowOf = s.layout(m.shown, m.warn)
+		m.order = m.order[:0]
+		for _, i := range m.rowOf {
+			if i >= 0 {
+				m.order = append(m.order, rowKey(m.shown[i]))
 			}
 		}
-	}
-	s.sel = slices.IndexFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel })
-	s.projects = projectTable(m.views, s)
-	s.next = nextLine(m.rs, m.now)
-	m.lines, m.rowOf = s.layout(m.shown, m.warn)
-	m.order = m.order[:0]
-	for _, i := range m.rowOf {
-		if i >= 0 {
-			m.order = append(m.order, rowKey(m.shown[i]))
+		if m.sel != "" || len(m.order) == 0 {
+			break
 		}
+		m.sel = m.order[0] // nothing selected: the first row on screen
 	}
 
 	// Keep the selected line in view, with the headings above it when the
@@ -483,6 +494,22 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
+	case "tab":
+		m.tree = !m.tree
+		m.note = "by urgency (tab for grouped by project)"
+		if m.tree {
+			m.note = "grouped by project (tab for by urgency)"
+		}
+		// Remembered for the next run, and for ws -1.
+		if st, err := loadState(m.w.statePath); err == nil {
+			st.View = ""
+			if m.tree {
+				st.View = "tree"
+			}
+			if err := st.save(m.w.statePath); err != nil {
+				m.note = "view not remembered: " + err.Error()
+			}
+		}
 	case "s":
 		m.sessions = !m.sessions
 	case "/":
@@ -550,7 +577,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-const uiKeys = "space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab grouped/urgency   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -570,6 +597,8 @@ const uiHelp = `
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
+  tab            switch between the list by urgency and the list grouped by
+                 project; ws remembers which
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now
@@ -636,6 +665,9 @@ func (m ui) split() (listW, listH, prevW, prevH int) {
 // interactive runs the list until the user quits.
 func interactive(w world, home string, all, sessions bool) error {
 	m := ui{w: w, home: home, all: all, sessions: sessions, now: time.Now(), loading: true}
+	if st, err := loadState(w.statePath); err == nil {
+		m.tree = st.View == "tree"
+	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
 }
