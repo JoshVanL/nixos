@@ -25,6 +25,7 @@
       "Bash(ws send *)",
       "Bash(ws start *)",
       "Bash(ws prep *)",
+      "Bash(ws review *)",
       "Bash(ws done *)",
       "Bash(ws undone *)",
       "Bash(ws snooze *)",

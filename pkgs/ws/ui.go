@@ -155,6 +155,10 @@ func (m ui) quiet(done string, args ...string) tea.Cmd {
 		if err != nil {
 			return noteMsg(strings.TrimSpace(string(out)))
 		}
+		if done == "" { // the command says what it did
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			done = lines[len(lines)-1]
+		}
 		return noteMsg(done)
 	}
 }
@@ -205,10 +209,10 @@ func keyAction(key string, r row) action {
 		}
 		return action{run: []string{"next", name}}
 	case "R":
-		if pr == "" || name == "" {
-			return action{note: "R asks a session to stage its review of a pull request: pick a pull request with a session, or a review"}
+		if pr == "" {
+			return action{note: "R hands a pull request to its session (a review, or on yours the comments and CI): pick a pull request or a review of one"}
 		}
-		return action{quiet: []string{"send", name, "/draft-pr-review"}, note: "asked " + name + " to stage its review; P creates it as a draft on GitHub once it is ready"}
+		return action{quiet: []string{"review", pr}}
 	case "v", "f", "P":
 		if pr == "" {
 			return action{note: "v, f and P are for a pull request: pick a pull request or a review of one"}
@@ -596,6 +600,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			if a.quiet[0] == "done" && r.Kind != "reminder" {
 				m.lastDone = a.quiet[1]
 			}
+			if a.note == "" { // it may take a while: a checkout, a sandbox
+				m.note = "ws " + strings.Join(a.quiet, " ") + " ..."
+			}
 			cmd = m.quiet(a.note, a.quiet...)
 		default:
 			m.note = a.note
@@ -618,7 +625,10 @@ const uiHelp = `
                  its clone), for diffs, commits and pushes; exit comes back
   n              ask the row's session for your exact next steps (ws next)
   v, f           view the pull request with comments and checks; its diff
-  R              ask the row's session to stage its review (/draft-pr-review)
+  R              hand the pull request to its session, started if there is
+                 none: on someone else's it stages its review for P; on yours
+                 it goes through the review comments (replies drafted for P)
+                 and then checks and fixes failing CI
   P              post what was drafted for the pull request, each after you
                  confirm: replies, and a staged review, which is created as a
                  draft only you see and opened in the browser to submit

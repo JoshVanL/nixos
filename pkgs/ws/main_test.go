@@ -1931,3 +1931,17 @@ func TestFindStagedReview(t *testing.T) {
 		t.Error("a review already created on GitHub is offered again")
 	}
 }
+
+// R on a pull request hands it to ws review, which finds or starts its
+// session; a row with no pull request says what R is for.
+func TestReviewKey(t *testing.T) {
+	if a := keyAction("R", row{Kind: "github", PR: "o/r#1"}); !slices.Equal(a.quiet, []string{"review", "o/r#1"}) {
+		t.Errorf("pull request row: %+v", a)
+	}
+	if a := keyAction("R", row{Kind: "session", Sandbox: "r-pr-1", Workspace: "r-pr-1", ReviewOf: "o/r#1"}); !slices.Equal(a.quiet, []string{"review", "o/r#1"}) {
+		t.Errorf("review row: %+v", a)
+	}
+	if a := keyAction("R", row{Kind: "session", Sandbox: "x", Workspace: "x"}); a.quiet != nil || a.note == "" {
+		t.Errorf("plain session row: %+v", a)
+	}
+}

@@ -898,6 +898,62 @@ Three keys come back into ws for the selected pull request:
 				return nil
 			},
 		},
+		func() *cobra.Command {
+			c := &cobra.Command{
+				Use:   "review <pull request>",
+				Short: "Have a pull request's session do the next round on it: stage a review, answer comments, or check CI",
+				Long: `Ask the session on a pull request for the next round of work, by sending it
+the skill that fits:
+
+  - someone else's pull request: /draft-pr-review, which stages its review (a
+    summary and inline comments) in the workspace. ws post then creates it on
+    GitHub as a draft only you see.
+  - your own pull request: the review-pr skill, which goes through the review
+    comments, makes the changes locally and drafts replies for ws post, and
+    then the check-pr skill, which looks at the failing checks and fixes them
+    locally.
+
+The session is the one in the pull request's workspace: its project's, or its
+own review workspace. With none running, this starts one on the pull request
+(as ws prep does); run it again once that has finished. Nothing is posted.`,
+				Example: `  ws review dapr/dapr#9123`,
+				Args:    cobra.ExactArgs(1),
+			}
+			c.RunE = func(_ *cobra.Command, args []string) error {
+				pr, ok := prKey(args[0])
+				if !ok {
+					return fmt.Errorf("%q is not a pull request (owner/repo#number, or its URL)", args[0])
+				}
+				m := prRE.FindStringSubmatch(pr)
+				url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
+				gh, _ := loadGitHub()
+				text, what := "/draft-pr-review", "stage its review; ws post "+pr+" creates it as a draft once it is ready"
+				if slices.ContainsFunc(gh.Mine, func(p myPR) bool { return strings.EqualFold(p.PR, pr) }) {
+					// One message: a slash command would run only the first skill.
+					text = "On " + url + ": first use the review-pr skill to go through the review comments (make the changes locally and draft the replies), then use the check-pr skill to check its CI and fix what fails locally. Post and push nothing."
+					what = "go through its review comments and check its CI; ws post " + pr + " posts the replies it drafts"
+				}
+				var h holder
+				running := false
+				if dir, err := pathOf(w, pr); err == nil {
+					h, running = holderIn(root, dir)
+				}
+				if !running {
+					name, err := prep(root, pr, nil)
+					if err != nil {
+						return err
+					}
+					fmt.Printf("started %s on %s; ask again when it has finished\n", name, pr)
+					return nil
+				}
+				if err := send(root, sessionsDir, home, h.Name, text); err != nil {
+					return err
+				}
+				fmt.Printf("asked %s to %s\n", h.Name, what)
+				return nil
+			}
+			return c
+		}(),
 		&cobra.Command{
 			Use:   "post <pull request>",
 			Short: "Post what a session drafted for a pull request, each after you confirm it",
@@ -908,8 +964,12 @@ you, from your own GitHub login:
     session wrote in a Markdown file in the workspace. Each is shown with the
     comment it answers; y posts it, n skips it, e opens it in $EDITOR first.
     A thread where you already have the last word is skipped.
-  - a pending review staged on GitHub (inline comments nobody sees yet): shown
-    in full, then submitted as a comment, an approval or a request for changes.
+  - a review its session staged in the workspace (ws review): shown in full,
+    then created on GitHub as a draft only you see and opened in the browser,
+    where you read it and submit it.
+  - a pending review already on GitHub (inline comments nobody sees yet):
+    shown in full, then submitted as a comment, an approval or a request for
+    changes.
 
 It runs only on a terminal, and sessions cannot use it: nothing is posted
 without your key press.`,

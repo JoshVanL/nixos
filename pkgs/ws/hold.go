@@ -89,6 +89,11 @@ func findHolder(root, name string) (holder, error) {
 			return h, nil
 		}
 	}
+	// A pull request stands for the sandbox of its review workspace.
+	if pr, ok := prKey(name); ok {
+		m := prRE.FindStringSubmatch(pr)
+		name = m[2] + "-pr-" + m[3]
+	}
 	var in []holder
 	for _, h := range hs {
 		if h.Workspace != "" && h.Workspace == strings.TrimRight(name, "/") {
