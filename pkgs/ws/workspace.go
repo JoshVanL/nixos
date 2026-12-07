@@ -165,6 +165,7 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 				return "", err
 			}
 		}
+		refreshTemplate(cfg, dir) // records that the copy is ws's own
 	}
 	return dir, nil
 }

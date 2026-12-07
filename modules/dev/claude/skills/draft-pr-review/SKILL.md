@@ -43,8 +43,14 @@ submits a review and never passes an `event` to the API.
      Comment body in GitHub markdown.
      ```
 
-     First line is `path:line` on the RIGHT (new) side of the diff. Second
-     line blank. Everything after is the body.
+     First line is `path:line` on the RIGHT (new) side of the diff, or
+     `path:START-END` for a comment on a range of lines, which a multi-line
+     `suggestion` block needs: the block replaces exactly those lines.
+     Second line blank. Everything after is the body.
+
+     When the findings carry a kind (Blocking, Should fix, Cleanup, Nit,
+     Already there, from `actionable-pr-review`), the body opens with it in
+     bold on its own line, and files are numbered in that order.
 
 3. **Write each body** so the author can act without re-deriving anything:
    - What is wrong, with the concrete trigger (inputs, state, sequence).
@@ -61,8 +67,9 @@ submits a review and never passes an `event` to the API.
 
 4. **Dry run** to validate:
    `DRY_RUN=1 scripts/draft-review.sh <owner/repo> <n> <comments-dir>`
-   The script checks each `path:line` is present on the new side of the PR
-   diff. GitHub rejects the whole review with a 422 if any line is outside the
+   The script checks each `path:line`, and both ends of each range, is
+   present on the new side of the PR diff, and that a range stays within
+   one hunk. GitHub rejects the whole review with a 422 if any line is outside the
    diff, so fix every reported target before continuing. Move a comment to the
    nearest changed line, or fold it into the summary body, if its line is not
    in the diff.
@@ -90,7 +97,9 @@ submits a review and never passes an `event` to the API.
 - `POST /repos/{owner}/{repo}/pulls/{n}/reviews` without `event` creates a
   review in state `PENDING`.
 - Inline comments use `path`, `line`, `side: "RIGHT"`, and `body`. Every
-  `line` must appear in the PR diff for that file.
+  `line` must appear in the PR diff for that file. A range adds
+  `start_line` and `start_side: "RIGHT"`, with `line` as its last line; both
+  must be in the same hunk.
 - One pending review per user per PR. List with
   `gh api repos/<owner/repo>/pulls/<n>/reviews --jq '.[] | select(.state=="PENDING") | .id'`
   and delete with `gh api -X DELETE repos/<owner/repo>/pulls/<n>/reviews/<id>`.

@@ -849,6 +849,21 @@ in that workspace.`,
 			RunE:              func(_ *cobra.Command, args []string) error { return resume(w, args) },
 		},
 		&cobra.Command{
+			Use:   "reload [name]...",
+			Short: "Restart idle sessions that run on an older CLAUDE.md or skills, conversations carried on",
+			Long: `A Claude session reads its CLAUDE.md files and its skills when it starts, so
+after a rebuild that changes them, running sessions are out of date. ws watch
+restarts them by itself, one at a time: each once it is idle, not open in a
+window, and with no background shell or containers running in its sandbox.
+The conversation is carried on, and the session keeps its place in the list.
+
+This command does the same now, for all of them or the ones named, and says
+for each one left running why. To restart one regardless, stop what runs in
+it, or use ws kill and ws resume.`,
+			ValidArgsFunction: holderNames,
+			RunE:              func(_ *cobra.Command, args []string) error { return reloadAll(w, home, args) },
+		},
+		&cobra.Command{
 			Use:   "gh",
 			Short: "GitHub in the terminal: your inbox and each project's pull requests (gh-dash)",
 			Long: `Open gh-dash, a terminal dashboard for GitHub, with a section for each part of
@@ -905,9 +920,10 @@ Three keys come back into ws for the selected pull request:
 				Long: `Ask the session on a pull request for the next round of work, by sending it
 the skill that fits:
 
-  - someone else's pull request: /draft-pr-review, which stages its review (a
-    summary and inline comments) in the workspace. ws post then creates it on
-    GitHub as a draft only you see.
+  - someone else's pull request: /actionable-pr-review, a full round of
+    review (a re-review when you have reviewed it before) that ends with the
+    review staged in the workspace: a summary and inline comments. ws post
+    then creates it on GitHub as a draft only you see.
   - your own pull request: the review-pr skill, which goes through the review
     comments, makes the changes locally and drafts replies for ws post, and
     then the check-pr skill, which looks at the failing checks and fixes them
@@ -945,7 +961,7 @@ own review workspace. With none running, this starts one on the pull request
 					return err
 				}
 				// The pull request is named: the session may hold several.
-				text, what := "/draft-pr-review "+url, "stage its review; ws post "+pr+" creates it as a draft once it is ready"
+				text, what := "/actionable-pr-review "+url, "review it (a re-review if you reviewed it before) and stage the result; ws post "+pr+" creates it as a draft once it is ready"
 				if own {
 					// One message: a slash command would run only the first skill.
 					text = "On " + url + ": first use the review-pr skill to go through the review comments (make the changes locally and draft the replies), then use the check-pr skill to check its CI and fix what fails locally. Post and push nothing."
@@ -1574,6 +1590,7 @@ type state struct {
 	Parked    map[string]int64    `json:"parked"`
 	Snoozed   map[string]int64    `json:"snoozed"`
 	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
+	Reloaded  map[string]reloaded `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
 	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
@@ -1818,6 +1835,11 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		since := s.StatusUpdatedAt
 		if since == 0 {
 			since = s.UpdatedAt
+		}
+		// Restarted by ws for new instructions and idle ever since: it has
+		// waited as long as it had before, not since the restart.
+		if rl, ok := st.Reloaded[workspaceOf(root, s.Cwd)]; ok && s.Status == "idle" && since < rl.At+reloadGrace.Milliseconds() && rl.Since > 0 {
+			since = rl.Since
 		}
 		add(row{Kind: "session", State: state, Session: s.Name, SessionID: s.SessionID, Since: time.UnixMilli(since)}, s.Cwd, h)
 	}

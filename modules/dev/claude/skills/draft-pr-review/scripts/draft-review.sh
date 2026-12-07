@@ -8,6 +8,7 @@
 #   body.md      review summary in markdown (optional)
 #   *.md         one inline comment per file, processed in sorted filename order:
 #                  line 1:  path/in/repo.go:LINE   (LINE on the new side of the diff)
+#                           or path/in/repo.go:START-END for a range in one hunk
 #                  line 2:  blank
 #                  rest:    comment body in GitHub markdown
 #
@@ -35,15 +36,19 @@ trap 'rm -rf "$TMP"' EXIT
 
 SHA=$(gh pr view "$PR" --repo "$REPO" --json headRefOid -q .headRefOid)
 
-# Every path:line on the new side of the PR diff, one per line.
+# Every path:line on the new side of the PR diff, one per line, followed by
+# the number of the hunk it is in: a range must stay within one hunk.
 gh pr diff "$PR" --repo "$REPO" | awk '
   /^\+\+\+ /  { f = substr($0, 7); if (f == "/dev/null") f = ""; next }
   /^--- /     { next }
-  /^@@ /      { match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
-  /^\+/       { if (f != "") print f ":" n; n++; next }
-  /^ /        { if (f != "") print f ":" n; n++; next }
-  /^$/        { if (f != "") print f ":" n; n++; next }
+  /^@@ /      { match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; h++; next }
+  /^\+/       { if (f != "") print f ":" n " " h; n++; next }
+  /^ /        { if (f != "") print f ":" n " " h; n++; next }
+  /^$/        { if (f != "") print f ":" n " " h; n++; next }
 ' | sort -u > "$TMP/diff-lines"
+
+# hunk_of path:line prints the hunk that line is in, or nothing.
+hunk_of() { awk -v t="$1" '{ k = $0; sub(/ [0-9]+$/, "", k); if (k == t) { print $NF; exit } }' "$TMP/diff-lines"; }
 
 COMMENTS="$TMP/comments.json"
 echo '[]' > "$COMMENTS"
@@ -55,17 +60,33 @@ for f in "$DIR"/*.md; do
   target=$(head -n1 "$f")
   path=${target%:*}
   line=${target##*:}
+  start=""
+  if [[ "$line" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    start=${BASH_REMATCH[1]}
+    line=${BASH_REMATCH[2]}
+  fi
   if [[ -z "$path" || ! "$line" =~ ^[0-9]+$ ]]; then
-    echo "$(basename "$f"): first line must be path:LINE, got '$target'" >&2
+    echo "$(basename "$f"): first line must be path:LINE or path:START-END, got '$target'" >&2
     bad=1; continue
   fi
-  if ! grep -qxF "$path:$line" "$TMP/diff-lines"; then
+  hunk=$(hunk_of "$path:$line")
+  if [[ -z "$hunk" ]]; then
     echo "$(basename "$f"): $path:$line is not on the new side of the PR diff" >&2
     bad=1; continue
   fi
+  if [[ -n "$start" ]]; then
+    if (( start >= line )); then
+      echo "$(basename "$f"): range $start-$line must run from a lower line to a higher one" >&2
+      bad=1; continue
+    fi
+    if [[ "$(hunk_of "$path:$start")" != "$hunk" ]]; then
+      echo "$(basename "$f"): $path:$start-$line is not within one hunk of the PR diff" >&2
+      bad=1; continue
+    fi
+  fi
   tail -n +2 "$f" | sed '1{/^$/d;}' > "$TMP/body.txt"
-  jq --arg p "$path" --argjson l "$line" --rawfile b "$TMP/body.txt" \
-    '. + [{path:$p, line:$l, side:"RIGHT", body:$b}]' "$COMMENTS" > "$COMMENTS.new"
+  jq --arg p "$path" --argjson l "$line" --arg s "$start" --rawfile b "$TMP/body.txt" \
+    '. + [{path:$p, line:$l, side:"RIGHT", body:$b} + (if $s == "" then {} else {start_line:($s|tonumber), start_side:"RIGHT"} end)]' "$COMMENTS" > "$COMMENTS.new"
   mv "$COMMENTS.new" "$COMMENTS"
   count=$((count + 1))
 done

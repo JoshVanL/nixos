@@ -22,6 +22,9 @@ type holder struct {
 	Workspace string
 	NS        string // the sandbox's PID namespace, as in /proc/<pid>/ns/pid
 	PanePID   int    // the process tmux runs: bwrap, or claude itself for the control session
+	// The fingerprint of the CLAUDE.md files and skills when it started
+	// (reload.go); empty for one started before ws recorded it.
+	Instructions string
 }
 
 // owns reports whether a session runs in this holder: in its sandbox's PID
@@ -55,7 +58,7 @@ func runDir() string {
 }
 
 func holders(root string) []holder {
-	out, err := tmux("list-panes", "-a", "-F", "#{session_name}|#{session_attached}|#{pane_pid}|#{session_path}").Output()
+	out, err := tmux("list-panes", "-a", "-F", "#{session_name}|#{session_attached}|#{pane_pid}|#{@ws_instructions}|#{session_path}").Output()
 	if err != nil {
 		return nil // no server: no holders
 	}
@@ -63,11 +66,11 @@ func holders(root string) []holder {
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		// Not tabs: without a UTF-8 locale tmux replaces them. The path is
 		// last because it is the one field that may contain the separator.
-		f := strings.SplitN(line, "|", 4)
-		if len(f) != 4 {
+		f := strings.SplitN(line, "|", 5)
+		if len(f) != 5 {
 			continue
 		}
-		h := holder{Name: f[0], Attached: f[1] != "0", Dir: f[3], Workspace: workspaceOf(root, f[3])}
+		h := holder{Name: f[0], Attached: f[1] != "0", Instructions: f[3], Dir: f[4], Workspace: workspaceOf(root, f[4])}
 		h.PanePID, _ = strconv.Atoi(f[2])
 		// The pane process is bwrap; its child is the first process inside
 		// the sandbox's namespace.
@@ -306,6 +309,13 @@ func start(root, dir, command string) (string, error) {
 			return "", fmt.Errorf("the sandbox name %s is taken by the sandbox of %s; stop that one first (ws kill %s)", name, h.Dir, name)
 		}
 	}
+	// What the session is about to read, for the watcher to tell when it
+	// has gone out of date.
+	stamp := ""
+	if home, err := os.UserHomeDir(); err == nil && workspaceOf(root, dir) != "" {
+		refreshTemplate(loadConfig(), dir)
+		stamp = instructions(loadConfig(), home)
+	}
 	args := []string{"new-session", "-d", "-s", name, "-c", dir}
 	if command != "" {
 		args = append(args, "-e", "CDGO_SANDBOX_CMD="+command)
@@ -321,6 +331,7 @@ func start(root, dir, command string) (string, error) {
 	if tmux("has-session", "-t", "="+name).Run() != nil {
 		return "", fmt.Errorf("the sandbox for %s stopped as soon as it started; run `ws __sandbox %s` to see why", name, dir)
 	}
+	_ = tmux("set-option", "-t", "="+name, "@ws_instructions", stamp).Run()
 	if command != "" {
 		trust(name, dir)
 	}

@@ -75,6 +75,27 @@ in {
     # It used to be on /persist. The first activation with it here copies it
     # across, before the links below move, so that nothing is ever missing.
     # The copy on /persist is left for its owner to delete.
+    # Claude Code writes to settings.json itself, so it cannot be a link.
+    # The settings from here are merged over what is there at every
+    # activation: these win, and whatever else Claude Code keeps in the file
+    # stays.
+    system.activationScripts.claudeSettings = {
+      deps = [ "claudeToKeep" ];
+      text = ''
+        if [ -d /keep/home/.claude ]; then
+          f=/keep/home/.claude/settings.json
+          if [ -s "$f" ] && ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$f" ${claudeSettings} > "$f.new" 2>/dev/null; then
+            :
+          else
+            ${pkgs.coreutils}/bin/cp ${claudeSettings} "$f.new"
+          fi
+          chown ${config.me.username}:wheel "$f.new"
+          chmod 0600 "$f.new"
+          mv "$f.new" "$f"
+        fi
+      '';
+    };
+
     system.activationScripts.claudeToKeep = {
       deps = [ "specialfs" ];
       text = ''
@@ -115,8 +136,9 @@ in {
       "d /keep/home 0755 ${config.me.username} wheel - -"
       "L+ /home/${config.me.username}/.claude.json - - - - /keep/home/.claude.json"
       "L+ /home/${config.me.username}/.claude - - - - /keep/home/.claude"
-      "C+ /keep/home/.claude/settings.json 0600 ${config.me.username} wheel - ${claudeSettings}"
-      "C+ /keep/home/.claude/CLAUDE.md 0644 ${config.me.username} wheel - ${./CLAUDE.md}"
+      # A link, replaced at every activation: a copy (C+) is made once and
+      # then never updated, so changes to CLAUDE.md would not arrive.
+      "L+ /keep/home/.claude/CLAUDE.md - - - - ${./CLAUDE.md}"
       "d /keep/home/.claude/skills 0755 ${config.me.username} wheel -"
       "L+ /keep/home/.claude/skills/ponytail - - - - ${ponytail}"
       "L+ /keep/home/.claude/skills/no-ai-slop - - - - ${no-ai-slop}"

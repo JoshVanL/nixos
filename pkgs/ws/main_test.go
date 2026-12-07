@@ -1909,14 +1909,23 @@ func TestFindStagedReview(t *testing.T) {
 		"01-first.md":   "pkg/a b.go:12\n\nFirst,\nover two lines.\n",
 		"notes.md":      "# not a comment\n",
 		"03-no-body.md": "pkg/c.go:1\n",
+		"04-range.md":   "pkg/d.go:10-14\n\n**Cleanup**\n\nUse the helper.\n",
+		"05-bad.md":     "pkg/e.go:9-3\n\nBackwards.\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rv, ok := findStagedReview(ws, "4723")
-	if !ok || rv.Body != "Thanks. Details inline." || len(rv.Comments) != 2 {
+	if !ok || rv.Body != "Thanks. Details inline." || len(rv.Comments) != 3 {
 		t.Fatalf("staged review: %v %+v", ok, rv)
+	}
+	// A range is its first and last line; a backwards one is left out.
+	if c := rv.Comments[2]; c.Path != "pkg/d.go" || c.StartLine != 10 || c.Line != 14 || c.StartSide != "RIGHT" {
+		t.Errorf("range comment: %+v", c)
+	}
+	if b, _ := json.Marshal(rv.Comments[0]); strings.Contains(string(b), "start_line") {
+		t.Errorf("a single line sends a start line: %s", b)
 	}
 	if c := rv.Comments[0]; c.Path != "pkg/a b.go" || c.Line != 12 || c.Side != "RIGHT" || c.Body != "First,\nover two lines." {
 		t.Errorf("first comment: %+v", c)
@@ -2044,5 +2053,129 @@ func TestUIProjectsFilter(t *testing.T) {
 		if len(m.shown) != 1 || m.shown[0].Name() != want {
 			t.Errorf("filter %q shows %+v, want %s", filter, m.shown, want)
 		}
+	}
+}
+
+// The fingerprint of a session's instructions changes when the global
+// CLAUDE.md, the workspace one or a skill does, and only then.
+func TestInstructionsFingerprint(t *testing.T) {
+	home := t.TempDir()
+	write := func(rel, text string) {
+		t.Helper()
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".claude/CLAUDE.md", "global")
+	write(".claude/skills/a/SKILL.md", "skill a")
+	write("template.md", "workspace")
+	cfg := config{ClaudeMD: filepath.Join(home, "template.md")}
+	base := instructions(cfg, home)
+	if instructions(cfg, home) != base {
+		t.Fatal("the fingerprint is not stable")
+	}
+	for rel, text := range map[string]string{".claude/CLAUDE.md": "global 2", ".claude/skills/a/SKILL.md": "skill a 2", "template.md": "workspace 2", ".claude/skills/b/SKILL.md": "new"} {
+		write(rel, text)
+		if next := instructions(cfg, home); next == base {
+			t.Errorf("a change to %s left the fingerprint as it was", rel)
+		} else {
+			base = next
+		}
+	}
+}
+
+// A workspace's CLAUDE.md follows the template while it is ws's own copy,
+// and is left alone once someone has edited it.
+func TestRefreshTemplate(t *testing.T) {
+	dir := t.TempDir()
+	tpl := filepath.Join(t.TempDir(), "template.md")
+	md := filepath.Join(dir, "CLAUDE.md")
+	read := func() string { b, _ := os.ReadFile(md); return string(b) }
+	set := func(p, text string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config{ClaudeMD: tpl}
+	set(tpl, "v1")
+	refreshTemplate(cfg, dir)
+	if read() != "v1" {
+		t.Fatalf("not created: %q", read())
+	}
+	set(tpl, "v2")
+	refreshTemplate(cfg, dir)
+	if read() != "v2" {
+		t.Fatalf("ws's own copy not updated: %q", read())
+	}
+	set(md, "v2 plus the workspace's own notes")
+	set(tpl, "v3")
+	refreshTemplate(cfg, dir)
+	if read() != "v2 plus the workspace's own notes" {
+		t.Fatalf("an edited copy was overwritten: %q", read())
+	}
+	// A copy from before ws kept a record: taken over only when identical.
+	old := t.TempDir()
+	set(filepath.Join(old, "CLAUDE.md"), "an older template")
+	refreshTemplate(cfg, old)
+	if b, _ := os.ReadFile(filepath.Join(old, "CLAUDE.md")); string(b) != "an older template" {
+		t.Fatalf("an unrecorded copy was overwritten: %q", b)
+	}
+}
+
+// Only a sandbox with one idle session and nothing else going on is
+// restarted for new instructions.
+func TestCanReload(t *testing.T) {
+	now := time.Now()
+	long := now.Add(-time.Hour).UnixMilli()
+	h := holder{Name: "w", Workspace: "w"}
+	idle := []session{{Status: "idle", StatusUpdatedAt: long}}
+	if ok, why := canReload(h, idle, false, now); !ok {
+		t.Fatalf("an idle sandbox is not restarted: %s", why)
+	}
+	for name, c := range map[string]struct {
+		h    holder
+		in   []session
+		busy bool
+	}{
+		"open in a window":  {holder{Name: "w", Workspace: "w", Attached: true}, idle, false},
+		"outside workspace": {holder{Name: "control"}, idle, false},
+		"working":           {h, []session{{Status: "busy", StatusUpdatedAt: long}}, false},
+		"asking":            {h, []session{{Status: "waiting", StatusUpdatedAt: long}}, false},
+		"background shell":  {h, []session{{Status: "shell", StatusUpdatedAt: long}}, false},
+		"just finished":     {h, []session{{Status: "idle", StatusUpdatedAt: now.Add(-5 * time.Second).UnixMilli()}}, false},
+		"containers":        {h, idle, true},
+		"two sessions":      {h, append(idle, idle...), false},
+		"no session":        {h, nil, false},
+	} {
+		if ok, why := canReload(c.h, c.in, c.busy, now); ok || why == "" {
+			t.Errorf("%s: restarted (%v) or no reason given (%q)", name, ok, why)
+		}
+	}
+}
+
+// A session ws restarted keeps the time it had been waiting, so it neither
+// jumps in the list nor comes back from done.
+func TestReloadKeepsWaitingTime(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	waited := now.Add(-5 * time.Hour)
+	s := session{SessionID: "s", Cwd: filepath.Join(root, "w"), Status: "idle", StatusUpdatedAt: now.Add(-10 * time.Second).UnixMilli()}
+	st := state{Reloaded: map[string]reloaded{"w": {At: now.Add(-20 * time.Second).UnixMilli(), Since: waited.UnixMilli()}}}
+	rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now)
+	if len(rs) != 1 || !rs[0].Since.Equal(time.UnixMilli(waited.UnixMilli())) {
+		t.Fatalf("waiting time not kept: %+v", rs)
+	}
+	// Once it has worked again, its own time counts.
+	s.StatusUpdatedAt = now.Add(time.Hour).UnixMilli()
+	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now.Add(time.Hour)); rs[0].Since.Equal(time.UnixMilli(waited.UnixMilli())) {
+		t.Fatalf("a session that worked again still shows the old time: %+v", rs[0])
 	}
 }

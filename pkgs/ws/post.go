@@ -322,7 +322,11 @@ func post(w world, name string) error {
 			fmt.Printf("%s\n", indent(staged.Body))
 		}
 		for _, c := range staged.Comments {
-			fmt.Printf("\n  %s%s:%d%s\n%s\n", bold, c.Path, c.Line, reset, indent(c.Body))
+			where := fmt.Sprintf("%s:%d", c.Path, c.Line)
+			if c.StartLine > 0 {
+				where = fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.Line)
+			}
+			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
 		if a := ask("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o: "); a == "y" || a == "yes" {
 			if err := staged.create(repo, num); err != nil {

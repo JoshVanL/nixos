@@ -1,133 +1,191 @@
 ---
 name: actionable-pr-review
-description: Review an open-source pull request (GitHub PR URL/number, branch, or diff) and surface ONLY findings the author must act on - verified against the real code, refuting plausible-but-wrong ones. Use when asked to review a contribution, review a PR, or "should this merge". Produces ranked findings plus copyable GitHub review comments. Never posts to GitHub.
+description: Review someone else's pull request (GitHub PR URL/number, branch, or diff) in depth and stage the result as a draft review. Finds blocking problems, security issues, should-fix items, cleanups, nits, and relevant bugs that were already there; verifies each one independently against the real code and by running tests; handles re-reviews; never posts to GitHub. Use when asked to review a contribution, review or re-review a PR, or "should this merge".
 ---
 
 # Actionable PR review
 
-Review a contribution and report **only what the author has to change**. The
-default failure mode of code review is noise: confirmatory "looks good" notes,
-style preferences, optional simplifications, and plausible-but-unverified bugs.
-This skill exists to suppress all of that and leave a short list of must-fix
-findings, each one verified against the actual code.
+Review a contribution so that the reviewer only has to read a finished draft.
+Every finding is verified, labelled by how much it matters, and written so
+the author can act on it without re-deriving anything. A review with noise in
+it wastes the author's time and the reviewer's credibility; a review that
+misses a real bug is worse. Both are failures of this skill.
 
-## The bar: "must act on"
-
-Surface a finding ONLY if it is one of these, with a concrete trigger:
-
-- **Correctness bug / regression** - name the inputs/state that produce the
-  wrong output, crash, hang, leak, or race.
-- **Behavioral-contract break** - especially in refactors: a changed error
-  code / HTTP status / gRPC code / user-visible message, a changed return
-  shape, a new precondition that breaks a caller.
-- **CI failure** - anything that fails the project's gates: lint (import
-  ordering, gofmt/goimports), a compile error (unused or missing import after
-  add/remove, undefined symbol), a broken or unregistered test.
-- **Missing wiring** - a new test file not registered into the suite, a new
-  flag not defaulted, a resource not gated where it must be.
-
-Do NOT surface (unless the user explicitly asks for a broader/thorough review):
-style and naming preferences, optional simplifications, redundant-but-harmless
-defensive code, "nice to have" extra tests, or confirmatory "this is fine"
-notes. If nothing survives the bar, say so plainly: **"nothing to do."** An
-empty result is a valid and valuable answer.
-
-Rank surviving findings most-severe first. Correctness/regression outranks
-CI-failure outranks wiring.
-
-## Verify before reporting; refute hard
-
-Never report a candidate you have not verified against the real code. For each
-candidate, actively try to REFUTE it:
-
-- **Trace callers** of every changed function (grep the symbol) - does the new
-  precondition/return/error actually reach a caller that mishandles it? If the
-  function has no callers, say so (that changes severity).
-- **Trace downstream** - does the changed value flow into something that breaks?
-  Read the helper/library it calls (e.g. does `WithRawDataBytes` panic only
-  when replay is enabled? is this response replay-enabled?).
-- **Check the guard** - is the scary path actually reachable, or guarded by a
-  precondition upstream (an early `return` on empty, an EOF that the runtime
-  reclaims, a limit reader that errors instead of truncating)?
-- **For removed code** - name the invariant it enforced, then find where the new
-  code re-establishes it.
-
-Only keep a finding when you can state concrete inputs/state -> wrong outcome.
-If investigation shows a scary-looking change is actually safe, drop it - but
-when the change *looks* dangerous, a one-line "investigated X, it's safe
-because Y" reassures the maintainer and shows the path was checked. Do not pad
-with these.
-
-## Gather the target
-
-The diff is the review scope; the checkout is for context. Prefer `gh` over any
-local `git diff`.
-
-1. `gh pr view <url|number> --json title,body,author,baseRefName,headRefName,state,additions,deletions,changedFiles,labels`
-2. `gh pr diff <url|number>` for the unified diff.
-3. Fetch the head so you can read full files, trace callers, and read
-   downstream/library code:
-   `git fetch origin pull/<N>/head` then read via `git show FETCH_HEAD:<path>`.
-   (Re-fetch per PR - `FETCH_HEAD` is overwritten. Confirm you're reading the
-   right head: the working tree may be a different branch or PR.)
-
-When the target is a branch or a raw diff instead of a PR, adapt: use the diff
-as scope and read files from the checkout if it matches, else fetch by ref.
-
-## Refactor checklist
-
-Migrations/refactors ("standardize X", "replace Y with Z") are where silent
-regressions hide. Check, in order:
-
-1. **Parity** - does the new path produce byte-identical observable behavior?
-   Compare old vs new: message text, status/code constants, error reason
-   strings. A mismatch clients key on is a must-fix.
-2. **Compile** - after adding/removing an import, is it actually used / still
-   used? Grep the file for remaining references. Unused import and undefined
-   symbol both break the build.
-3. **Lint** - import ordering (goimports/gci sorts groups alphabetically),
-   gofmt. Confirm the project enforces it (`.golangci.yml`) before calling it a
-   failure.
-4. **Test wiring** - new `*_test`/suite files imported into the parent
-   registration? Trace the `import _` chain.
-5. **Dead assertions** - does a preserved type assertion / `errors.As` still
-   match the new error type, or does the refactor route a different type into it?
-
-## Output
-
-First, a 2-3 sentence plain overview of what the PR does. Then:
-
-**Findings** - ranked, each as: `file:line - one-sentence summary (concrete
-failure scenario)`. Or the single line "Nothing to do." when the set is empty.
-
-**Copyable GitHub comments** - when the user wants comments to post, give each
-in a **4-backtick fenced block** so any inner ```` ```suggestion ```` fence
-survives copy-paste, with the location stated above the block:
-
-- Anchor to an exact `file`, `line` (or line range for a multi-line
-  suggestion). Line numbers are the PR-head file's numbers.
-- Include a ```` ```suggestion ```` block whenever a concrete edit applies;
-  for a multi-line reorder/rewrite, cover the whole contiguous range.
-- Keep the prose to why-it-must-change, briefly.
-
-Only produce comments that meet the "must act on" bar. Do not emit a top-level
-"LGTM + rationale" comment or "optional nit" comments dressed as review
-comments - if the user wants reassurance, put it in your chat reply, not in a
-postable comment.
-
-**Merge judgment** - when asked "safe to merge?" / "ok as-is?", answer directly
-and separate *blocks merge* (correctness/CI/compile) from *leaves debt*
-(unfixed twin, missing tests, undocumented flag). If the fix targets unused/dead
-code, or safety hinges on an assumption ("if it's not used"), state that
-assumption as the load-bearing caveat.
+Work through the six steps in order. Files beside this one hold the long
+lists; read each when its step says so.
 
 ## Hard constraints
 
-- **Never** post to GitHub: no PR/issue comments, reviews, approvals, merges,
-  or `gh` write calls. You draft; the user posts.
-- Honor the repo's `CLAUDE.md` and the user's global rules (e.g. no em dashes in
-  any output).
-- Scale effort to the diff: for a small diff, trace manually and exhaustively;
-  for a large one, consider parallel finder agents by angle (line-by-line,
-  removed-behavior, cross-file/callers, refactor-parity), then verify each
-  candidate before it survives.
+- **Never** write to GitHub: no comments, reviews, approvals, merges, pushes,
+  or any `gh` call that changes something. You draft; the user posts.
+- Honor the repo's `CLAUDE.md` and the user's global rules (for example: no em
+  dashes anywhere, European dates).
+- Never report a finding you have not verified. "Probably" is not a finding.
+- The diff is the scope. Code outside it matters only where the change
+  touches, calls, or relies on it.
+
+## Step 1: Understand
+
+Gather everything before judging anything. Prefer `gh` over a local
+`git diff`.
+
+1. `gh pr view <pr> --json title,body,author,baseRefName,headRefName,headRefOid,state,isDraft,additions,deletions,changedFiles,labels,closingIssuesReferences`
+2. The linked issue or proposal, if any: what was asked for, and what was
+   agreed. A change that works but does not do what was agreed is a finding.
+3. `gh pr diff <pr>` for the unified diff.
+4. The head checked out, so files can be read whole and tests run. In a `ws`
+   workspace the clone is already on the PR's branch; confirm with
+   `git rev-parse HEAD` against `headRefOid`, and fetch
+   (`git fetch origin pull/<N>/head`) if it is behind.
+5. The repo's own rules: `CONTRIBUTING.md`, `CLAUDE.md`/`AGENTS.md`, the lint
+   configuration, the Makefile targets CI runs. These decide what counts as a
+   CI failure and what style is enforced.
+6. **Everything already said on the PR**: review threads
+   (`gh api repos/<o>/<r>/pulls/<n>/comments --paginate`), reviews
+   (`.../reviews`), and conversation comments (`.../issues/<n>/comments`).
+   Note who raised what and whether it was answered. Never repeat a point
+   someone already made; if you agree with an open one, say so in the notes
+   for the user, not as a new comment.
+7. **The real check results**: `gh pr checks <pr>`. For a failing check, read
+   its log (`gh run view <id> --log-failed`) and decide whether the PR caused
+   it or it is flaky or failing on the base branch too.
+
+Write down, for yourself, one paragraph: what the PR changes, why, and what
+would have to be true for it to be correct. The finders get this paragraph.
+
+## Step 2: First review or re-review
+
+Check whether the user has reviewed this PR before
+(`gh api user --jq .login`, then their entries in `.../reviews`).
+
+- **No earlier review:** continue to step 3 with the whole diff.
+- **An earlier review exists:** read `re-review.md` and follow it. In short:
+  the scope becomes what changed since the commit they last reviewed, plus
+  every earlier thread of theirs that is not settled.
+
+## Step 3: Find, from several angles
+
+Read `angles.md`. Each angle is one way of reading the change that catches
+what the others miss. Finders only propose candidates; they do not decide.
+
+Scale to the size of the change (lines added plus removed, excluding
+generated files, lockfiles and vendored code):
+
+- **Under about 150 lines:** work through every angle yourself, one at a
+  time, in the order of `angles.md`. Do not skip an angle because the diff
+  "looks simple".
+- **About 150 to 800 lines:** spawn four finder subagents in parallel, with
+  the angles grouped as `angles.md` suggests.
+- **Over about 800 lines, or anything touching security, concurrency or
+  persisted data formats:** one finder subagent per angle, in parallel.
+
+Give each finder: the paragraph from step 1, the path of the checkout, the
+head commit, the diff (or the command to get it), its angle's section of
+`angles.md` verbatim (and `security.md` for the security angle), the list of
+points already raised on the PR, and this instruction: "Return candidates
+only, each as `file:line`, one sentence on what is wrong, the concrete
+inputs or state that trigger it, and how you would prove it. Do not filter
+for importance. Do not report praise or restate the code." Finders must not
+write to GitHub or edit the checkout.
+
+Collect the candidates and merge duplicates. Keep each one's `file:line` and
+claimed trigger.
+
+## Step 4: Verify independently
+
+A finder that also judges its own candidate is anchored on it. So each
+candidate is checked by something that did not propose it.
+
+- With subagents: give each candidate (or a small batch in one area) to a
+  **fresh** subagent with only the claim, the checkout path and the head
+  commit, and the instruction: "Try to refute this. Read the code it names,
+  its callers and what it calls. Report REFUTED (say why it cannot happen),
+  CONFIRMED (give the exact inputs or state and the wrong outcome), or
+  UNSETTLED (say what is missing)." Do not pass the finder's reasoning.
+- Without subagents (small diff): do the same yourself, as a separate pass
+  after all finding is done, starting from the assumption that the candidate
+  is wrong.
+
+How to refute: trace the callers of every changed function (grep the
+symbol); trace what the changed value flows into; check whether a guard
+upstream makes the path unreachable; for removed code, name the invariant it
+enforced and find where the new code keeps it.
+
+**Run things.** Reading is not proof when running is possible:
+
+- Build the change and run the tests of every package the diff touches, with
+  the race detector where the language has one (`go test -race`). Run the
+  tests the PR adds, on their own, more than once if they involve timing.
+- Run the lint and format checks CI runs, if they are quick.
+- For a claimed bug, write the smallest failing test or script that shows
+  it. A finding with a failing test is the strongest kind. Keep it in the
+  workspace under `pr<n>-review/repro/` and name it in the comment.
+- Follow the repo's rules for integration tests (in a Dapr repo, pre-built
+  binaries in a unique path; see the workspace `CLAUDE.md`).
+- Leave the checkout as you found it: no commits, and remove or stash any
+  test you added once it has run.
+
+Outcome for each candidate: CONFIRMED goes on to step 5. REFUTED is dropped,
+but if the change *looks* dangerous, one line in the notes ("looked at X,
+safe because Y") saves the user from asking. UNSETTLED goes in the notes for
+the user only, never to the author.
+
+## Step 5: Sort into five kinds
+
+Every confirmed finding gets exactly one label. The label is the first line
+of its comment, so the author knows what is required of them.
+
+| Label | What it is | Bar |
+|---|---|---|
+| **Blocking** | Wrong behaviour, a security hole, a broken contract (changed error code, status, message, return shape, a new precondition a caller breaks on), a failing CI gate, missing wiring (a test not registered, a flag not defaulted), data loss. | Concrete inputs or state, and the wrong outcome. |
+| **Should fix** | Worth doing in this PR, but not a reason to hold it: a new path with no test, an error swallowed or logged and dropped, docs or comments that now mislead, a missing timeout or limit with no present exploit. | What goes wrong later, and for whom. |
+| **Cleanup** | A simpler way, or one the codebase already has: a helper that exists, duplicated logic, dead code the change leaves behind, a needless abstraction. | The replacement is given, as a `suggestion` block when it fits on the changed lines. No replacement, no comment. |
+| **Nit** | Naming, a typo, a small style point the linter does not enforce. | At most five in a review. The same nit in several places is one comment that lists the places. |
+| **Already there** | A bug this PR did not introduce, in code it touches, calls or relies on. | It is real and relevant to this change. Say plainly that it predates the PR and that a follow-up is fine. If the PR makes it worse or newly reachable, it is **Blocking** instead. |
+
+Leave out, always: taste with no reason behind it; anything a formatter or
+the repo's linter decides; praise; a comment that restates what the code
+does; a point someone already made on the PR.
+
+Order: Blocking first, most severe first (correctness and security, then
+contract, then CI and wiring), then Should fix, Already there, Cleanup, Nit.
+
+If nothing is confirmed, the review says so in one line. An empty review is
+a valid result. Do not invent findings to fill it.
+
+Decide the verdict to recommend to the user: **request changes** when there
+is a Blocking finding, **comment** when there are only lower kinds worth the
+author's attention, **approve** when nothing or only nits remain.
+
+## Step 6: Stage and report
+
+Load the `draft-pr-review` skill and follow it to write the review to disk
+and validate it. In a `ws` workspace (`CDGO_WORKSPACE` is set) the directory
+is `$CDGO_WORKSPACE/pr<n>-review/`; otherwise the scratchpad. Do not create
+the review on GitHub.
+
+- One file per inline comment. Its body opens with the label in bold on its
+  own line (`**Blocking**`, `**Should fix**`, `**Cleanup**`, `**Nit**`,
+  `**Already there** (not from this PR; a follow-up is fine)`), then: what is
+  wrong with its concrete trigger, the evidence (the path you traced, the
+  test you ran and its output in a few lines), and the specific change to
+  make, as a `suggestion` block when it is short.
+- `body.md`: thank the author, say in one sentence what blocks merge (or
+  that nothing does), mention the most useful non-blocking point, and end
+  with "Details inline." No list of every finding.
+- A comment whose line is not in the diff moves to the nearest changed line
+  with the real location named in its text, or into `body.md`.
+- `NOTES.md` in the same directory, for the user only (it is never posted):
+  the recommended verdict and why; what you ran and the result; failing
+  checks and whether the PR caused them; open points others raised that you
+  agree with; what looked dangerous and why it is safe; unsettled
+  candidates; anything the user should decide.
+- On a re-review, also the replies file that `re-review.md` describes.
+- If the workspace keeps a `HANDOVER.md`, set its `Next:` line to the user
+  reading and creating the draft.
+
+Then report to the user, with the `plain-sumary` skill loaded: the verdict
+you recommend, the number of findings of each kind, the one or two that
+matter most in a sentence each, and that the review is staged (in a `ws`
+workspace: `P` on the pull request in `ws` creates it as a draft only they
+see). Do not paste the comments into chat; they are in the files.

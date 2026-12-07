@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +19,9 @@ type watcher struct {
 	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
 	warned map[string]bool   // account limits already warned about, by limit and reset
 
+	// Workspaces whose session ws has just restarted: its coming back to its
+	// prompt is not news.
+	quiet       func(ws string) bool
 	toldStopped bool            // the popup about stopped sandboxes was shown
 	reminded    map[string]bool // reminders already announced, by name and due time
 }
@@ -60,6 +64,9 @@ func (w *watcher) step(sessions []session, focused string) (notes []string) {
 		}
 		// Both resolved: the session records its directory without symlinks.
 		if s.Status == "busy" || resolve(where) == resolve(focused) || w.status[s.SessionID] != "busy" {
+			continue
+		}
+		if w.quiet != nil && w.quiet(ws) {
 			continue
 		}
 		name := ws
@@ -190,7 +197,11 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt, backupAt time.Time
+	var jobsAt, ghAt, briefAt, backupAt, reloadAt time.Time
+	// Sandboxes on older instructions (reload.go): one is restarted at a
+	// time, beside the loop, and what is left is said in the list.
+	var reloading atomic.Bool
+	var reloadNote atomic.Value
 	cfg := loadConfig()
 	briefing := make(chan struct{}, 1)
 	// Slow work (the Claude CLI, the network) runs beside the loop and hands
@@ -255,9 +266,35 @@ func watch(w world, home string) {
 				}
 			}()
 		}
+		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {
+			reloadAt = now
+			reloading.Store(true)
+			go func() {
+				defer reloading.Store(false)
+				ready, of, blocked := outdated(w, home)
+				note := ""
+				if n := len(ready) + len(blocked); n > 0 {
+					note = fmt.Sprintf("↻ %d sessions run on an older CLAUDE.md or skills: each is restarted, conversation carried on, once it is idle with nothing else running (ws reload says why one is not)", n)
+				}
+				reloadNote.Store(note)
+				if len(ready) == 0 {
+					return
+				}
+				h := ready[0]
+				if err := reload(w, h, of[h.Name]); err != nil {
+					fmt.Fprintf(os.Stderr, "reload: %s\n", err)
+					return
+				}
+				fmt.Fprintf(os.Stderr, "reload: restarted %s for the new instructions\n", h.Name)
+			}()
+		}
 		st, err := loadState(w.statePath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", err)
+		}
+		wt.quiet = func(ws string) bool {
+			rl, ok := st.Reloaded[ws]
+			return ok && now.Sub(time.UnixMilli(rl.At)) < reloadGrace
 		}
 		gh, ok := loadGitHub()
 		if ok {
@@ -270,6 +307,9 @@ func watch(w world, home string) {
 		w.fill(rs)
 		noteRunning(w.statePath, hs, rs)
 		warn := warnings(w.statePath, hs)
+		if note, _ := reloadNote.Load().(string); note != "" {
+			warn = append(warn, note)
+		}
 		if n := len(stopped(w.statePath, hs)); n > 0 {
 			if !wt.toldStopped {
 				wt.toldStopped = true

@@ -90,8 +90,15 @@ func forgetRunning(statePath, dir string) {
 // stopped is the recorded sandboxes that are not running now.
 func stopped(statePath string, hs []holder) []running {
 	var out []running
+	st, _ := loadState(statePath)
 	for _, r := range loadRunning(statePath) {
 		if _, err := os.Stat(r.Dir); err != nil {
+			continue
+		}
+		// One ws is restarting for new instructions (reload.go) is down
+		// for a moment, not stopped. If it has not come back in two
+		// minutes, it has.
+		if rl, ok := st.Reloaded[filepath.Base(r.Dir)]; ok && time.Since(time.UnixMilli(rl.At)) < 2*time.Minute {
 			continue
 		}
 		if !slices.ContainsFunc(hs, func(h holder) bool { return filepath.Clean(h.Dir) == r.Dir }) {

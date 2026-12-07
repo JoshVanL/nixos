@@ -27,16 +27,20 @@ type stagedReview struct {
 
 type stagedComment struct {
 	Path string `json:"path"`
-	Line int    `json:"line"`
+	Line int    `json:"line"` // the last line of a range
 	Side string `json:"side"`
 	Body string `json:"body"`
+	// A comment on a range of lines, which a multi-line suggestion needs.
+	StartLine int    `json:"start_line,omitempty"`
+	StartSide string `json:"start_side,omitempty"`
 }
 
 // createdMark is the file left in a staged review once it is on GitHub, so
 // it is not offered again.
 const createdMark = ".created-on-github"
 
-var stagedTarget = regexp.MustCompile(`^(\S.*):(\d+)$`)
+// path:LINE, or path:START-END.
+var stagedTarget = regexp.MustCompile(`^(\S.*):(\d+)(?:-(\d+))?$`)
 
 // findStagedReview reads the review staged for pull request num in a
 // workspace, if there is one that has not been created yet.
@@ -64,8 +68,16 @@ func findStagedReview(workspace, num string) (stagedReview, bool) {
 			if m == nil || strings.TrimSpace(rest) == "" {
 				continue // not a comment: notes the session left beside them
 			}
-			line, _ := strconv.Atoi(m[2])
-			rv.Comments = append(rv.Comments, stagedComment{Path: m[1], Line: line, Side: "RIGHT", Body: strings.TrimSpace(rest)})
+			c := stagedComment{Path: m[1], Side: "RIGHT", Body: strings.TrimSpace(rest)}
+			c.Line, _ = strconv.Atoi(m[2])
+			if m[3] != "" {
+				end, _ := strconv.Atoi(m[3])
+				if end <= c.Line {
+					continue // not a range GitHub takes
+				}
+				c.StartLine, c.StartSide, c.Line = c.Line, "RIGHT", end
+			}
+			rv.Comments = append(rv.Comments, c)
 		}
 		if len(rv.Comments) > 0 || rv.Body != "" {
 			return rv, true
