@@ -31,6 +31,8 @@ REFUSED = re.compile(r"is marked as (insecure|broken)|has an unfree license|refu
 ALLOWS = re.compile(r"^\+.*(permittedInsecurePackages|allowInsecure|allowBroken|allowUnfree|NIXPKGS_ALLOW_)", re.M)
 # DurableAgent ends a run that hits max_iterations normally, with this notice
 # in its reply (dapr_agents/agents/durable.py), rather than failing it.
+# A reply that means there was nothing to bump, as INSTRUCTIONS word it.
+UP_TO_DATE = re.compile(r"up to date", re.I)
 OUT_OF_TURNS = "I reached the maximum number of reasoning steps"
 
 INSTRUCTIONS = [
@@ -43,6 +45,7 @@ INSTRUCTIONS = [
     "6. Reply with one line: '<package> <old> -> <new>', plus anything a human must check before merging.",
     "Use search to find where something is defined before reading files.",
     "Never allow an insecure, broken or unfree package, or change nixpkgs config to get past a refusal. Reply with the package and the error instead, and do not commit.",
+    "Whenever a newer version exists and you do not commit, your reply is shown to the human as the reason. Say which version is available, why you did not bump it (a failing build with its error, a risk such as a breaking or incompatible change, something you could not verify), and what they should check or do. Start a reply with 'up to date' only when there is nothing newer.",
     "Never use em dashes.",
 ]
 
@@ -58,7 +61,8 @@ def review_steps(branch: str) -> list[str]:
 def write_pending(repo: str) -> None:
     """Rewrite pending-review/bumps.md in the repo: how to land a bump, then
     every bump branch with commits not on main and their messages, which hold
-    the release notes. Removed when there are none."""
+    the release notes, then every target whose last run did not bump and why.
+    Removed when there is neither."""
     path = os.path.join(repo, "pending-review", "bumps.md")
     out = []
     branches = run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/bump/"], cwd=repo)
@@ -70,7 +74,12 @@ def write_pending(repo: str) -> None:
         ]
         if messages:
             out += [f"## {b}", "", "\n\n".join(messages), ""]
-    if not out:
+    skipped = []
+    for name in sorted(os.listdir(STATE)) if os.path.isdir(STATE) else []:
+        if name.endswith(SKIPPED):
+            with open(os.path.join(STATE, name)) as f:
+                skipped += [f"## {name.removesuffix(SKIPPED)}", "", f.read().strip(), ""]
+    if not out and not skipped:
         if os.path.exists(path):
             os.remove(path)
         return
@@ -81,14 +90,27 @@ def write_pending(repo: str) -> None:
             "",
             "Rewritten by catalyst-agents after every bump run. Branches you merge or delete drop off at the next run.",
             "",
-            "For each branch below:",
-            "",
-            "```sh",
-            *review_steps("<branch>"),
-            "```",
-            "",
-            *out,
+            *([
+                "For each branch below:",
+                "",
+                "```sh",
+                *review_steps("<branch>"),
+                "```",
+                "",
+                *out,
+            ] if out else []),
+            *([
+                "# Not bumped",
+                "",
+                "The last run of each target below made no commit, for the reason it gave. It drops off when a later run bumps it or finds it up to date.",
+                "",
+                *skipped,
+            ] if skipped else []),
         ]))
+
+
+# Suffix of the file in STATE holding why a target's last run did not bump.
+SKIPPED = ".skipped"
 
 
 class Tree:
@@ -101,6 +123,7 @@ class Tree:
         # Git tree id of the content that last built, so commit refuses
         # unbuilt content, also after a restart.
         self.built_file = os.path.join(STATE, f"{target}.built")
+        self.skipped_file = os.path.join(STATE, target + SKIPPED)
 
     def git(self, *args: str, cwd: str | None = None) -> str:
         return run(["git", *args], cwd=cwd or self.dir)
@@ -136,6 +159,13 @@ class Tree:
         self.remove()
         if commits == 0:
             self.git("branch", "-D", self.branch, cwd=self.repo)
+        # No commit and not up to date: the agent refused, gave up or failed.
+        # Its whole reply is the reason.
+        if commits == 0 and not UP_TO_DATE.search(reply):
+            with open(self.skipped_file, "w") as f:
+                f.write((reply.strip() or "The run failed without a reply.")[:4000])
+        elif os.path.exists(self.skipped_file):
+            os.remove(self.skipped_file)
         write_pending(self.repo)
         reply = reply.strip().splitlines()[0] if reply.strip() else "no reply"
         if commits == 0:
@@ -336,9 +366,10 @@ def register(runtime: wf.WorkflowRuntime, llm, cfg: dict) -> list[DurableAgent]:
                 input={"task": f"Check {target} for a newer release, and bump it if there is one."},
                 instance_id=f"{ctx.instance_id}-agent",
             )
-        except Exception:
-            # Clean up, then fail the run so catalyst-cron reports why.
-            yield ctx.call_activity(finish, input={"target": target, "reply": ""})
+        except Exception as e:
+            # Clean up and record why, then fail the run so catalyst-cron
+            # reports it too.
+            yield ctx.call_activity(finish, input={"target": target, "reply": f"The run failed: {e}"})
             raise
         reply = (out or {}).get("content", "")
         res = yield ctx.call_activity(finish, input={"target": target, "reply": reply})

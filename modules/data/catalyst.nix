@@ -235,6 +235,82 @@ in {
             Commit with the first line 'flake.lock: update', and a body listing each input that moved with its old and new revision date.
           '';
         };
+        copilot-vim = {
+          cron = mkDefault "30 10 * * 1";
+          instructions = ''
+            Pin: vim-github-copilot in modules/shell/neovim.nix: version and the fetchFromGitHub sha256. Change only this pin in that file.
+            Latest version: the highest vX.Y.Z name in https://api.github.com/repos/github/copilot.vim/tags (the repo publishes tags, not releases).
+            Source hash: prefetch https://github.com/github/copilot.vim/archive/refs/tags/vVERSION.tar.gz with unpack.
+            Build attribute: empty, the whole system, as the plugin is not a package of its own.
+            Release notes: none are published, so leave the commit body empty.
+            Commit with the first line 'modules/shell/neovim: update copilot.vim <old> -> <new>'.
+          '';
+        };
+        ponytail = {
+          cron = mkDefault "45 10 * * 1";
+          instructions = ''
+            Pin: ponytail in modules/dev/claude/default.nix: rev and the fetchFromGitHub sha256. Change only this pin in that file.
+            Latest version: tag_name of https://api.github.com/repos/DietrichGebert/ponytail/releases/latest
+            Source hash: prefetch https://github.com/DietrichGebert/ponytail/archive/refs/tags/TAG.tar.gz with unpack.
+            Build attribute: empty, the whole system.
+            Release notes: the bodies of the GitHub releases between the old and new tag.
+            Commit with the first line 'modules/dev/claude: update ponytail <old> -> <new>'. End the body with the line 'Compare: https://github.com/DietrichGebert/ponytail/compare/<old>...<new>', as this is prompt text a human must read before merging.
+          '';
+        };
+        no-ai-slop = {
+          cron = mkDefault "0 11 * * 1";
+          instructions = ''
+            Pin: no-ai-slop in modules/dev/claude/default.nix: rev and the fetchFromGitHub sha256. Change only this pin in that file.
+            Latest version: tag_name of https://api.github.com/repos/petergyang/no-ai-slop/releases/latest
+            Source hash: prefetch https://github.com/petergyang/no-ai-slop/archive/refs/tags/TAG.tar.gz with unpack.
+            Build attribute: empty, the whole system.
+            Release notes: the bodies of the GitHub releases between the old and new tag.
+            Commit with the first line 'modules/dev/claude: update no-ai-slop <old> -> <new>'. End the body with the line 'Compare: https://github.com/petergyang/no-ai-slop/compare/<old>...<new>', as this is prompt text a human must read before merging.
+          '';
+        };
+        go = {
+          cron = mkDefault "15 11 * * 1";
+          instructions = ''
+            Pin: go_1_26_latest in overlays/golang.nix: version and the fetchurl hash.
+            Latest version: the go1.26.N "version" in https://go.dev/dl/?mode=json, without its 'go' prefix. Stay on 1.26: never move to another minor line. If no go1.26 version is listed, reply that Go 1.26 is no longer supported and do not commit.
+            Source hash: prefetch https://go.dev/dl/goVERSION.src.tar.gz without unpack.
+            Build attribute: pkgs.go_1_26_latest, then pkgs.ws to check a package that builds with it.
+            Release notes: the go1.26 minor revisions section of https://go.dev/doc/devel/release
+          '';
+        };
+        ws-deps = {
+          cron = mkDefault "30 11 * * 1";
+          instructions = ''
+            Pin: the Go dependencies of pkgs/ws (go.mod, go.sum), and vendorHash in pkgs/ws/default.nix. This target replaces steps 1 to 3:
+            Run update_deps on pkgs/ws. If no file changed, reply 'up to date' and stop.
+            Set vendorHash to lib.fakeHash, build pkgs.ws, and copy the correct hash from the error.
+            If the build fails because go.mod needs a newer Go: set the version of go_1_26_latest in overlays/golang.nix to the go line of go.mod, and its hash with prefetch of https://go.dev/dl/goVERSION.src.tar.gz without unpack.
+            Commit with the first line 'pkgs/ws: update dependencies', and a body listing each direct dependency of go.mod that moved, old -> new. Skip release notes.
+          '';
+        };
+        cdpr-deps = {
+          cron = mkDefault "45 11 * * 1";
+          instructions = ''
+            Pin: the Go dependencies of pkgs/cdpr (go.mod, go.sum), and vendorHash in pkgs/cdpr/default.nix. This target replaces steps 1 to 3:
+            Run update_deps on pkgs/cdpr. If no file changed, reply 'up to date' and stop.
+            Set vendorHash to lib.fakeHash, build pkgs.cdpr, and copy the correct hash from the error.
+            If the build fails because go.mod needs a newer Go: set the version of go_1_26_latest in overlays/golang.nix to the go line of go.mod, and its hash with prefetch of https://go.dev/dl/goVERSION.src.tar.gz without unpack.
+            Commit with the first line 'pkgs/cdpr: update dependencies', and a body listing each direct dependency of go.mod that moved, old -> new. Skip release notes.
+          '';
+        };
+        zfs-uploader = {
+          cron = mkDefault "0 12 * * 1";
+          instructions = ''
+            Pin: zfs_uploader in pkgs/zfs_uploader/default.nix: its version and fetchFromGitHub hash. Leave the APScheduler pin in that file alone.
+            Latest version: tag_name of https://api.github.com/repos/ddebeau/zfs_uploader/releases/latest (tags have no 'v' prefix).
+            Source hash: prefetch https://github.com/ddebeau/zfs_uploader/archive/refs/tags/VERSION.tar.gz with unpack.
+            Build attribute: pkgs.zfs_uploader
+            Release notes: the body of that GitHub release.
+            This package uploads the machine's backups, and a new version must keep working with the config file and the backups already in the bucket. Before editing anything, read https://github.com/ddebeau/zfs_uploader/compare/OLD...NEW.diff and the release notes of every version in between.
+            Do not commit, and reply with what you found, if any of these hold or you cannot rule one out: the major version changed; a config key was renamed, removed or newly required; the backup.db format, the S3 object names or the snapshot names changed; the command 'zfsup --config-path FILE --log-path FILE backup' or its behaviour of running each job once when the config has no cron changed; the entry point zfs_uploader.__main__:cli moved; a dependency was added or needs a different version, APScheduler included.
+            Otherwise commit, with a body that says what you checked for each of those points, and ends with the line 'Compare: https://github.com/ddebeau/zfs_uploader/compare/<old>...<new>'.
+          '';
+        };
       };
 
       systemd.services.catalyst-agents = {

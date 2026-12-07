@@ -82,6 +82,26 @@ try:
     raise AssertionError("committed an insecure-package allowance")
 except Exception as e:
     assert "must not allow" in str(e), e
-t.finish("refused")
+
+# A run that made no commit, and was not up to date, is listed with its
+# reason. With no branch waiting, the review steps are left out.
+res = t.finish("refused: nixpkgs marks x insecure\nsecond line")
+assert res == {"notify": False, "summary": "refused: nixpkgs marks x insecure"}, res
+with open(pending) as f:
+    listed = f.read()
+assert "# Not bumped" in listed and "## pkg\n\nrefused: nixpkgs marks x insecure\nsecond line" in listed, listed
+assert "git merge" not in listed, listed
+
+# It drops off once a later run finds the target up to date.
+t.prepare()
+t.finish("up to date at 2.0")
+assert not os.path.exists(pending)
+
+# A run that failed outright is listed too.
+t.prepare()
+t.finish("")
+with open(pending) as f:
+    listed = f.read()
+assert "The run failed without a reply." in listed, listed
 
 print("ok")
