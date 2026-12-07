@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -72,6 +73,11 @@ func (w world) latest(now time.Time) (snapshot, bool) {
 		rs = append(rs, r)
 	}
 	s.Rows = rs
+	// A project marked done, or brought back, since the snapshot.
+	for i, v := range s.Views {
+		_, parked := st.Parked[v.Name]
+		s.Views[i].Done = parked && !slices.ContainsFunc(rs, func(r row) bool { return r.Project == v.Name && r.Level != quiet })
+	}
 	return s, true
 }
 

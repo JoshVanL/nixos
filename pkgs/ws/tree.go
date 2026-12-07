@@ -70,6 +70,9 @@ func (s screen) grouped(rs []row, footer []string) (lines []string, rowOf []int)
 	var projects []*treeGroup
 	inProject := map[string]bool{}
 	for _, v := range s.views {
+		if v.Done && !s.all {
+			continue
+		}
 		wave := "no waves"
 		switch {
 		case v.Current > 0:
@@ -202,6 +205,191 @@ func (s screen) grouped(rs []row, footer []string) (lines []string, rowOf []int)
 			next = short(next, s.width)
 		}
 		put(-1, s.paint(bold, next))
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
+
+// why says in a sentence what a row waits on the user for: what kind of
+// thing it is, then what ws knows about it.
+func why(r row, kids []row) string {
+	// The tag beside it already has the wave and the review's stage.
+	detail := strings.TrimPrefix(r.Move, wavePrefix(r))
+	if r.Stage != "" {
+		detail = strings.TrimPrefix(detail, "["+r.Stage+"] ")
+	}
+	detail = strings.Join(strings.Fields(strings.ReplaceAll(detail, "**", "")), " ")
+	lead := ""
+	switch {
+	case r.Kind == "github" || r.Kind == "reminder":
+	case r.Raised:
+		// Its session is not what waits: say which pull requests do.
+		var prs []string
+		for _, k := range kids {
+			if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+				prs = append(prs, k.PR+" ("+plainTag(tag(k, nil))+")")
+			}
+		}
+		lead, detail = "its pull requests need you", strings.Join(prs, ", ")
+		if len(prs) == 1 {
+			lead = "its pull request needs you"
+		}
+	case r.State == "waiting":
+		lead = "Claude is asking you something"
+	case r.State == "blocked":
+		lead = "Claude is blocked and needs you"
+	case r.State == "idle" || r.State == "idle+shell":
+		lead = "Claude finished its turn and waits for you"
+	case r.State == "stalled":
+		lead = "nothing has happened here for a while"
+	}
+	switch {
+	case lead == "":
+		return detail
+	case detail == "":
+		return lead
+	}
+	return lead + ": " + detail
+}
+
+// inbox is the to-do list: only the rows that need the user, numbered in
+// the order to take them, each with why it waits on them beneath.
+func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	c := counts(rs)
+	put(-1, s.summary(c))
+	if s.account != "" {
+		put(-1, s.account)
+	}
+	leads := map[string]bool{}
+	for _, r := range rs {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
+	var top []int
+	nameW, tagW, ageW := 0, 0, 0
+	for i, r := range rs {
+		if (r.Parent != "" && leads[r.Parent]) || (r.Level != act && r.Level != turn) {
+			continue
+		}
+		top = append(top, i)
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tag(r, kidsOf(rs, r))))))
+		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
+	}
+	numW := len(fmt.Sprint(len(top)))
+	if room := s.width - numW - 1 - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	put(-1, "")
+	if len(top) == 0 {
+		put(-1, s.paint(bold+green, "Nothing needs you."))
+	}
+	for n, i := range top {
+		kids := kidsOf(rs, rs[i])
+		put(i, s.rowLine(i, rs[i], rs[i].Name(), tag(rs[i], kids), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
+		reason := strings.Repeat(" ", numW+3) + why(rs[i], kids)
+		if s.width > 0 {
+			reason = short(reason, s.width)
+		}
+		put(i, s.paint(dim, reason))
+	}
+	if rest := c[working] + c[quiet]; rest > 0 {
+		put(-1, "")
+		put(-1, s.paint(dim, fmt.Sprintf("%d working · %d quiet, in the other views", c[working], c[quiet])))
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
+
+// projectRowsOf is a row per project, to list and act on the projects
+// themselves: the project's own row when it has one, else one made for its
+// workspace. Those that need the user come first. Done projects are left
+// out unless all is set.
+func projectRowsOf(views []projectView, rs []row, all bool) []row {
+	var out []row
+	for _, v := range views {
+		if v.Done && !all {
+			continue
+		}
+		r := row{Kind: "workspace", State: "-", Level: quiet, Workspace: v.Name, Project: v.Name, Since: v.Moved}
+		if i := slices.IndexFunc(rs, func(r row) bool { return r.Project == v.Name && r.Kind != "github" }); i >= 0 {
+			r = rs[i]
+		}
+		r.Parent, r.Lead = "", false
+		out = append(out, r)
+	}
+	slices.SortStableFunc(out, func(a, b row) int { return levelRank(a.Level) - levelRank(b.Level) })
+	return out
+}
+
+// projectRows lists the rows of projectRowsOf: where each project is in its
+// waves, its open pull requests, its session, and what needs the user.
+func (s screen) projectRows(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, s.summary(counts(rs)))
+	if s.account != "" {
+		put(-1, s.account)
+	}
+	put(-1, "")
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "No projects. A project is a workspace with a PROJECT.md (ws project new)."))
+	}
+	tags := make([][]seg, len(rs))
+	nameW, tagW, ageW := 0, 0, 0
+	for i, r := range rs {
+		var v projectView
+		if j := slices.IndexFunc(s.views, func(v projectView) bool { return v.Name == r.Project }); j >= 0 {
+			v = s.views[j]
+		}
+		wave := "no waves"
+		switch {
+		case v.Current > 0:
+			wave = fmt.Sprintf("wave %d/%d", v.Current, len(v.Waves))
+		case len(v.Waves) > 0:
+			wave = "waves done"
+		}
+		own := r
+		own.WavesTotal = 0
+		tags[i] = append([]seg{{wave, dim}, {fmt.Sprintf("%d open", v.Open), dim}}, tag(own, nil)...)
+		switch {
+		case v.PullsWaiting == 1:
+			tags[i] = append(tags[i], seg{"1 PR needs you", yellow})
+		case v.PullsWaiting > 1:
+			tags[i] = append(tags[i], seg{fmt.Sprintf("%d PRs need you", v.PullsWaiting), yellow})
+		}
+		if v.Done {
+			tags[i] = append(tags[i], seg{"done", dim})
+		}
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
+		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	for i, r := range rs {
+		put(i, s.rowLine(i, r, r.Name(), tags[i], "", nameW, tagW, ageW))
+	}
+	if len(footer) > 0 {
+		put(-1, "")
 	}
 	for _, f := range footer {
 		if s.width > 0 {

@@ -136,9 +136,15 @@ once.`,
 				}
 			}
 			s.views = w.views(all, gh, now)
-			if st, _ := loadState(statePath); st.View == "tree" && !only {
-				s.tree = true // its headers are the projects
-			} else {
+			// The view last used in the interactive list. Only the list by
+			// urgency has the projects as a table above it.
+			if st, _ := loadState(statePath); !only && !s.wide {
+				s.view = st.View
+			}
+			if s.view == "projects" {
+				rs = projectRowsOf(s.views, rs, s.all)
+			}
+			if s.view == "" {
 				s.projects = projectTable(s.views, s)
 			}
 			s.print(os.Stdout, rs, footer)
@@ -1476,7 +1482,7 @@ type state struct {
 	Parked    map[string]int64    `json:"parked"`
 	Snoozed   map[string]int64    `json:"snoozed"`
 	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
-	View      string              `json:"view,omitempty"`      // "tree" for the grouped list, else by urgency
+	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
 // reminder is something the user asked to be told about later.
@@ -1984,7 +1990,8 @@ func (w world) views(rs []row, c ghCache, now time.Time) []projectView {
 	if s, ok := w.latest(now); ok {
 		return s.Views
 	}
-	return projectViews(loadProjects(w.root), c.Mine, rs, now)
+	st, _ := loadState(w.statePath)
+	return projectViews(loadProjects(w.root), c.Mine, rs, st.Parked, now)
 }
 
 // collectFast is collect without background jobs and moves, for completion

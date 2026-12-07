@@ -33,9 +33,9 @@ type ui struct {
 	top        int    // first line shown
 	width      int
 	height     int
-	all        bool // list QUIET rows
-	tree       bool // grouped by project rather than by urgency
-	sessions   bool // only workspaces and sessions that need the user
+	all        bool   // list QUIET rows
+	view       string // which list: see screen.view
+	sessions   bool   // only workspaces and sessions that need the user
 	filter     string
 	filtering  bool   // typing the filter
 	help       bool   // the keys are shown
@@ -106,7 +106,7 @@ func (m ui) load() tea.Cmd {
 		hs := holders(w.root)
 		rs := rows(w.root, ps, liveSessions(w.sessionsDir), jobs, hs, c, st, now)
 		w.fill(rs)
-		return rowsMsg{rs: rs, gh: c, views: projectViews(ps, c.Mine, rs, now), warn: warnings(w.statePath, hs), now: now}
+		return rowsMsg{rs: rs, gh: c, views: projectViews(ps, c.Mine, rs, st.Parked, now), warn: warnings(w.statePath, hs), now: now}
 	}
 }
 
@@ -248,14 +248,9 @@ func (m *ui) move(n int) {
 	if len(m.shown) == 0 {
 		return
 	}
-	// In the order the screen lists them, which groups children under
-	// their project.
-	var order []string
-	for _, i := range m.rowOf {
-		if i >= 0 {
-			order = append(order, rowKey(m.shown[i]))
-		}
-	}
+	// In the order the screen lists them, a row counted once however many
+	// lines it takes.
+	order := m.order
 	if len(order) == 0 {
 		return
 	}
@@ -280,6 +275,16 @@ func (m *ui) render() {
 		}
 		m.shown = append(m.shown, r)
 	}
+	if m.view == "projects" {
+		// A row per project, also those with nothing on the list.
+		views := m.views
+		if m.filter != "" {
+			views = slices.DeleteFunc(slices.Clone(views), func(v projectView) bool {
+				return !strings.Contains(strings.ToLower(v.Name), strings.ToLower(m.filter))
+			})
+		}
+		m.shown = projectRowsOf(views, m.rs, m.all)
+	}
 	listW, listH, _, _ := m.split()
 	s := screen{now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1}
 	// Rows grouped under a listed one are part of it, not rows to select.
@@ -290,10 +295,18 @@ func (m *ui) render() {
 		}
 	}
 	listed := func(r row) bool {
+		switch m.view {
+		case "projects":
+			return true
+		case "inbox":
+			return (r.Parent == "" || !leads[r.Parent]) && (r.Level == act || r.Level == turn)
+		}
 		// The grouped view lists a project's pull requests beneath it.
-		return (r.Parent == "" || !leads[r.Parent] || (m.tree && r.Kind == "github")) && (r.Level != quiet || m.all)
+		return (r.Parent == "" || !leads[r.Parent] || (m.view == "tree" && r.Kind == "github")) && (r.Level != quiet || m.all)
 	}
-	if s.tree = m.tree; s.tree {
+	s.view, s.views = m.view, m.views
+	if m.view == "tree" {
+		s.views = nil
 		// Without the rows a filter hid, a project's header says nothing.
 		for _, v := range m.views {
 			if (m.filter == "" && !m.sessions) || slices.ContainsFunc(m.shown, func(r row) bool { return r.Project == v.Name }) {
@@ -318,7 +331,7 @@ func (m *ui) render() {
 			}
 		}
 	}
-	if !s.tree {
+	if m.view == "" {
 		s.projects = projectTable(m.views, s)
 	}
 	s.next = nextLine(m.rs, m.now)
@@ -327,8 +340,12 @@ func (m *ui) render() {
 		m.lines, m.rowOf = s.layout(m.shown, m.warn)
 		m.order = m.order[:0]
 		for _, i := range m.rowOf {
-			if i >= 0 {
-				m.order = append(m.order, rowKey(m.shown[i]))
+			// A row may take more than one line.
+			if i < 0 {
+				continue
+			}
+			if k := rowKey(m.shown[i]); len(m.order) == 0 || m.order[len(m.order)-1] != k {
+				m.order = append(m.order, k)
 			}
 		}
 		if m.sel != "" || len(m.order) == 0 {
@@ -341,13 +358,17 @@ func (m *ui) render() {
 	// selection is near the top.
 	body := listH
 	at := slices.Index(m.rowOf, s.sel)
+	last := at // the row's last line, when it takes several
+	for last >= 0 && last+1 < len(m.rowOf) && m.rowOf[last+1] == s.sel {
+		last++
+	}
 	switch {
 	case at < 0 || len(m.lines) <= body:
 		m.top = 0
 	case at < m.top+1:
 		m.top = max(0, at-1)
-	case at >= m.top+body:
-		m.top = at - body + 1
+	case last >= m.top+body:
+		m.top = last - body + 1
 	}
 	if at >= 0 && at < body {
 		m.top = 0
@@ -414,7 +435,7 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.move(1)
 		case tea.MouseButtonLeft:
 			listW, listH, _, _ := m.split()
-			if l := m.top + msg.Y; msg.Y < listH && msg.X < listW && l >= 0 && l < len(m.rowOf) && m.rowOf[l] >= 0 {
+			if l := m.top + msg.Y - 1; msg.Y >= 1 && msg.Y <= listH && msg.X < listW && l >= 0 && l < len(m.rowOf) && m.rowOf[l] >= 0 {
 				k := rowKey(m.shown[m.rowOf[l]])
 				if k == m.sel { // a click on the selected row opens it
 					return m.key("enter")
@@ -494,18 +515,20 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
-	case "tab":
-		m.tree = !m.tree
-		m.note = "by urgency (tab for grouped by project)"
-		if m.tree {
-			m.note = "grouped by project (tab for by urgency)"
+	case "tab", "shift+tab", "1", "2", "3", "4":
+		at := max(0, slices.IndexFunc(uiViews, func(v [2]string) bool { return v[0] == m.view }))
+		switch k {
+		case "tab":
+			at = (at + 1) % len(uiViews)
+		case "shift+tab":
+			at = (at + len(uiViews) - 1) % len(uiViews)
+		default:
+			at = int(k[0] - '1')
 		}
+		m.view, m.note = uiViews[at][0], ""
 		// Remembered for the next run, and for ws -1.
 		if st, err := loadState(m.w.statePath); err == nil {
-			st.View = ""
-			if m.tree {
-				st.View = "tree"
-			}
+			st.View = m.view
 			if err := st.save(m.w.statePath); err != nil {
 				m.note = "view not remembered: " + err.Error()
 			}
@@ -577,7 +600,10 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-const uiKeys = "tab grouped/urgency   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+// uiViews are the lists tab cycles through, as screen.view and its title.
+var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}}
+
+const uiKeys = "tab, 1-4 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -597,8 +623,9 @@ const uiHelp = `
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
-  tab            switch between the list by urgency and the list grouped by
-                 project; ws remembers which
+  tab, 1-4       the view, which ws remembers: Inbox (a to-do list in order,
+                 with why each waits on you), Urgency, Grouped (by project)
+                 and Projects (a row per project, where d marks one done)
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now
@@ -617,6 +644,14 @@ func (m ui) View() string {
 		return bold + "ws keys" + reset + "\n" + uiHelp + "\n" + dim + "? or esc to go back" + reset
 	}
 	listW, body, prevW, prevH := m.split()
+	var tabs []string
+	for _, v := range uiViews {
+		if v[0] == m.view {
+			tabs = append(tabs, reverse+bold+" "+v[1]+" "+reset)
+		} else {
+			tabs = append(tabs, dim+" "+v[1]+" "+reset)
+		}
+	}
 	end := min(len(m.lines), m.top+body)
 	out := append([]string{}, m.lines[min(m.top, end):end]...)
 	for len(out) < body {
@@ -643,14 +678,14 @@ func (m ui) View() string {
 	case status == "" && m.sessions:
 		status = "only workspaces and sessions that need you (s for everything)"
 	}
-	return strings.Join(out, "\n") + "\n" + bold + short(status, m.width) + reset + "\n" + dim + short(uiKeys, m.width) + reset
+	return strings.Join(tabs, " ") + "\n" + strings.Join(out, "\n") + "\n" + bold + short(status, m.width) + reset + "\n" + dim + short(uiKeys, m.width) + reset
 }
 
 // split divides the screen between the list and the preview of the selected
 // row: side by side when it is wide, otherwise the preview below. A preview
 // width of 0 means no preview.
 func (m ui) split() (listW, listH, prevW, prevH int) {
-	body := max(1, m.height-2)
+	body := max(1, m.height-3) // less the tabs, the status and the keys
 	switch {
 	case m.noPreview || m.width < 60 || body < 12:
 		return m.width, body, 0, 0
@@ -666,7 +701,7 @@ func (m ui) split() (listW, listH, prevW, prevH int) {
 func interactive(w world, home string, all, sessions bool) error {
 	m := ui{w: w, home: home, all: all, sessions: sessions, now: time.Now(), loading: true}
 	if st, err := loadState(w.statePath); err == nil {
-		m.tree = st.View == "tree"
+		m.view = st.View
 	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err

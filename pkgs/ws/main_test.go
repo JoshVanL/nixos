@@ -648,7 +648,7 @@ func TestProject(t *testing.T) {
 	if len(others) != 2 || others[0].Parent != "" || others[1].Parent != "" || others[0].Project+others[1].Project != "proj" {
 		t.Errorf("another author's pull request was grouped: %+v", others)
 	}
-	if lines := projectTable(projectViews(loadProjects(root), mine, rs, base.Add(time.Hour)), screen{}); len(lines) != 1 ||
+	if lines := projectTable(projectViews(loadProjects(root), mine, rs, nil, base.Add(time.Hour)), screen{}); len(lines) != 1 ||
 		!strings.Contains(lines[0], "wave 2/2") || !strings.Contains(lines[0], "1 PR") {
 		t.Errorf("projects block: %q", lines)
 	}
@@ -1294,7 +1294,7 @@ func TestCompactAndPreview(t *testing.T) {
 		t.Errorf("no preview beside the list:\n%s", m.View())
 	}
 	m.width = 100
-	if lw, lh, pw, ph := m.split(); lw != 100 || pw != 100 || lh+ph+1 != 38 {
+	if lw, lh, pw, ph := m.split(); lw != 100 || pw != 100 || lh+ph+1 != 37 {
 		t.Errorf("narrow split: %d %d %d %d", lw, lh, pw, ph)
 	}
 	m.render()
@@ -1735,7 +1735,7 @@ func TestGroupedView(t *testing.T) {
 		{Name: "alpha", Waves: []waveView{{Done: true}}},
 		{Name: "beta", Current: 1, Waves: []waveView{{Pulls: []myPR{{PR: "o/r#1", State: "OPEN"}, {PR: "o/r#2", State: "OPEN", Review: "APPROVED"}, {PR: "o/r#3", State: "MERGED"}}}}},
 	}
-	lines, rowOf := screen{now: now, tree: true, views: views}.layout(rs, nil)
+	lines, rowOf := screen{now: now, view: "tree", views: views}.layout(rs, nil)
 	got := strings.Join(lines[1:], "\n")
 	var want []string
 	for _, w := range []string{"● beta  wave 1/1", "  ● session", "  ● o/r#1", "  ○ o/r#2", "● alpha  waves done", "REVIEWS", "  ● o/r#9", "OTHER", "  ● o/r#8", "  ● plain"} {
@@ -1788,7 +1788,109 @@ func TestUIGroupedViewIsRemembered(t *testing.T) {
 		t.Fatalf("view not saved: %+v", st)
 	}
 	next, _ = m.key("tab")
-	if st, _ := loadState(statePath); st.View != "" || next.(ui).tree {
+	if st, _ := loadState(statePath); st.View != "projects" || next.(ui).view != "projects" {
 		t.Fatalf("view not switched back: %+v", st)
+	}
+}
+
+// The inbox is only what needs the user, numbered in order, each with why.
+func TestInboxView(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Workspace: "asks", Move: "which branch?", Since: now},
+		{Kind: "session", SessionID: "p", Level: turn, State: "idle", Workspace: "proj", Project: "proj", Lead: true, Raised: true, WaveN: 1, WavesTotal: 2, Move: "[wave 1 of 2] its own text", Since: now},
+		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#1", Project: "proj", Parent: "proj", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#9", Move: "@x asked for your review: a title", Since: now},
+		{Kind: "session", SessionID: "b", Level: working, State: "busy", Workspace: "busy", Since: now},
+		{Kind: "workspace", Level: quiet, State: "-", Workspace: "old", Since: now},
+	}
+	lines, rowOf := screen{now: now, view: "inbox"}.layout(rs, nil)
+	got := strings.Join(lines, "\n")
+	at := 0
+	for _, w := range []string{"1 ● asks", "Claude is asking you something: which branch?", "2 ● proj", "its pull request needs you: o/r#1 (CI failing)", "3 ● o/r#9", "@x asked for your review: a title", "1 working · 1 quiet"} {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	for _, hidden := range []string{"● busy", "● old", "● o/r#1", "wave 1 of 2"} {
+		if strings.Contains(got, hidden) {
+			t.Errorf("%q should not be listed:\n%s", hidden, got)
+		}
+	}
+	// Both lines of a row are that row's.
+	if n := len(slices.DeleteFunc(slices.Clone(rowOf), func(i int) bool { return i < 0 })); n != 6 {
+		t.Errorf("%d row lines, want 6", n)
+	}
+}
+
+// The projects view has a row for every project, also one with nothing on
+// the list, and done hides a project from every view until it needs the
+// user again.
+func TestProjectsViewAndDone(t *testing.T) {
+	now := time.Now()
+	ps := map[string]project{"live": {Name: "live"}, "over": {Name: "over"}}
+	rs := []row{{Kind: "session", SessionID: "l", Level: turn, State: "idle", Workspace: "live", Project: "live", Since: now}}
+	views := projectViews(ps, nil, rs, nil, now)
+	if got := projectRowsOf(views, rs, false); len(got) != 2 || got[0].SessionID != "l" || got[1].Name() != "over" || got[1].Kind != "workspace" {
+		t.Fatalf("project rows: %+v", got)
+	}
+	parked := map[string]int64{"over": now.UnixMilli(), "live": now.UnixMilli()}
+	views = projectViews(ps, nil, rs, parked, now)
+	if got := projectRowsOf(views, rs, false); len(got) != 1 || got[0].Name() != "live" {
+		t.Errorf("a done project is still listed, or one that needs the user is hidden: %+v", got)
+	}
+	if got := projectRowsOf(views, rs, true); len(got) != 2 {
+		t.Errorf("done projects not listed with the quiet rows: %+v", got)
+	}
+	if lines := projectTable(views, screen{}); len(lines) != 1 || !strings.Contains(lines[0], "live") {
+		t.Errorf("projects table: %q", lines)
+	}
+	if lines, _ := (screen{now: now, view: "tree", views: views}).layout(rs, nil); strings.Contains(strings.Join(lines, "\n"), "over") {
+		t.Errorf("grouped view lists a done project:\n%s", strings.Join(lines, "\n"))
+	}
+	lines, _ := screen{now: now, view: "projects", views: views, all: true}.layout(projectRowsOf(views, rs, true), nil)
+	if got := strings.Join(lines, "\n"); !strings.Contains(got, "done") || !strings.Contains(got, "no session") {
+		t.Errorf("projects view:\n%s", got)
+	}
+}
+
+// Tab goes round the four views and back, and number keys jump to one.
+func TestUIViewKeys(t *testing.T) {
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: time.Now(), loaded: true}
+	var seen []string
+	for _, k := range []string{"tab", "tab", "tab", "tab", "shift+tab", "1", "4"} {
+		next, _ := m.key(k)
+		m = next.(ui)
+		seen = append(seen, m.view)
+	}
+	if got := strings.Join(seen, ","); got != "tree,projects,inbox,,inbox,inbox,projects" {
+		t.Errorf("views: %s", got)
+	}
+	if st, _ := loadState(m.w.statePath); st.View != "projects" {
+		t.Errorf("view not saved: %+v", st)
+	}
+}
+
+// A row of the inbox takes two lines; down still goes to the next row.
+func TestUIInboxMoves(t *testing.T) {
+	now := time.Now()
+	m := ui{width: 100, height: 30, now: now, loaded: true, view: "inbox", rs: []row{
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#1", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#2", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#3", Since: now},
+	}}
+	m.render()
+	for _, want := range []string{"o/r#2", "o/r#3", "o/r#3"} {
+		next, _ := m.key("down")
+		m = next.(ui)
+		if r, _ := m.selected(); r.PR != want {
+			t.Fatalf("down selected %s, want %s", r.PR, want)
+		}
+	}
+	next, _ := m.key("up")
+	if r, _ := next.(ui).selected(); r.PR != "o/r#2" {
+		t.Fatalf("up selected %s", r.PR)
 	}
 }

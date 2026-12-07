@@ -192,6 +192,9 @@ type projectView struct {
 
 	Level        string `json:"level,omitempty"`                 // of the project's row
 	PullsWaiting int    `json:"pull_requests_waiting,omitempty"` // of its pull requests, how many need the user
+	// The user marked it done and nothing of it has needed them since: it is
+	// only listed with the quiet rows.
+	Done bool `json:"done,omitempty"`
 }
 
 // view matches the user's pull requests to the project's waves. A pull
@@ -329,13 +332,17 @@ func newProject(root, name, goal string) error {
 
 // projectViews is every project with its pull requests and, from its row,
 // where its session stands and what it needs.
-func projectViews(ps map[string]project, mine []myPR, rs []row, now time.Time) []projectView {
+func projectViews(ps map[string]project, mine []myPR, rs []row, parked map[string]int64, now time.Time) []projectView {
 	views := []projectView{}
 	for _, n := range slices.Sorted(maps.Keys(ps)) {
 		v := ps[n].view(mine)
+		_, v.Done = parked[n]
 		for _, r := range rs {
 			if r.Project != n {
 				continue
+			}
+			if r.Level != quiet {
+				v.Done = false // something of it is back on the list
 			}
 			// The session's own time in its state; its pull requests have their own column.
 			if r.Kind != "github" && v.State == "" {
@@ -415,6 +422,9 @@ func projectTable(views []projectView, s screen) []string {
 // pull requests and a coloured word for where its session stands.
 func projectLines(views []projectView, s screen) []string {
 	nameW, waveW, openW := 0, 0, 0
+	if !s.all { // done projects are quiet rows
+		views = slices.DeleteFunc(slices.Clone(views), func(v projectView) bool { return v.Done })
+	}
 	cells := make([][3]string, len(views))
 	for i, v := range views {
 		wave := "no waves"
@@ -473,7 +483,8 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 				}
 			}
 		}
-		views = projectViews(ps, c.Mine, rs, s.now)
+		st, _ := loadState(w.statePath)
+		views = projectViews(ps, c.Mine, rs, st.Parked, s.now)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")

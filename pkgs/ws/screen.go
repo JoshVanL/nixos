@@ -130,8 +130,10 @@ type screen struct {
 	colour   bool
 	now      time.Time
 
-	tree  bool          // grouped by project (tree.go) instead of by urgency
-	views []projectView // the projects, for the grouped view's headers
+	// Which list (tree.go): "" by urgency, "inbox" the to-do list, "tree"
+	// grouped by project, "projects" a row per project.
+	view  string
+	views []projectView // the projects, for the views that list them
 
 	selected bool // the interactive list: the row at sel is highlighted
 	sel      int
@@ -171,8 +173,14 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 // layout is the screen as lines, and for each line the index in rs of the
 // row it shows, or -1.
 func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) {
-	if s.tree && !s.wide {
+	switch {
+	case s.wide:
+	case s.view == "tree":
 		return s.grouped(rs, footer)
+	case s.view == "inbox":
+		return s.inbox(rs, footer)
+	case s.view == "projects":
+		return s.projectRows(rs, footer)
 	}
 	if !s.wide {
 		return s.compact(rs, footer)

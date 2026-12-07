@@ -278,7 +278,7 @@ func watch(w world, home string) {
 		} else {
 			wt.toldStopped = false
 		}
-		writeSnapshot(snapshot{At: now, Rows: rs, Views: projectViews(ps, gh.Mine, rs, now), Warn: warn})
+		writeSnapshot(snapshot{At: now, Rows: rs, Views: projectViews(ps, gh.Mine, rs, st.Parked, now), Warn: warn})
 
 		// Keep the control Claude's suggestion current: when what needs the
 		// user changes, at most every 15 minutes, on the cheaper model.
