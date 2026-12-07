@@ -244,6 +244,16 @@ when the session has work to explain. For a workspace with no session it
 starts one. A bare `ws start <name>` starts only a shell, so when you suggest
 `ws start`, include `-p '<what Claude should do>'`.
 
+Make everything on GitHub clickable. Write each pull request, issue, commit
+or CI run as a Markdown link whose text is the short reference and whose
+target is the full URL, for example
+`[dapr/kit#185](https://github.com/dapr/kit/pull/185)`, every time you mention
+it, not only the first. Link to the exact place when you know it: a review
+comment, a failing check's run. `ws --json` gives each row's `url`; build the
+others from the owner, repo and number. The one exception is inside a command
+for Josh to run or a `ws send` message: there the plain reference
+(`dapr/kit#185`) stays, since a link would break the command.
+
 Commands must run as written in zsh: single-quote messages, and use the names
 `ws` shows.
 
