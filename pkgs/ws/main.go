@@ -131,14 +131,6 @@ once.`,
 				} else {
 					footer = append(warnings(statePath, holders(root)), footer...)
 				}
-				// Only when it has gone wrong: a backup nobody sees fail is none.
-				if age, ok := backupAge(cfg, now); cfg.BackupDir != "" && (!ok || age > time.Hour) {
-					warn := "! The backup of plans and drafts has never finished: ws backup"
-					if ok {
-						warn = fmt.Sprintf("! The backup of plans and drafts last finished %s: ws backup", agoText(age))
-					}
-					footer = append([]string{warn}, footer...)
-				}
 				if !gh.Fetched.IsZero() {
 					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
 				}
@@ -769,7 +761,7 @@ A file there that is newer than its copy is kept unless --force.`,
 	cmd.AddCommand(
 		backupCmd,
 		func() *cobra.Command {
-			c := remindCmd(statePath)
+			c := remindCmd(root, statePath)
 			c.Flags().StringP("name", "n", "", "the reminder's name, instead of one made from its first words")
 			return c
 		}(),
@@ -1152,7 +1144,7 @@ func pathOf(w world, name string) (string, error) {
 }
 
 // remindCmd is `ws remind`.
-func remindCmd(statePath string) *cobra.Command {
+func remindCmd(root, statePath string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "remind <when> <what>",
 		Short: "Be reminded of something later: it shows under NEEDS YOU NOW, with a popup, until done",
@@ -1184,7 +1176,7 @@ is what ws done takes; --name picks another.`,
 					r := st.Reminders[id]
 					when := "due " + agoText(now.Sub(time.UnixMilli(r.Due)))
 					if d := time.UnixMilli(r.Due).Sub(now); d > 0 {
-						when = "in " + ago(d) + " (" + time.UnixMilli(r.Due).Format("Mon 02/01/2006 15:04") + ")"
+						when = until(d) + " (" + time.UnixMilli(r.Due).Format("Mon 02/01/2006 15:04") + ")"
 					}
 					fmt.Printf("%-28s %-34s %s\n", id, when, r.Text)
 				}
@@ -1199,10 +1191,16 @@ is what ws done takes; --name picks another.`,
 				return err
 			}
 			id, _ := c.Flags().GetString("name")
+			// Not a name anything else in the list has: done and snooze go by name.
+			hs := holders(root)
+			taken := func(n string) bool {
+				_, ok := st.Reminders[n]
+				return ok || exists(root, n) || slices.ContainsFunc(hs, func(h holder) bool { return h.Name == n })
+			}
 			if id == "" {
-				id = reminderName(strings.Join(rest, " "), func(n string) bool { _, ok := st.Reminders[n]; return ok })
-			} else if _, taken := st.Reminders[id]; taken || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(id) {
-				return fmt.Errorf("the name %q is taken, or is not lower case letters, digits and dashes", id)
+				id = reminderName(strings.Join(rest, " "), taken)
+			} else if taken(id) || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(id) {
+				return fmt.Errorf("the name %q is taken (by a reminder, workspace or sandbox), or is not lower case letters, digits and dashes", id)
 			}
 			if st.Reminders == nil {
 				st.Reminders = map[string]reminder{}
@@ -1508,7 +1506,37 @@ func (st state) save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
+	// Replaced in one step: a save cut short (a crash, the power) must not
+	// leave half a file, which every command would then fail to read.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".state-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(b, '\n')); err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// until says how long from now, rounded up to the unit shown: "in 10m",
+// "in 5h", "in 3d".
+func until(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "now"
+	case d < time.Hour:
+		return fmt.Sprintf("in %dm", int((d+time.Minute-1)/time.Minute))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("in %dh", int((d+time.Hour-1)/time.Hour))
+	}
+	return fmt.Sprintf("in %dd", int((d+12*time.Hour)/(24*time.Hour)))
 }
 
 // parkKey turns a name given to done or undone into the key rows() looks up:

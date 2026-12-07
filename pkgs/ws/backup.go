@@ -144,8 +144,10 @@ func backupPrune(w world, cfg config) (removed []string, err error) {
 		if exists(w.root, name) {
 			continue
 		}
-		if e := os.RemoveAll(d); e != nil && err == nil {
-			err = e
+		if e := os.RemoveAll(d); e != nil {
+			if err == nil {
+				err = e
+			}
 			continue
 		}
 		removed = append(removed, name)
@@ -160,7 +162,15 @@ func backupRestore(w world, cfg config, name string, force bool) (restored, kept
 	if name == "" || strings.ContainsAny(name, "/") || name == "." || name == ".." {
 		return nil, nil, fmt.Errorf("%q is not a workspace name", name)
 	}
-	files, _ := filepath.Glob(filepath.Join(cfg.BackupDir, "workspace", name, "*.md"))
+	// Listed, not globbed: a name is taken as it is, whatever characters it has.
+	from := filepath.Join(cfg.BackupDir, "workspace", name)
+	entries, _ := os.ReadDir(from)
+	var files []string
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".md") {
+			files = append(files, filepath.Join(from, e.Name()))
+		}
+	}
 	if len(files) == 0 {
 		return nil, nil, fmt.Errorf("the backup has nothing for %q (see %s)", name, filepath.Join(cfg.BackupDir, "workspace"))
 	}

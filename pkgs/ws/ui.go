@@ -215,8 +215,11 @@ func keyAction(key string, r row) action {
 		}
 		return action{run: []string{"project", r.Project}}
 	case "d":
+		if r.Kind == "reminder" { // done removes it; there is nothing to undo
+			return action{quiet: []string{"done", r.Name()}, note: "reminder removed: " + r.Name()}
+		}
 		k := r.Name()
-		if r.Kind != "github" && r.Kind != "reminder" {
+		if r.Kind != "github" {
 			k = r.Workspace
 		}
 		return action{quiet: []string{"done", k}, note: "done: " + k + " (u to undo)"}
@@ -503,7 +506,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		case a.run != nil:
 			cmd = m.ws(a.run...)
 		case a.quiet != nil:
-			if a.quiet[0] == "done" {
+			if a.quiet[0] == "done" && r.Kind != "reminder" {
 				m.lastDone = a.quiet[1]
 			}
 			cmd = m.quiet(a.note, a.quiet...)

@@ -116,12 +116,36 @@ func (w *watcher) newPRs(items []ghItem) (notes []string) {
 	return notes
 }
 
+// reminders returns a notification for each reminder that has come due
+// since it was last announced. One that is snoozed is forgotten here, so it
+// is announced again when the snooze ends.
+func (w *watcher) reminders(rs []row) (notes []string) {
+	if w.reminded == nil {
+		w.reminded = map[string]bool{}
+	}
+	for _, r := range rs {
+		if r.Kind != "reminder" {
+			continue
+		}
+		switch key := fmt.Sprintf("%s %d", r.Reminder, r.Since.UnixMilli()); {
+		case r.Level != act:
+			delete(w.reminded, key)
+		case !w.reminded[key]:
+			w.reminded[key] = true
+			notes = append(notes, "Reminder: "+r.Move)
+		}
+	}
+	return notes
+}
+
 // popup turns a note into a desktop notification: a short title, what
 // happened, and how much it matters, which the notification daemon shows as
 // the colour of its frame. Something waiting on an answer is critical,
 // something finished is normal, and news (a new pull request) is low.
 func popup(note string) (urgency, title, body string) {
 	switch {
+	case strings.HasPrefix(note, "Reminder: "): // first: its text may end like the others
+		return "critical", "Reminder", strings.TrimPrefix(note, "Reminder: ")
 	case strings.HasSuffix(note, " needs input"):
 		return "critical", strings.TrimSuffix(note, " needs input"), "has a question for you"
 	case strings.HasSuffix(note, " finished"):
@@ -129,8 +153,6 @@ func popup(note string) (urgency, title, body string) {
 	case strings.HasPrefix(note, "Going cold: "):
 		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "Going cold: "), " ")
 		return "critical", name, "still waiting: " + rest
-	case strings.HasPrefix(note, "Reminder: "):
-		return "critical", "Reminder", strings.TrimPrefix(note, "Reminder: ")
 	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped"):
 		what, cmd, _ := strings.Cut(note, "; ")
 		if cmd == "" {
@@ -276,15 +298,7 @@ func watch(w world, home string) {
 			}
 		}
 
-		for _, r := range rs {
-			if key := fmt.Sprintf("%s %d", r.Reminder, r.Since.UnixMilli()); r.Kind == "reminder" && r.Level == act && !wt.reminded[key] {
-				if wt.reminded == nil {
-					wt.reminded = map[string]bool{}
-				}
-				wt.reminded[key] = true
-				notes = append(notes, "Reminder: "+r.Move)
-			}
-		}
+		notes = append(notes, wt.reminders(rs)...)
 		notes = append(notes, wt.step(sessions, focusedWorkspace())...)
 		for _, note := range append(notes, wt.cold(rs, now)...) {
 			// Best effort: a missing notification daemon must not stop the bar.

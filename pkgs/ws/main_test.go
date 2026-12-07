@@ -1545,3 +1545,105 @@ func TestBackup(t *testing.T) {
 		t.Errorf("with no destination: %v %v", copied, err)
 	}
 }
+
+func TestReviewFixes4(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
+	for _, d := range []string{"a", "b", "c"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := func(n string) holder { return holder{Name: n, Dir: filepath.Join(root, n)} }
+
+	// `ws kill` in another process takes a sandbox off the list; the watcher
+	// must not put it back from what it remembered.
+	noteRunning(statePath, []holder{h("a"), h("b")}, nil)
+	forgetRunning(statePath, filepath.Join(root, "a"))
+	noteRunning(statePath, []holder{h("b"), h("c")}, nil)
+	var dirs []string
+	for _, r := range loadRunning(statePath) {
+		dirs = append(dirs, filepath.Base(r.Dir))
+	}
+	if !slices.Equal(dirs, []string{"b", "c"}) {
+		t.Errorf("after a kill the list is %v, want [b c]", dirs)
+	}
+
+	// A save leaves no half-written file and no temporary one behind.
+	st := state{Parked: map[string]int64{"x": 1}, Snoozed: map[string]int64{}}
+	if err := st.save(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadState(statePath); err != nil || got.Parked["x"] != 1 {
+		t.Errorf("state after save: %+v %v", got, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(statePath), ".state-*")); len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
+	}
+
+	// A snoozed reminder is announced again when the snooze ends.
+	w := &watcher{}
+	due := row{Kind: "reminder", Reminder: "call", Move: "call back", Level: act, Since: time.Unix(100, 0)}
+	snoozed := due
+	snoozed.Level = quiet
+	if n := w.reminders([]row{due}); len(n) != 1 || n[0] != "Reminder: call back" {
+		t.Errorf("first: %v", n)
+	}
+	if n := w.reminders([]row{due}); len(n) != 0 {
+		t.Errorf("announced twice: %v", n)
+	}
+	w.reminders([]row{snoozed})
+	if n := w.reminders([]row{due}); len(n) != 1 {
+		t.Errorf("not announced again after a snooze: %v", n)
+	}
+
+	// A reminder's text does not change what kind of popup it is.
+	if u, title, body := popup("Reminder: check the build finished"); u != "critical" || title != "Reminder" || body != "check the build finished" {
+		t.Errorf("popup: %s / %s / %s", u, title, body)
+	}
+
+	// Removing a reminder makes no promise to undo it.
+	if a := keyAction("d", due); strings.Contains(a.note, "undo") || strings.Join(a.quiet, " ") != "done call" {
+		t.Errorf("d on a reminder: %+v", a)
+	}
+
+	for d, want := range map[time.Duration]string{
+		10 * time.Minute: "in 10m", 90 * time.Second: "in 2m", 5 * time.Hour: "in 5h", 71 * time.Hour: "in 3d", 72 * time.Hour: "in 3d", -time.Second: "now",
+	} {
+		if got := until(d); got != want {
+			t.Errorf("until(%v) = %q, want %q", d, got, want)
+		}
+	}
+
+	// Restore takes a name as it is: no glob, no path.
+	cfg := config{BackupDir: filepath.Join(home, "backup")}
+	for _, ws := range []string{"one", "two"} {
+		f := filepath.Join(cfg.BackupDir, "workspace", ws, "PROJECT.md")
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(ws), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wd := world{root: root, statePath: statePath}
+	if _, _, err := backupRestore(wd, cfg, "*", false); err == nil {
+		t.Errorf("restore accepted a glob")
+	}
+	if _, err := os.Stat(filepath.Join(root, "*")); err == nil {
+		t.Errorf("restore made a directory named *")
+	}
+	if restored, _, err := backupRestore(wd, cfg, "one", false); err != nil || len(restored) != 1 {
+		t.Errorf("restore one: %v %v", restored, err)
+	}
+
+	// The backup warning reaches every view, through warnings().
+	t.Setenv("WS_CONFIG", filepath.Join(home, "config.json"))
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(fmt.Sprintf(`{"backupDir":%q}`, filepath.Join(home, "never"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(warnings(statePath, nil), "\n"); !strings.Contains(got, "backup of plans and drafts has never finished") {
+		t.Errorf("warnings: %q", got)
+	}
+}

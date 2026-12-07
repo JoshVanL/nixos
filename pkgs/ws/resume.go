@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Sandboxes stop when the machine reboots, and can be stopped by a logout.
@@ -33,6 +34,9 @@ func loadRunning(statePath string) []running {
 	return rs
 }
 
+// The list is read from disk every time: `ws kill` in another process takes
+// a sandbox off it, and a copy kept here would put it back.
+//
 // noteRunning adds the sandboxes running now to the list, with the session
 // in each. Nothing is ever taken off here: a sandbox that is not running may
 // have been stopped by a logout, a reboot, `ws stop`, or a resume that was
@@ -40,7 +44,7 @@ func loadRunning(statePath string) []running {
 // `ws kill` (forgetRunning) removes one, and a workspace that was deleted
 // drops out.
 func noteRunning(statePath string, hs []holder, rs []row) {
-	old := loadRunningCached(statePath)
+	old := loadRunning(statePath)
 	list := slices.Clone(old)
 	list = slices.DeleteFunc(list, func(r running) bool {
 		_, err := os.Stat(r.Dir)
@@ -70,25 +74,12 @@ func noteRunning(statePath string, hs []holder, rs []row) {
 	}
 }
 
-var runningCache struct {
-	path string
-	rs   []running
-}
-
-func loadRunningCached(statePath string) []running {
-	if runningCache.path != statePath {
-		runningCache.path, runningCache.rs = statePath, loadRunning(statePath)
-	}
-	return runningCache.rs
-}
-
 func saveRunning(statePath string, rs []running) {
 	b, _ := json.Marshal(rs)
 	tmp := runningPath(statePath) + ".tmp"
 	if os.MkdirAll(filepath.Dir(tmp), 0o755) == nil && os.WriteFile(tmp, append(b, '\n'), 0o644) == nil {
 		_ = os.Rename(tmp, runningPath(statePath))
 	}
-	runningCache.path, runningCache.rs = statePath, rs
 }
 
 func forgetRunning(statePath, dir string) {
@@ -116,6 +107,15 @@ func warnings(statePath string, hs []holder) []string {
 	warn := duplicates(hs)
 	if n := len(stopped(statePath, hs)); n > 0 {
 		warn = append([]string{fmt.Sprintf("! %d sandboxes that were running have stopped (a reboot or logout). Start them again, conversations resumed: ws resume", n)}, warn...)
+	}
+	// A backup nobody sees fail is none.
+	if cfg := loadConfig(); cfg.BackupDir != "" {
+		switch age, ok := backupAge(cfg, time.Now()); {
+		case !ok:
+			warn = append(warn, "! The backup of plans and drafts has never finished: ws backup")
+		case age > time.Hour:
+			warn = append(warn, fmt.Sprintf("! The backup of plans and drafts last finished %s: ws backup", agoText(age)))
+		}
 	}
 	return warn
 }

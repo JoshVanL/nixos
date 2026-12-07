@@ -207,7 +207,11 @@ func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) 
 		if child(r) {
 			mark = "└"
 		}
-		c := []string{mark, r.State, ago(s.now.Sub(r.since())), r.Name()}
+		waited := ago(s.now.Sub(r.since()))
+		if left := r.since().Sub(s.now); r.Kind == "reminder" && left > 0 {
+			waited = until(left)
+		}
+		c := []string{mark, r.State, waited, r.Name()}
 		if s.wide {
 			window := ""
 			if r.Sandbox != "" {
@@ -554,8 +558,8 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 			segs := tag(r, kidsOf(rs, r))
 			whole := short(plain(segs), tagW)
 			age := ago(s.now.Sub(r.since()))
-			if until := r.since().Sub(s.now); r.Kind == "reminder" && until > 0 {
-				age = "in " + ago(until+time.Hour) // not yet due
+			if left := r.since().Sub(s.now); r.Kind == "reminder" && left > 0 {
+				age = until(left) // not yet due
 			}
 			if s.selected && i == s.sel {
 				text := "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
