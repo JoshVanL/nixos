@@ -108,7 +108,7 @@ func warnings(statePath string, hs []holder) []string {
 	if n := len(stopped(statePath, hs)); n > 0 {
 		warn = append([]string{fmt.Sprintf("! %d sandboxes that were running have stopped (a reboot or logout). Start them again, conversations resumed: ws resume", n)}, warn...)
 	}
-	// The inbox is fetched every 5 minutes. When that has not worked for a
+	// The inbox is fetched every minute. When that has not worked for a
 	// while, what the list says about pull requests is old, and looks current.
 	if c, ok := loadGitHub(); ok && time.Since(c.Fetched) > 20*time.Minute {
 		warn = append(warn, fmt.Sprintf("! GitHub was last read %s: pull requests here may be out of date (ws --refresh shows why)", agoText(time.Since(c.Fetched))))

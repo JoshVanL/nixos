@@ -238,7 +238,7 @@ func watch(w world, home string) {
 		default:
 		}
 		// Slow, so not in this loop: the bar's clock must keep moving.
-		if now.Sub(ghAt) > 5*time.Minute {
+		if now.Sub(ghAt) > time.Minute {
 			ghAt = now
 			go func() {
 				if _, err := refreshGitHub(); err != nil {

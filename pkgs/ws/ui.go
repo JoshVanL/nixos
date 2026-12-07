@@ -63,7 +63,10 @@ type (
 	jobsMsg  []job
 	noteMsg  string
 	tickMsg  time.Time
-	fetchMsg struct{ err error }
+	fetchMsg struct {
+		err   error
+		quiet bool // fetched in the background, so no note
+	}
 )
 
 // key identifies a row across refreshes.
@@ -362,10 +365,18 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case noteMsg:
 		m.note = string(msg)
 		m.render()
+		// Back from a command, which may have merged or reviewed something:
+		// read GitHub again rather than wait for the watcher's next fetch.
+		if !m.refreshing && time.Since(m.gh.Fetched) > 15*time.Second {
+			m.refreshing = true
+			return m, tea.Batch(m.load(), func() tea.Msg { _, err := refreshGitHub(); return fetchMsg{err: err, quiet: true} })
+		}
 		return m, m.load()
 	case fetchMsg:
 		m.refreshing = false
-		m.note = "GitHub refreshed"
+		if !msg.quiet {
+			m.note = "GitHub refreshed"
+		}
 		if msg.err != nil {
 			m.note = "GitHub not refreshed: " + msg.err.Error()
 		}
@@ -509,7 +520,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	case "r":
 		if !m.refreshing {
 			m.refreshing, m.note = true, "refreshing GitHub..."
-			cmd = func() tea.Msg { _, err := refreshGitHub(); return fetchMsg{err} }
+			cmd = func() tea.Msg { _, err := refreshGitHub(); return fetchMsg{err: err} }
 		}
 	case "u":
 		if m.lastDone == "" {
