@@ -17,7 +17,8 @@ import (
 
 func TestAlive(t *testing.T) {
 	const own = "pid:[1]"
-	nsStart := map[string]int64{"pid:[2]": 3000} // oldest process started at 3000
+	// In sandbox pid:[2], process 59 started at tick 700.
+	inNS := map[string]map[int]string{"pid:[2]": {59: "700"}}
 	procStart := func(pid int) string {
 		if pid == 10 {
 			return "500"
@@ -31,12 +32,14 @@ func TestAlive(t *testing.T) {
 		"host, running":    {session{PID: 10, ProcStart: "500", PidDomain: "linux:abc:pid:[1]"}, true},
 		"host, pid reused": {session{PID: 10, ProcStart: "499", PidDomain: "linux:abc:pid:[1]"}, false},
 		"host, gone":       {session{PID: 11, ProcStart: "500", PidDomain: "linux:abc:pid:[1]"}, false},
-		"sandbox, open":    {session{StartedAt: 3500, PidDomain: "linux::pid:[2]"}, true},
-		"sandbox, closed":  {session{StartedAt: 3500, PidDomain: "linux::pid:[3]"}, false},
-		// A closed sandbox's session, whose namespace ID a newer sandbox got.
-		"sandbox, id reused": {session{StartedAt: 1500, PidDomain: "linux::pid:[2]"}, false},
+		// Whatever the clocks say: StartedAt is not looked at.
+		"sandbox, open":           {session{PID: 59, ProcStart: "700", StartedAt: 1, PidDomain: "linux::pid:[2]"}, true},
+		"sandbox, closed":         {session{PID: 59, ProcStart: "700", PidDomain: "linux::pid:[3]"}, false},
+		"sandbox, process gone":   {session{PID: 60, ProcStart: "700", PidDomain: "linux::pid:[2]"}, false},
+		"sandbox, pid reused":     {session{PID: 59, ProcStart: "650", PidDomain: "linux::pid:[2]"}, false},
+		"sandbox, no start known": {session{PID: 59, PidDomain: "linux::pid:[2]"}, true},
 	} {
-		if got := alive(tc.s, own, nsStart, procStart); got != tc.want {
+		if got := alive(tc.s, own, inNS, procStart); got != tc.want {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}

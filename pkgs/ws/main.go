@@ -1091,50 +1091,57 @@ type session struct {
 
 var nsRE = regexp.MustCompile(`pid:\[\d+\]$`)
 
-// alive reports whether the session's process can still exist. Claude Code
-// leaves the file behind when a sandbox is killed or the machine reboots.
+// alive reports whether a session's process still runs. On the host that is
+// the process with its ID and start time. In a sandbox, process IDs start
+// from 1 in every one, so it is the process with that ID inside the
+// session's own PID namespace, again with its start time (inNS: namespace,
+// then the ID a process has inside it, to its start time).
 //
-// A session in this PID namespace is checked exactly, by PID and start time.
-// One in a sandbox needs its namespace to still have processes. Namespace IDs
-// are reused once free, so the namespace must also be older than the session:
-// nsStart holds the start of the oldest process in each one, in unix ms. One
-// second of slack covers rounding between the two clocks.
-// ponytail: a session that crashed inside a sandbox which is still open
-// lingers until the sandbox closes.
-func alive(s session, ownNS string, nsStart map[string]int64, procStart func(pid int) string) bool {
+// Start times are compared, never clocks: the wall clock and the uptime
+// drift apart whenever the machine sleeps, which made every sandboxed
+// session look dead after a night's suspend.
+func alive(s session, ownNS string, inNS map[string]map[int]string, procStart func(pid int) string) bool {
 	ns := nsRE.FindString(s.PidDomain)
 	if ns == ownNS {
 		return s.ProcStart != "" && procStart(s.PID) == s.ProcStart
 	}
-	start, ok := nsStart[ns]
-	return ok && s.StartedAt >= start-1000
+	start, ok := inNS[ns][s.PID]
+	return ok && (s.ProcStart == "" || start == s.ProcStart)
 }
 
+// liveSessions returns the sessions whose process is still running.
 func liveSessions(dir string) []session {
 	ownNS, _ := os.Readlink("/proc/self/ns/pid")
 
-	var bootMS int64
-	if b, err := os.ReadFile("/proc/uptime"); err == nil {
-		up, _ := strconv.ParseFloat(strings.Fields(string(b))[0], 64)
-		bootMS = time.Now().UnixMilli() - int64(up*1000)
-	}
-	nsStart := map[string]int64{}
+	// The processes of every other PID namespace, by their ID inside it.
+	inNS := map[string]map[int]string{}
 	links, _ := filepath.Glob("/proc/[0-9]*/ns/pid")
 	for _, l := range links {
 		ns, err := os.Readlink(l)
+		if err != nil || ns == ownNS {
+			continue
+		}
+		proc := filepath.Dir(filepath.Dir(l))
+		pid, _ := strconv.Atoi(filepath.Base(proc))
+		b, err := os.ReadFile(filepath.Join(proc, "status"))
 		if err != nil {
 			continue
 		}
-		pid, _ := strconv.Atoi(strings.Split(l, "/")[2])
-		ticks, err := strconv.ParseInt(procStart(pid), 10, 64)
+		// "NSpid:\t<host ID>\t<ID in its namespace>"
+		_, rest, ok := strings.Cut(string(b), "\nNSpid:")
+		if !ok {
+			continue
+		}
+		line, _, _ := strings.Cut(rest, "\n")
+		ids := strings.Fields(line)
+		inner, err := strconv.Atoi(ids[len(ids)-1])
 		if err != nil {
 			continue
 		}
-		// Clock ticks since boot; USER_HZ is 100 on Linux.
-		ms := bootMS + ticks*10
-		if old, ok := nsStart[ns]; !ok || ms < old {
-			nsStart[ns] = ms
+		if inNS[ns] == nil {
+			inNS[ns] = map[int]string{}
 		}
+		inNS[ns][inner] = procStart(pid)
 	}
 
 	var out []session
@@ -1151,7 +1158,7 @@ func liveSessions(dir string) []session {
 		if json.Unmarshal(b, &s) != nil {
 			continue
 		}
-		if alive(s, ownNS, nsStart, procStart) {
+		if alive(s, ownNS, inNS, procStart) {
 			out = append(out, s)
 		}
 	}

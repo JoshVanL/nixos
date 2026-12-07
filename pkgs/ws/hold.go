@@ -357,7 +357,7 @@ func attach(h holder) error {
 			"status-style":       "bg=colour208,fg=colour232",
 			"status-left":        " #[bold]CONTROL#[nobold]  sees every session, changes nothing until you approve",
 			"status-left-length": "90",
-			"status-right":       "ws control | Ctrl+\\ leaves it running ",
+			"status-right":       "F7 copy  F8 paste | ws control | Ctrl+\\ leaves it running ",
 			"set-titles-string":  "ws: CONTROL",
 		} {
 			_ = tmux("set-option", "-t", "="+controlName+":", opt, v).Run()
