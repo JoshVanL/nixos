@@ -61,6 +61,8 @@ func (w world) latest(now time.Time) (snapshot, bool) {
 		switch at, parked := st.Parked[parkedKey(r)]; {
 		case parked && r.Kind == "workspace":
 			continue
+		case parked && (r.Kind == "session" || r.Kind == "sandbox") && !r.Since.After(time.UnixMilli(at)):
+			continue // as rows() hides it: until it does something new
 		case parked && r.Kind == "github" && !r.Since.After(time.UnixMilli(at)):
 			continue
 		}

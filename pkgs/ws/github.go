@@ -270,6 +270,10 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
 		// the last list of own pull requests is kept.
 		var mine myResult
 		if err := ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine); err != nil {
+			// Once more before giving up: this larger search times out now and then.
+			if err = ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine); err == nil {
+				return inbox(results[0], results[1], results[2]), mine.prs(), nil
+			}
 			fmt.Fprintf(os.Stderr, "ws: own pull requests not updated, projects use the last list: %s\n", err)
 			old, _ := loadGitHub()
 			return inbox(results[0], results[1], results[2]), old.Mine, nil

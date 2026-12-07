@@ -49,6 +49,14 @@ let
     enabledPlugins = {
       "typescript-lsp@claude-plugins-official" = true;
     };
+    # Commits and pull requests carry no Claude attribution: no
+    # "Co-Authored-By: Claude" trailer, no "Generated with Claude Code" line.
+    # Both spellings, for older and newer Claude Code.
+    includeCoAuthoredBy = false;
+    attribution = {
+      commit = "";
+      pr = "";
+    };
     effortLevel = "high";
     skipDangerousModePermissionPrompt = true;
     askUserQuestionTimeout = "never";

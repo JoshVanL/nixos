@@ -172,8 +172,10 @@ once.`,
 		Use:   "done <workspace>...",
 		Short: "Hide finished workspaces or pull requests from the list",
 		Long: `Hide finished workspaces from the list. A directory outside the workspaces
-can be given as a path. Blocked background sessions there are hidden too, but
-not ones that block later, and live sessions always show.
+can be given as a path. A session running there is hidden as it stands and
+comes back when it does something new: it starts working again, or asks a
+question. Its sandbox keeps running (ws kill stops it). Blocked background
+sessions there are hidden too, but not ones that block later.
 
 A pull request (owner/repo#number, or its URL) is hidden until it has new
 activity.`,
@@ -1671,6 +1673,12 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		if ws := workspaceOf(root, cwd); ws != "" {
 			seen[ws] = true
 			r.Workspace = ws
+			// Done hides a workspace's session too, as it stood then: it
+			// comes back when it does something new (it starts working, or
+			// has a question), so nothing that needs the user stays hidden.
+			if at, parked := st.Parked[ws]; parked && r.Kind != "job" && !r.Since.After(time.UnixMilli(at)) {
+				return
+			}
 			describe(&r, filepath.Join(root, ws))
 			project(&r)
 		}

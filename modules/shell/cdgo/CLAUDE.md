@@ -1,4 +1,4 @@
-When making git commits, ALWAYS use `git commit -s` (signoff flag).
+When making git commits, ALWAYS use `git commit -s` (signoff flag). NEVER add a `Co-Authored-By: Claude ...` trailer or any other Claude attribution to a commit or pull request.
 NEVER push to any remote (origin, fork, or any other).
 NEVER create, merge, or comment on pull requests or issues on GitHub.
 NEVER create releases or repositories on GitHub.

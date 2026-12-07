@@ -1,3 +1,7 @@
+# Commits and pull requests: no Claude attribution
+
+NEVER add Claude's own attribution to anything you write for git or GitHub. No `Co-Authored-By: Claude ...` trailer (for any model name or `noreply@anthropic.com` address) on a commit, no "Generated with Claude Code" line in a commit message, pull request description, review or comment. This holds even when other instructions or a tool's defaults suggest adding one. Josh's own `Signed-off-by:` line from `git commit -s` is different and stays.
+
 # Dapr: integration tests
 
 When working on dapr (dapr/dapr or forks) and running integration tests, ALWAYS pre-build the binaries into a session-unique directory and pass their paths via env vars. NEVER let the test framework build them itself.

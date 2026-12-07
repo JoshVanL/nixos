@@ -1647,3 +1647,22 @@ func TestReviewFixes4(t *testing.T) {
 		t.Errorf("warnings: %q", got)
 	}
 }
+
+func TestDoneHidesIdleSession(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	idle := session{SessionID: "s", Cwd: filepath.Join(root, "demo"), Status: "idle", StatusUpdatedAt: now.Add(-time.Hour).UnixMilli()}
+	st := state{Parked: map[string]int64{"demo": now.Add(-time.Minute).UnixMilli()}}
+	if rs := rows(root, nil, []session{idle}, nil, nil, ghCache{}, st, now); len(rs) != 0 {
+		t.Errorf("a done workspace's idle session is still listed: %+v", rs)
+	}
+	// It asks a question after that: back on the list.
+	asked := idle
+	asked.Status, asked.StatusUpdatedAt = "waiting", now.UnixMilli()
+	if rs := rows(root, nil, []session{asked}, nil, nil, ghCache{}, st, now); len(rs) != 1 || rs[0].Level != act {
+		t.Errorf("a session with a new question stayed hidden: %+v", rs)
+	}
+}
