@@ -44,6 +44,60 @@ let
     '';
   };
 
+  # Notifications in the terminal's colours: a dark card with rounded
+  # corners, whose frame says how much it matters (grey-blue for news, cyan
+  # for something finished, pink for something waiting on an answer).
+  dunstrc = pkgs.writeText "dunstrc" ''
+    [global]
+    follow = keyboard
+    origin = top-right
+    offset = (18, 44)
+    width = (260, 380)
+    height = (0, 220)
+    notification_limit = 6
+    gap_size = 8
+    padding = 10
+    horizontal_padding = 14
+    text_icon_padding = 0
+    frame_width = 2
+    corner_radius = 12
+    separator_height = 0
+    font = Menlo for Powerline 9
+    line_height = 2
+    markup = full
+    format = "<b>%s</b>\n<span size='small'>%b</span>"
+    alignment = left
+    vertical_alignment = center
+    word_wrap = yes
+    ellipsize = end
+    show_age_threshold = 120
+    stack_duplicates = true
+    hide_duplicate_count = false
+    icon_position = off
+    progress_bar = false
+    mouse_left_click = close_current
+    mouse_middle_click = close_all
+    mouse_right_click = do_action, close_current
+
+    [urgency_low]
+    background = "#1c1c1cee"
+    foreground = "#aaaaaa"
+    frame_color = "#3a4a52"
+    timeout = 6
+
+    [urgency_normal]
+    background = "#1c1c1cee"
+    foreground = "#f8f6f2"
+    frame_color = "#44bfbf"
+    timeout = 10
+
+    [urgency_critical]
+    background = "#2a1620ee"
+    foreground = "#f8f6f2"
+    frame_color = "#ff77aa"
+    timeout = 30
+  '';
+
   xinitrcSH = pkgs.writeShellApplication {
     name = ".xinitrc";
     runtimeInputs = with pkgs; [
@@ -223,7 +277,7 @@ in {
         dunst = mkSystemd {
           type = "simple";
           desc = "dunst notifications";
-          exec = "${pkgs.dunst}/bin/dunst";
+          exec = "${pkgs.dunst}/bin/dunst -conf ${dunstrc}";
           after = afterXrandr;
         };
       };
@@ -231,6 +285,7 @@ in {
       home = {
         packages = with pkgs; [
           xclip
+          libnotify # notify-send
           arandr
           evince
         ];

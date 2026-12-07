@@ -115,6 +115,32 @@ func (w *watcher) newPRs(items []ghItem) (notes []string) {
 	return notes
 }
 
+// popup turns a note into a desktop notification: a short title, what
+// happened, and how much it matters, which the notification daemon shows as
+// the colour of its frame. Something waiting on an answer is critical,
+// something finished is normal, and news (a new pull request) is low.
+func popup(note string) (urgency, title, body string) {
+	switch {
+	case strings.HasSuffix(note, " needs input"):
+		return "critical", strings.TrimSuffix(note, " needs input"), "has a question for you"
+	case strings.HasSuffix(note, " finished"):
+		return "normal", strings.TrimSuffix(note, " finished"), "finished: your turn"
+	case strings.HasPrefix(note, "Going cold: "):
+		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "Going cold: "), " ")
+		return "critical", name, "still waiting: " + rest
+	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped"):
+		what, cmd, _ := strings.Cut(note, "; ")
+		if cmd == "" {
+			what, cmd, _ = strings.Cut(note, ": ")
+		}
+		return "critical", what, cmd
+	}
+	if title, body, ok := strings.Cut(note, ": "); ok {
+		return "low", title, body
+	}
+	return "normal", "ws", note
+}
+
 // bar is the text for the dwm bar: what needs the user, then the time.
 func bar(c map[string]int, now time.Time) string {
 	var parts []string
@@ -240,7 +266,8 @@ func watch(w world, home string) {
 		notes = append(notes, wt.step(sessions, focusedWorkspace())...)
 		for _, note := range append(notes, wt.cold(rs, now)...) {
 			// Best effort: a missing notification daemon must not stop the bar.
-			_ = exec.Command("notify-send", "--app-name=ws", note).Run()
+			urgency, title, body := popup(note)
+			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()
 		}
 		text := bar(counts(rs), now)
 		if usageText != "" {

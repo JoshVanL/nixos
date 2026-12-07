@@ -1342,3 +1342,19 @@ func TestTrustDir(t *testing.T) {
 		t.Errorf("a broken config was changed: %q", b)
 	}
 }
+
+func TestPopup(t *testing.T) {
+	for note, want := range map[string][3]string{
+		"docs (ask) needs input":                                                 {"critical", "docs (ask)", "has a question for you"},
+		"workflow-retention finished":                                            {"normal", "workflow-retention", "finished: your turn"},
+		"Going cold: dapr/dapr#12 has waited 2h":                                 {"critical", "dapr/dapr#12", "still waiting: has waited 2h"},
+		"dapr/kit#185: Review requested by @amy":                                 {"low", "dapr/kit#185", "Review requested by @amy"},
+		"3 sandboxes have stopped: ws resume":                                    {"critical", "3 sandboxes have stopped", "ws resume"},
+		"Claude work is at 92% of its week limit; ws account use personal (10%)": {"critical", "Claude work is at 92% of its week limit", "ws account use personal (10%)"},
+	} {
+		u, title, body := popup(note)
+		if got := [3]string{u, title, body}; got != want {
+			t.Errorf("%q: got %q, want %q", note, got, want)
+		}
+	}
+}
