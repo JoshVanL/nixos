@@ -33,37 +33,41 @@ func loadRunning(statePath string) []running {
 	return rs
 }
 
-// noteRunning records the sandboxes running now. With none running nothing
-// is written: that is what a logout or reboot looks like, and the list must
-// outlive it. A sandbox the user stops with `ws kill` is taken off the list
-// there (forgetRunning).
+// noteRunning adds the sandboxes running now to the list, with the session
+// in each. Nothing is ever taken off here: a sandbox that is not running may
+// have been stopped by a logout, a reboot, `ws stop`, or a resume that was
+// interrupted half way, and each of those must leave it on the list. Only
+// `ws kill` (forgetRunning) removes one, and a workspace that was deleted
+// drops out.
 func noteRunning(statePath string, hs []holder, rs []row) {
-	var now []running
+	old := loadRunningCached(statePath)
+	list := slices.Clone(old)
+	list = slices.DeleteFunc(list, func(r running) bool {
+		_, err := os.Stat(r.Dir)
+		return os.IsNotExist(err)
+	})
 	for _, h := range hs {
 		if h.Name == controlName {
 			continue
 		}
-		r := running{Dir: filepath.Clean(h.Dir)}
+		dir, session := filepath.Clean(h.Dir), ""
 		for _, row := range rs {
 			if row.Sandbox == h.Name && row.SessionID != "" {
-				r.Session = row.SessionID
+				session = row.SessionID
 			}
 		}
-		// A session not seen this time (it is starting, or untracked) keeps
-		// the one seen before.
-		if r.Session == "" {
-			for _, old := range loadRunningCached(statePath) {
-				if old.Dir == r.Dir {
-					r.Session = old.Session
-				}
-			}
+		i := slices.IndexFunc(list, func(r running) bool { return r.Dir == dir })
+		switch {
+		case i < 0:
+			list = append(list, running{Dir: dir, Session: session})
+		case session != "": // one not seen this time (starting, untracked) keeps the last
+			list[i].Session = session
 		}
-		now = append(now, r)
 	}
-	if len(now) == 0 || slices.Equal(now, loadRunningCached(statePath)) {
-		return
+	slices.SortFunc(list, func(a, b running) int { return strings.Compare(a.Dir, b.Dir) })
+	if !slices.Equal(list, old) {
+		saveRunning(statePath, list)
 	}
-	saveRunning(statePath, now)
 }
 
 var runningCache struct {

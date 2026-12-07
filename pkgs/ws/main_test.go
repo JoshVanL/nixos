@@ -1125,6 +1125,18 @@ func TestReviewsAndResume(t *testing.T) {
 	if len(warnings(statePath, nil)) != 1 || len(stopped(statePath, hs)) != 0 {
 		t.Errorf("warnings or stopped with it running again")
 	}
+	// A resume interrupted half way: one sandbox is back, the other is not.
+	// The one still down must stay on the list.
+	two := append(hs, holder{Name: "dapr-pr-2", Dir: filepath.Join(root, "dapr-pr-2")})
+	noteRunning(statePath, two, nil)
+	noteRunning(statePath, hs, nil) // only dapr-pr-1 running now
+	if got := stopped(statePath, hs); len(got) != 1 || got[0].Dir != filepath.Join(root, "dapr-pr-2") {
+		t.Errorf("a sandbox still down fell off the resume list: %+v", got)
+	}
+	if got := loadRunning(statePath); len(got) != 2 || got[0].Session != "s1" {
+		t.Errorf("list: %+v", got)
+	}
+	forgetRunning(statePath, filepath.Join(root, "dapr-pr-2"))
 	forgetRunning(statePath, filepath.Join(root, "dapr-pr-1")) // ws kill
 	if len(stopped(statePath, nil)) != 0 {
 		t.Errorf("a killed sandbox is still listed for resume")

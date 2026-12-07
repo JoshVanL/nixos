@@ -60,17 +60,115 @@ in {
   };
 
   config = mkIf cfg.enable {
+    # Claude Code's folder (conversations, logins, settings) is kept across
+    # reboots on /keep, which is not uploaded with the backups: it holds
+    # tokens and everything said in a session.
+    #
+    # It used to be on /persist. The first activation with it here copies it
+    # across, before the links below move, so that nothing is ever missing.
+    # The copy on /persist is left for its owner to delete.
+    system.activationScripts.claudeToKeep = {
+      deps = [ "specialfs" ];
+      text = ''
+        # Done once, recorded by a marker inside the copy. Whatever is at the
+        # new place before that (an old stub) is set aside, never merged into
+        # or deleted. If the copy fails, the new place becomes a link back to
+        # the old one, so that the home directory's links (below) always lead
+        # to the data, and the copy is tried again next time.
+        if [ -d /persist/home/.claude ] && [ ! -e /keep/home/.claude/.moved-from-persist ]; then
+          echo "moving Claude Code's folder from /persist to /keep (a copy; this takes a moment)"
+          mkdir -p /keep/home
+          rm -rf /keep/home/.claude.copying
+          if [ -L /keep/home/.claude ]; then
+            rm /keep/home/.claude
+          elif [ -e /keep/home/.claude ]; then
+            mv /keep/home/.claude "/keep/home/.claude.before-move.$(date +%s)"
+          fi
+          if [ -L /keep/home/.claude.json ]; then
+            rm /keep/home/.claude.json
+          fi
+          if ${pkgs.coreutils}/bin/cp -a /persist/home/.claude /keep/home/.claude.copying \
+            && { [ ! -f /persist/home/.claude.json ] || ${pkgs.coreutils}/bin/cp -a /persist/home/.claude.json /keep/home/.claude.json; }; then
+            touch /keep/home/.claude.copying/.moved-from-persist
+            mv /keep/home/.claude.copying /keep/home/.claude
+          else
+            echo "COPY FAILED: Claude Code's folder stays on /persist" >&2
+            rm -rf /keep/home/.claude.copying /keep/home/.claude.json
+            ln -s /persist/home/.claude /keep/home/.claude
+            ln -s /persist/home/.claude.json /keep/home/.claude.json
+          fi
+        fi
+      '';
+    };
+
     systemd.tmpfiles.rules = [
-      "L+ /home/${config.me.username}/.claude.json - - - - /persist/home/.claude.json"
-      "L+ /home/${config.me.username}/.claude - - - - /persist/home/.claude"
-      "C+ /persist/home/.claude/settings.json 0600 ${config.me.username} wheel - ${claudeSettings}"
-      "C+ /persist/home/.claude/CLAUDE.md 0644 ${config.me.username} wheel - ${./CLAUDE.md}"
-      "d /persist/home/.claude/skills 0755 ${config.me.username} wheel -"
-      "L+ /persist/home/.claude/skills/ponytail - - - - ${ponytail}"
-      "L+ /persist/home/.claude/skills/no-ai-slop - - - - ${no-ai-slop}"
+      # Its owner's, as /persist/home is: Claude Code and ws replace
+      # .claude.json by writing a new file beside it.
+      "d /keep/home 0755 ${config.me.username} wheel - -"
+      "L+ /home/${config.me.username}/.claude.json - - - - /keep/home/.claude.json"
+      "L+ /home/${config.me.username}/.claude - - - - /keep/home/.claude"
+      "C+ /keep/home/.claude/settings.json 0600 ${config.me.username} wheel - ${claudeSettings}"
+      "C+ /keep/home/.claude/CLAUDE.md 0644 ${config.me.username} wheel - ${./CLAUDE.md}"
+      "d /keep/home/.claude/skills 0755 ${config.me.username} wheel -"
+      "L+ /keep/home/.claude/skills/ponytail - - - - ${ponytail}"
+      "L+ /keep/home/.claude/skills/no-ai-slop - - - - ${no-ai-slop}"
     ] ++ map (name:
-      "L+ /persist/home/.claude/skills/${name} - - - - ${./skills}/${name}"
+      "L+ /keep/home/.claude/skills/${name} - - - - ${./skills}/${name}"
     ) skillNames;
+
+    # After the move: bring across what sessions still running at the time
+    # wrote to the old place, and check that nothing is missing, before the
+    # old copy is deleted.
+    environment.systemPackages = [
+      (pkgs.writeShellApplication {
+        name = "claude-keep-check";
+        runtimeInputs = with pkgs; [ rsync coreutils findutils procps ];
+        text = ''
+          old=/persist/home/.claude new=/keep/home/.claude
+          if [ ! -e "$new/.moved-from-persist" ]; then
+            echo "Not moved yet: $new has no copy. Run nixos-rebuild switch first." >&2
+            exit 1
+          fi
+          if [ ! -d "$old" ]; then
+            echo "Nothing left at $old: already cleaned up."
+            exit 0
+          fi
+          # Only a Claude that was already running at the move can still be
+          # writing to the old place; one started since writes to the new one.
+          # Zombies and this command itself are not sessions.
+          moved=$(stat -c %Y "$new/.moved-from-persist")
+          now=$(date +%s)
+          old_sessions=$(ps -u "$(id -u)" -o pid=,stat=,etimes=,comm=,args= \
+            | awk -v age="$((now - moved))" '$2 !~ /Z/ && ($4 ~ /claude-wrapped/ || $4 == "claude") && $3 > age')
+          if [ -n "$old_sessions" ]; then
+            echo "These Claude sessions were running before the move and may still write to the old place:" >&2
+            echo "$old_sessions" | cut -c1-110 >&2
+            echo "Stop them (ws stop for sandboxes, exit the others), then run this again." >&2
+            exit 1
+          fi
+          echo "Bringing across what was written to $old since the move..."
+          # Only files that are newer there; nothing is deleted on either side.
+          rsync -a --update --itemize-changes "$old/" "$new/" | grep -v '/$' | head -50 || true
+          echo "Checking every conversation..."
+          bad=0 n=0
+          while IFS= read -r -d "" f; do
+            n=$((n + 1))
+            g="$new/''${f#"$old"/}"
+            if [ ! -f "$g" ] || [ "$(stat -c %s "$g")" -lt "$(stat -c %s "$f")" ]; then
+              echo "MISSING OR SHORTER: $g"
+              bad=$((bad + 1))
+            fi
+          done < <(find "$old/projects" "$old/accounts" -type f -print0 2>/dev/null)
+          if [ "$bad" -gt 0 ]; then
+            echo "NOT OK: $bad of $n files are missing or shorter in $new. Delete nothing." >&2
+            exit 1
+          fi
+          echo "OK: all $n conversation and login files are in $new, each at least as long."
+          echo "When you are sure, the old copy can go:"
+          echo "  sudo rm -rf /persist/home/.claude /persist/home/.claude.json"
+        '';
+      })
+    ];
 
     me.nixpkgs.allowedUnfree = [ "claude-code" ];
 

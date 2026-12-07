@@ -678,6 +678,40 @@ you now after 7.`,
 	}
 	cmd.AddCommand(
 		&cobra.Command{
+			Use:   "stop",
+			Short: "Stop every sandbox, to start them all again later with ws resume",
+			Long: `Stop every sandbox, and the control session. Unlike ws kill, they stay on
+the list ws resume works from: ws resume starts them all again with their
+conversations resumed. For before a reboot, or maintenance on Claude Code's
+own files.
+
+Sessions are stopped where they stand: one in the middle of a turn loses
+that turn, so let busy ones finish first (ws shows them under WORKING).`,
+			Args:              cobra.NoArgs,
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE: func(*cobra.Command, []string) error {
+				hs := holders(root)
+				if len(hs) == 0 {
+					fmt.Println("No sandbox is running.")
+					return nil
+				}
+				// Recorded first: the watcher may not have seen the newest.
+				c, _ := loadGitHub()
+				if rs, err := w.fast(time.Now(), loadProjects(root), c); err == nil {
+					noteRunning(statePath, hs, rs)
+				}
+				for _, h := range hs {
+					if err := tmux("kill-session", "-t", "="+h.Name).Run(); err != nil {
+						fmt.Printf("%-40s FAILED to stop: %s\n", h.Name, err)
+						continue
+					}
+					fmt.Printf("%-40s stopped\n", h.Name)
+				}
+				fmt.Println("\nStart them again, conversations resumed: ws resume")
+				return nil
+			},
+		},
+		&cobra.Command{
 			Use:   "cd <name>",
 			Short: "Go to a workspace's directory on the host, or to a pull request's clone",
 			Long: `Change to the directory of a workspace, sandbox or project, on the host and

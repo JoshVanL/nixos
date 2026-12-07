@@ -32,7 +32,8 @@
       "Bash(ws next *)",
       "Bash(ws project new *)",
       "Bash(ws resume)",
-      "Bash(ws resume *)"
+      "Bash(ws resume *)",
+      "Bash(ws stop)"
     ],
     "deny": [
       "Edit(~/sandbox/workspace/**)",
