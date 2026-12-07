@@ -185,6 +185,9 @@ func keyAction(key string, r row) action {
 		pr = r.ReviewOf
 	}
 	outside := fmt.Sprintf("%s runs in a plain terminal, outside ws: go to its window", r.Name())
+	if r.Kind == "reminder" {
+		outside = "a reminder: d when it is done, z to be reminded again in an hour"
+	}
 	switch key {
 	case "enter":
 		if name == "" {
@@ -213,7 +216,7 @@ func keyAction(key string, r row) action {
 		return action{run: []string{"project", r.Project}}
 	case "d":
 		k := r.Name()
-		if r.Kind != "github" {
+		if r.Kind != "github" && r.Kind != "reminder" {
 			k = r.Workspace
 		}
 		return action{quiet: []string{"done", k}, note: "done: " + k + " (u to undo)"}

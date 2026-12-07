@@ -18,7 +18,8 @@ type watcher struct {
 	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
 	warned map[string]bool   // account limits already warned about, by limit and reset
 
-	toldStopped bool // the popup about stopped sandboxes was shown
+	toldStopped bool            // the popup about stopped sandboxes was shown
+	reminded    map[string]bool // reminders already announced, by name and due time
 }
 
 // usageNotes warns once per limit and reset when the live account passes
@@ -128,6 +129,8 @@ func popup(note string) (urgency, title, body string) {
 	case strings.HasPrefix(note, "Going cold: "):
 		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "Going cold: "), " ")
 		return "critical", name, "still waiting: " + rest
+	case strings.HasPrefix(note, "Reminder: "):
+		return "critical", "Reminder", strings.TrimPrefix(note, "Reminder: ")
 	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped"):
 		what, cmd, _ := strings.Cut(note, "; ")
 		if cmd == "" {
@@ -263,6 +266,15 @@ func watch(w world, home string) {
 			}
 		}
 
+		for _, r := range rs {
+			if key := fmt.Sprintf("%s %d", r.Reminder, r.Since.UnixMilli()); r.Kind == "reminder" && r.Level == act && !wt.reminded[key] {
+				if wt.reminded == nil {
+					wt.reminded = map[string]bool{}
+				}
+				wt.reminded[key] = true
+				notes = append(notes, "Reminder: "+r.Move)
+			}
+		}
 		notes = append(notes, wt.step(sessions, focusedWorkspace())...)
 		for _, note := range append(notes, wt.cold(rs, now)...) {
 			// Best effort: a missing notification daemon must not stop the bar.

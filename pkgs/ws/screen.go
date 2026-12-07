@@ -74,6 +74,11 @@ func levelOf(r row, now time.Time) string {
 		return turn
 	case "finished", "untracked":
 		return turn
+	case "reminder":
+		if waited >= 0 { // due
+			return act
+		}
+		return quiet
 	}
 	return quiet
 }
@@ -412,6 +417,9 @@ func tag(r row, kids []row) []seg {
 		}
 		return out
 	}
+	if r.Kind == "reminder" {
+		return []seg{{"reminder", red}}
+	}
 	if r.ReviewOf != "" {
 		out = append(out, seg{"review of " + r.ReviewOf, dim})
 	}
@@ -520,6 +528,9 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 		nameW = max(nameW, len([]rune(rs[i].Name())))
 		tagW = max(tagW, len([]rune(plain(tag(rs[i], kidsOf(rs, rs[i]))))))
 		ageW = max(ageW, len(ago(s.now.Sub(rs[i].since()))))
+		if rs[i].Kind == "reminder" && rs[i].since().After(s.now) {
+			ageW = max(ageW, 6)
+		}
 	}
 	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
 		// The name is what the row is; the tag gives way first, to a point.
@@ -543,6 +554,9 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 			segs := tag(r, kidsOf(rs, r))
 			whole := short(plain(segs), tagW)
 			age := ago(s.now.Sub(r.since()))
+			if until := r.since().Sub(s.now); r.Kind == "reminder" && until > 0 {
+				age = "in " + ago(until+time.Hour) // not yet due
+			}
 			if s.selected && i == s.sel {
 				text := "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
 				put(i, reverse+bold+text+pad(text, s.width)+reset)

@@ -1403,3 +1403,56 @@ func TestReviewOf(t *testing.T) {
 		t.Errorf("v: %+v", a)
 	}
 }
+
+func TestReminders(t *testing.T) {
+	now := time.Date(2026, 12, 7, 14, 0, 0, 0, time.Local)
+	for in, want := range map[string]string{
+		"3d x":               "10/12/2026 14:00",
+		"2w x":               "21/12/2026 14:00",
+		"90m x":              "07/12/2026 15:30",
+		"10/12/2026 x":       "10/12/2026 09:00",
+		"10/12/2026 17:15 x": "10/12/2026 17:15",
+	} {
+		due, rest, err := remindTime(strings.Fields(in), now)
+		if err != nil || due.Format("02/01/2006 15:04") != want || strings.Join(rest, " ") != "x" {
+			t.Errorf("%q: got %v %v %v, want %s", in, due, rest, err, want)
+		}
+	}
+	if _, _, err := remindTime([]string{"soon", "x"}, now); err == nil {
+		t.Errorf("an unreadable time was accepted")
+	}
+
+	taken := map[string]bool{}
+	for text, want := range map[string]string{
+		"delete the old Claude folder: sudo rm -rf /persist/home/.claude": "delete-old-claude-folder",
+		"Renew the certificate for thistle.":                              "renew-certificate-thistle",
+		"!!!":                                                             "reminder",
+	} {
+		if got := reminderName(text, func(n string) bool { return taken[n] }); got != want {
+			t.Errorf("name of %q = %q, want %q", text, got, want)
+		}
+	}
+	// A second one saying nearly the same takes another word, not a number.
+	taken["call-bob-about-release"] = true
+	if got := reminderName("call Bob about the release notes", func(n string) bool { return taken[n] }); got != "call-bob-about-release-notes" {
+		t.Errorf("second name: %q", got)
+	}
+
+	st := state{Reminders: map[string]reminder{
+		"r1": {Due: now.Add(-time.Hour).UnixMilli(), Text: "delete the old folder"},
+		"r2": {Due: now.Add(72 * time.Hour).UnixMilli(), Text: "later"},
+	}}
+	rs := rows(t.TempDir(), nil, nil, nil, nil, ghCache{}, st, now)
+	if len(rs) != 2 || rs[0].Name() != "r1" || rs[0].Level != act || rs[1].Name() != "r2" || rs[1].Level != quiet {
+		t.Fatalf("rows: %+v", rs)
+	}
+	if got := tag(rs[0], nil); len(got) != 1 || got[0].text != "reminder" || got[0].colour != red {
+		t.Errorf("tag: %+v", got)
+	}
+	if a := keyAction("d", rs[0]); strings.Join(a.quiet, " ") != "done r1" {
+		t.Errorf("d: %+v", a)
+	}
+	if u, title, body := popup("Reminder: delete the old folder"); u != "critical" || title != "Reminder" || body != "delete the old folder" {
+		t.Errorf("popup: %s %s %s", u, title, body)
+	}
+}

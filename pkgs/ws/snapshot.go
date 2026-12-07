@@ -54,6 +54,10 @@ func (w world) latest(now time.Time) (snapshot, bool) {
 	}
 	rs := s.Rows[:0]
 	for _, r := range s.Rows {
+		// A reminder marked done since the snapshot is gone.
+		if _, ok := st.Reminders[r.Reminder]; r.Kind == "reminder" && !ok {
+			continue
+		}
 		switch at, parked := st.Parked[parkedKey(r)]; {
 		case parked && r.Kind == "workspace":
 			continue

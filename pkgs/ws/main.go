@@ -201,7 +201,15 @@ activity.`,
 			keys := make([]string, len(args))
 			var jobs []job
 			loaded := false
+			st0, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
 			for i, name := range args {
+				if _, ok := st0.Reminders[name]; ok { // a reminder: done means gone
+					keys[i] = name
+					continue
+				}
 				if pr, ok := prKey(name); ok {
 					keys[i] = pr
 					continue
@@ -224,6 +232,10 @@ activity.`,
 			}
 			now := time.Now().UnixMilli()
 			for _, k := range keys {
+				if _, ok := st.Reminders[k]; ok {
+					delete(st.Reminders, k)
+					continue
+				}
 				st.Parked[k] = now
 			}
 			return st.save(statePath)
@@ -677,6 +689,11 @@ you now after 7.`,
 		return prNames(nil), cobra.ShellCompDirectiveNoFileComp
 	}
 	cmd.AddCommand(
+		func() *cobra.Command {
+			c := remindCmd(statePath)
+			c.Flags().StringP("name", "n", "", "the reminder's name, instead of one made from its first words")
+			return c
+		}(),
 		&cobra.Command{
 			Use:   "stop",
 			Short: "Stop every sandbox, to start them all again later with ws resume",
@@ -1055,6 +1072,129 @@ func pathOf(w world, name string) (string, error) {
 	return dir, nil
 }
 
+// remindCmd is `ws remind`.
+func remindCmd(statePath string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "remind <when> <what>",
+		Short: "Be reminded of something later: it shows under NEEDS YOU NOW, with a popup, until done",
+		Long: `Set a reminder. When it is due it appears under NEEDS YOU NOW, with a desktop
+notification, and stays there until you mark it done (d in the list, or
+ws done <its name>). Until then it is a quiet row (ws -a).
+
+When is a time from now (30m, 4h, 3d, 2w) or a day (10/12/2026, or
+10/12/2026 09:30). Without arguments, the reminders are listed.
+
+A reminder is named after its first words (delete-old-claude-folder), which
+is what ws done takes; --name picks another.`,
+		Example: `  ws remind 3d 'delete the old Claude folder: sudo rm -rf /persist/home/.claude'
+  ws remind 10/12/2026 renew the certificate
+  ws remind`,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, args []string) error {
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			now := time.Now()
+			if len(args) == 0 {
+				if len(st.Reminders) == 0 {
+					fmt.Println("No reminders. Set one: ws remind 3d 'what to do'")
+					return nil
+				}
+				for _, id := range slices.Sorted(maps.Keys(st.Reminders)) {
+					r := st.Reminders[id]
+					when := "due " + agoText(now.Sub(time.UnixMilli(r.Due)))
+					if d := time.UnixMilli(r.Due).Sub(now); d > 0 {
+						when = "in " + ago(d) + " (" + time.UnixMilli(r.Due).Format("Mon 02/01/2006 15:04") + ")"
+					}
+					fmt.Printf("%-28s %-34s %s\n", id, when, r.Text)
+				}
+				fmt.Println("\nRemove one: ws done <name>")
+				return nil
+			}
+			if len(args) < 2 {
+				return fmt.Errorf("say when and what, for example: ws remind 3d 'what to do'")
+			}
+			due, rest, err := remindTime(args, now)
+			if err != nil {
+				return err
+			}
+			id, _ := c.Flags().GetString("name")
+			if id == "" {
+				id = reminderName(strings.Join(rest, " "), func(n string) bool { _, ok := st.Reminders[n]; return ok })
+			} else if _, taken := st.Reminders[id]; taken || !regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(id) {
+				return fmt.Errorf("the name %q is taken, or is not lower case letters, digits and dashes", id)
+			}
+			if st.Reminders == nil {
+				st.Reminders = map[string]reminder{}
+			}
+			st.Reminders[id] = reminder{Due: due.UnixMilli(), Text: strings.Join(rest, " ")}
+			if err := st.save(statePath); err != nil {
+				return err
+			}
+			fmt.Printf("%s: on %s ws will remind you: %s\n", id, due.Format("Mon 02/01/2006 at 15:04"), strings.Join(rest, " "))
+			return nil
+		},
+	}
+}
+
+// reminderName names a reminder after what it says: its first few words
+// that carry meaning, as the list shows it and `ws done` takes it.
+func reminderName(text string, taken func(string) bool) string {
+	skip := map[string]bool{"the": true, "a": true, "an": true, "to": true, "of": true, "and": true, "for": true, "my": true,
+		"in": true, "on": true, "it": true, "is": true, "that": true, "this": true, "now": true, "with": true, "sudo": true}
+	// Up to the first punctuation that ends the thought: what follows is
+	// usually detail, such as the command to run.
+	if i := strings.IndexAny(text, ":;(."); i > 8 {
+		text = text[:i]
+	}
+	var words []string
+	for _, w := range regexp.MustCompile(`[a-z0-9]+`).FindAllString(strings.ToLower(text), -1) {
+		if !skip[w] {
+			words = append(words, w)
+		}
+	}
+	if len(words) == 0 {
+		words = []string{"reminder"}
+	}
+	// As few words as tell it apart from the others, from four up.
+	for n := min(4, len(words)); n <= len(words); n++ {
+		if name := strings.Join(words[:n], "-"); !taken(name) {
+			return name
+		}
+	}
+	for i := 2; ; i++ {
+		if name := fmt.Sprintf("%s-%d", strings.Join(words, "-"), i); !taken(name) {
+			return name
+		}
+	}
+}
+
+// remindTime reads when a reminder is due from the start of args, and
+// returns what is left: a time from now (30m, 4h, 3d, 2w), or a day as
+// DD/MM/YYYY with an optional HH:MM after it (09:00 otherwise).
+func remindTime(args []string, now time.Time) (time.Time, []string, error) {
+	if m := regexp.MustCompile(`^(\d+)([dw])$`).FindStringSubmatch(args[0]); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		if m[2] == "w" {
+			n *= 7
+		}
+		return now.AddDate(0, 0, n), args[1:], nil
+	}
+	if d, err := time.ParseDuration(args[0]); err == nil && d > 0 {
+		return now.Add(d), args[1:], nil
+	}
+	if len(args) > 2 {
+		if t, err := time.ParseInLocation("02/01/2006 15:04", args[0]+" "+args[1], now.Location()); err == nil {
+			return t, args[2:], nil
+		}
+	}
+	if t, err := time.ParseInLocation("02/01/2006", args[0], now.Location()); err == nil {
+		return t.Add(9 * time.Hour), args[1:], nil
+	}
+	return time.Time{}, nil, fmt.Errorf("when %q is not a time from now (30m, 4h, 3d, 2w) or a day (10/12/2026)", args[0])
+}
+
 // duplicates warns about workspaces with more than one sandbox, which ws no
 // longer creates but may still be running from before.
 func duplicates(hs []holder) []string {
@@ -1249,8 +1389,15 @@ func blockedJobs() []job {
 // marked done, and Snoozed a row name to when its snooze ends, both in unix
 // milliseconds.
 type state struct {
-	Parked  map[string]int64 `json:"parked"`
-	Snoozed map[string]int64 `json:"snoozed"`
+	Parked    map[string]int64    `json:"parked"`
+	Snoozed   map[string]int64    `json:"snoozed"`
+	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
+}
+
+// reminder is something the user asked to be told about later.
+type reminder struct {
+	Due  int64  `json:"due"` // Unix milliseconds
+	Text string `json:"text"`
 }
 
 func loadState(path string) (state, error) {
@@ -1344,6 +1491,7 @@ type row struct {
 	Project, Parent, Goal, Wave  string
 	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
 	Lead                         bool      // the row the project's GitHub rows follow
+	Reminder                     string    // a reminder's row: its name
 	ReviewOf                     string    // a review workspace's row: the pull request it reviews
 	LastText                     string    // a session: what Claude last said, for the preview
 	Stage                        string    // a pull request reviewed in its own workspace: how far that is
@@ -1372,6 +1520,8 @@ func (r row) since() time.Time {
 // request, or the workspace.
 func (r row) Name() string {
 	switch {
+	case r.Kind == "reminder":
+		return r.Reminder
 	case r.Sandbox != "":
 		return r.Sandbox
 	case r.PR != "":
@@ -1505,6 +1655,11 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			})
 		}
 		out = append(out, r)
+	}
+
+	// A reminder is quiet until it is due, then needs the user until done.
+	for id, rem := range st.Reminders {
+		out = append(out, row{Kind: "reminder", State: "reminder", Reminder: id, Move: rem.Text, Since: time.UnixMilli(rem.Due)})
 	}
 
 	entries, _ := os.ReadDir(root)

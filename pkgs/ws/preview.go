@@ -59,6 +59,8 @@ func previewKeys(r row) string {
 	switch {
 	case r.Kind == "github":
 		return "enter open its session   v view   f diff   b browser   P post   t terminal   d done   z snooze"
+	case r.Kind == "reminder":
+		return "d done (removes it)   z remind me again in an hour"
 	case target(r) == "":
 		return "this session runs in a plain terminal, outside ws"
 	case r.ReviewOf != "":
@@ -129,6 +131,19 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 			field("Snoozed", "until "+r.SnoozedUntil.Local().Format("15:04"))
 		}
 	} else {
+		if r.Kind == "reminder" {
+			add(s.paint(bold, "Reminder: "+r.Name()))
+			add("")
+			for _, l := range wrap(r.Move, width) {
+				add(l)
+			}
+			add("", s.paint(dim, "due "+r.Since.Local().Format("Mon 02/01/2006 15:04")))
+			keys := s.paint(dim, short(previewKeys(r), width))
+			for len(out) < height-1 {
+				out = append(out, "")
+			}
+			return append(out[:max(0, height-1)], keys)
+		}
 		add(s.paint(bold, r.Name()))
 		if r.Goal != "" {
 			head(r.Goal, bold)
