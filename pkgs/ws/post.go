@@ -39,6 +39,8 @@ type draft struct {
 
 var draftLink = regexp.MustCompile(`^\s*(?:[-*]\s+|#+\s+)?<?https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:#(discussion_r|issuecomment-)(\d+))?>?\s*(?:\((.*)\))?\s*:?\s*$`)
 
+var draftLabel = regexp.MustCompile(`(?i)^\**(reply|response|comment)\**:\**$`)
+
 // parseDrafts reads the drafts in one file.
 func parseDrafts(file, text string) []draft {
 	var out []draft
@@ -48,6 +50,10 @@ func parseDrafts(file, text string) []draft {
 	flush := func() {
 		if cur != nil {
 			cur.Body = strings.TrimSpace(strings.Join(body, "\n"))
+			// A label a session put above the text is not part of the reply.
+			if first, rest, ok := strings.Cut(cur.Body, "\n"); ok && draftLabel.MatchString(strings.TrimSpace(first)) {
+				cur.Body = strings.TrimSpace(rest)
+			}
 			if cur.Body != "" {
 				out = append(out, *cur)
 			}
@@ -85,22 +91,36 @@ func parseDrafts(file, text string) []draft {
 	return out
 }
 
-// findDrafts reads the drafts for a pull request from the Markdown files at
-// the top of a workspace.
+// findDrafts reads the drafts for a pull request from the Markdown files of
+// a workspace: at its top and in the folders a session made beside the
+// clones (replies/, a project's pr/replies/), but not inside a clone.
 func findDrafts(dir, pr string) []draft {
 	var out []draft
-	files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			continue
+			return nil
 		}
-		for _, d := range parseDrafts(f, string(b)) {
+		if d.IsDir() {
+			depth := strings.Count(strings.TrimPrefix(path, dir), string(filepath.Separator))
+			if _, err := os.Stat(filepath.Join(path, ".git")); path != dir && (err == nil || strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules" || depth > 4) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".md") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		for _, d := range parseDrafts(path, string(b)) {
 			if strings.EqualFold(d.PR, pr) {
 				out = append(out, d)
 			}
 		}
-	}
+		return nil
+	})
 	return out
 }
 

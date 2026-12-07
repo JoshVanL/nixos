@@ -505,7 +505,7 @@ drafts only; nothing is posted. Options after "--" are passed to claude.`,
 			if !ok || len(args) != 1 {
 				return fmt.Errorf("not a pull request: %s (use owner/repo#number or its URL)", strings.Join(args, " "))
 			}
-			name, err := prep(root, pr, claudeArgs)
+			name, _, err := prep(root, pr, claudeArgs)
 			if err == nil {
 				fmt.Printf("`ws open %s` to see it\n", name)
 			}
@@ -916,8 +916,9 @@ the skill that fits:
 The session is the one in the pull request's workspace: its project's, or its
 own review workspace. With none running, this starts one on the pull request
 (as ws prep does); run it again once that has finished. Nothing is posted.`,
-				Example: `  ws review dapr/dapr#9123`,
-				Args:    cobra.ExactArgs(1),
+				Example:           `  ws review dapr/dapr#9123`,
+				Args:              cobra.ExactArgs(1),
+				ValidArgsFunction: onePR,
 			}
 			c.RunE = func(_ *cobra.Command, args []string) error {
 				pr, ok := prKey(args[0])
@@ -926,25 +927,56 @@ own review workspace. With none running, this starts one on the pull request
 				}
 				m := prRE.FindStringSubmatch(pr)
 				url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
-				gh, _ := loadGitHub()
-				text, what := "/draft-pr-review", "stage its review; ws post "+pr+" creates it as a draft once it is ready"
-				if slices.ContainsFunc(gh.Mine, func(p myPR) bool { return strings.EqualFold(p.PR, pr) }) {
+				// As the fetched lists spell it: workspaces are named from it.
+				c, _ := loadGitHub()
+				for _, p := range c.Mine {
+					if strings.EqualFold(p.PR, pr) {
+						pr = p.PR
+					}
+				}
+				for _, it := range c.Items {
+					if strings.EqualFold(it.PR, pr) {
+						pr = it.PR
+					}
+				}
+				m = prRE.FindStringSubmatch(pr)
+				own, err := ownPR(pr)
+				if err != nil {
+					return err
+				}
+				// The pull request is named: the session may hold several.
+				text, what := "/draft-pr-review "+url, "stage its review; ws post "+pr+" creates it as a draft once it is ready"
+				if own {
 					// One message: a slash command would run only the first skill.
 					text = "On " + url + ": first use the review-pr skill to go through the review comments (make the changes locally and draft the replies), then use the check-pr skill to check its CI and fix what fails locally. Post and push nothing."
 					what = "go through its review comments and check its CI; ws post " + pr + " posts the replies it drafts"
 				}
+				// Its session: in the workspace it belongs to (a project's),
+				// else in its own review workspace, where prep puts one.
 				var h holder
 				running := false
 				if dir, err := pathOf(w, pr); err == nil {
 					h, running = holderIn(root, dir)
 				}
 				if !running {
-					name, err := prep(root, pr, nil)
+					h, running = holderIn(root, filepath.Join(root, m[2]+"-pr-"+m[3]))
+				}
+				if !running {
+					name, did, err := prep(root, pr, nil)
 					if err != nil {
 						return err
 					}
-					fmt.Printf("started %s on %s; ask again when it has finished\n", name, pr)
-					return nil
+					switch did {
+					case "started": // on the skill that fits it: nothing to send yet
+						fmt.Printf("started %s on %s; R again once it has finished, for the next round\n", name, pr)
+						return nil
+					case "resumed": // at its prompt in a moment, not yet now
+						fmt.Printf("started %s with its earlier conversation; R again in a moment to hand it the work\n", name)
+						return nil
+					}
+					if h, err = findHolder(root, name); err != nil {
+						return err
+					}
 				}
 				if err := send(root, sessionsDir, home, h.Name, text); err != nil {
 					return err
@@ -1164,7 +1196,7 @@ func openName(w world, name string) error {
 			return attach(h)
 		}
 	}
-	started, err := prep(w.root, pr, nil)
+	started, _, err := prep(w.root, pr, nil)
 	if err != nil {
 		return err
 	}

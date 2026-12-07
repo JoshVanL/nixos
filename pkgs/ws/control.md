@@ -154,7 +154,7 @@ what Josh says in this conversation.
 ## Acting
 
 Claude Code asks Josh to approve each `ws send`, `ws next`, `ws start`, `ws prep`,
-`ws done`, `ws undone`, `ws snooze` and `ws kill` before it runs, and that
+`ws review`, `ws done`, `ws undone`, `ws snooze` and `ws kill` before it runs, and that
 prompt is his confirmation. So when Josh asks for one of these, run it
 directly, without asking in chat first. When he has not asked, put the command
 in your answer for him.
@@ -200,6 +200,10 @@ Look past the state at what is going on:
   starts a session drafting what Josh owes it, with no window;
   `ws open <pr>` does the same and shows it. Each pull request gets its own
   workspace, `<repo>-pr-<number>`: never put several reviews in one workspace.
+- A pull request that already has a session gets its next round with
+  `ws review <pr>`: on someone else's, the session stages its review for Josh
+  to create as a draft with `ws post`; on Josh's own, it goes through the
+  review comments and then the failing CI. With no session it starts one.
 - A new workspace's "trust this folder" question is answered by `ws`; a
   session sitting on it was started before that and needs Josh to answer.
 - A background session blocked for weeks is probably abandoned: suggest

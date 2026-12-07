@@ -1945,3 +1945,104 @@ func TestReviewKey(t *testing.T) {
 		t.Errorf("plain session row: %+v", a)
 	}
 }
+
+// While the filter is being typed the arrows already move in its results.
+func TestUIFilterArrows(t *testing.T) {
+	now := time.Now()
+	m := ui{width: 100, height: 30, now: now, loaded: true, rs: []row{
+		{Kind: "github", Level: turn, State: "review", PR: "o/aa#1", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/bb#2", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/aa#3", Since: now},
+	}}
+	m.render()
+	for _, k := range []string{"/", "a", "a", "down"} {
+		next, _ := m.key(k)
+		m = next.(ui)
+	}
+	if r, _ := m.selected(); r.PR != "o/aa#3" || !m.filtering || m.filter != "aa" {
+		t.Fatalf("selected %s, filtering %v, filter %q", r.PR, m.filtering, m.filter)
+	}
+	// Enter keeps the filter and gives the keys back to the rows.
+	next, cmd := m.key("enter")
+	if m = next.(ui); cmd != nil || m.filtering || m.filter != "aa" {
+		t.Fatalf("enter: cmd %v, filtering %v, filter %q", cmd != nil, m.filtering, m.filter)
+	}
+}
+
+// Replies a session wrote in a folder beside the clones are found, a clone's
+// own Markdown is not, and a "Reply:" label is not posted with the text.
+func TestFindDraftsBelowTheTop(t *testing.T) {
+	ws := t.TempDir()
+	for _, d := range []string{"pq/pr/replies", "clone/.git", "clone/docs"} {
+		if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := "## 1. First\n\nhttps://github.com/o/r/pull/7#discussion_r11\n\nReply:\n\nFair, fixed.\n\n## 2. Second\n\nhttps://github.com/o/r/pull/7#discussion_r12\n\n**Reply:**\nAgreed.\n"
+	if err := os.WriteFile(filepath.Join(ws, "pq/pr/replies/r-7.md"), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "clone/docs/x.md"), []byte("https://github.com/o/r/pull/7\nnot a draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ds := findDrafts(ws, "o/r#7")
+	if len(ds) != 2 || ds[0].Body != "Fair, fixed." || ds[0].Thread != 11 || ds[1].Body != "Agreed." {
+		t.Fatalf("drafts: %+v", ds)
+	}
+}
+
+// A project's session takes the pull request keys for its current wave's
+// pull request, when there is exactly one.
+func TestWavePR(t *testing.T) {
+	views := []projectView{{Name: "p", Current: 2, Waves: []waveView{
+		{Done: true, Pulls: []myPR{{PR: "o/r#1"}}},
+		{Pulls: []myPR{{PR: "o/r#2"}}},
+		{Pulls: []myPR{{PR: "o/r#3"}, {PR: "o/r#4"}}},
+	}}}
+	if got := wavePR(views, "p"); got != "o/r#2" {
+		t.Errorf("current wave: %q", got)
+	}
+	views[0].Current = 3
+	if got := wavePR(views, "p"); got != "" {
+		t.Errorf("a wave with two pull requests: %q", got)
+	}
+	if got := wavePR(views, "other"); got != "" {
+		t.Errorf("no such project: %q", got)
+	}
+}
+
+// The filter takes several words, each found anywhere in a row's text or
+// loosely in its name.
+func TestFilterMatches(t *testing.T) {
+	name, text := "wf-priority-fairness-review", "idle Three things for Cassie to fix"
+	for filter, want := range map[string]bool{
+		"":             true,
+		"wfprio":       true, // letters in order in the name
+		"WFPRIO":       true,
+		"cassie":       true, // a word of the text
+		"cassie wfrev": true, // every word, each its own way
+		"cassie nope":  false,
+		"tcf":          false, // loose matching is for names, not sentences
+		"wfx":          false,
+	} {
+		if got := matches(filter, text, name); got != want {
+			t.Errorf("matches(%q) = %v, want %v", filter, got, want)
+		}
+	}
+}
+
+// The projects tab filters on more than the name.
+func TestUIProjectsFilter(t *testing.T) {
+	now := time.Now()
+	m := ui{width: 100, height: 30, now: now, loaded: true, view: "projects",
+		views: []projectView{{Name: "alpha", Goal: "post quantum crypto"}, {Name: "beta-thing"}},
+		rs:    []row{{Kind: "session", SessionID: "b", Level: turn, State: "idle", Workspace: "beta-thing", Project: "beta-thing", Move: "asked about Kafka", Since: now}},
+	}
+	for filter, want := range map[string]string{"quantum": "alpha", "kafka": "beta-thing", "btng": "beta-thing", "idle": "beta-thing"} {
+		m.filter = filter
+		m.render()
+		if len(m.shown) != 1 || m.shown[0].Name() != want {
+			t.Errorf("filter %q shows %+v, want %s", filter, m.shown, want)
+		}
+	}
+}

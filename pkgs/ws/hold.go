@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -88,11 +89,6 @@ func findHolder(root, name string) (holder, error) {
 		if h.Name == name {
 			return h, nil
 		}
-	}
-	// A pull request stands for the sandbox of its review workspace.
-	if pr, ok := prKey(name); ok {
-		m := prRE.FindStringSubmatch(pr)
-		name = m[2] + "-pr-" + m[3]
 	}
 	var in []holder
 	for _, h := range hs {
@@ -586,14 +582,33 @@ func vimMode(home string) bool {
 
 // prep checks a pull request out in its workspace with cdpr, then starts a
 // held sandbox there running the skill that drafts what the user owes it. It
-// returns the sandbox's name, or that of the one already running there.
-func prep(root, pr string, claudeArgs []string) (string, error) {
+// returns the sandbox's name and what it did: "started" it on the skill,
+// "resumed" its earlier conversation (which waits at its prompt), or found
+// one "running" there already.
+// ownPR reports whether the user wrote a pull request: from the fetched
+// list of their own, else by asking GitHub, since that list is empty until
+// the first fetch and holds only the recent ones.
+func ownPR(pr string) (bool, error) {
+	if c, ok := loadGitHub(); ok && slices.ContainsFunc(c.Mine, func(p myPR) bool { return strings.EqualFold(p.PR, pr) }) {
+		return true, nil
+	}
+	m := prRE.FindStringSubmatch(pr)
+	url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
+	out, err := exec.Command("gh", "pr", "view", url, "--json", "author", "--jq", ".author.login").Output()
+	if err != nil {
+		return false, fmt.Errorf("gh pr view %s: %w", url, err)
+	}
+	me, _ := exec.Command("gh", "api", "user", "--jq", ".login").Output()
+	return strings.EqualFold(strings.TrimSpace(string(out)), strings.TrimSpace(string(me))), nil
+}
+
+func prep(root, pr string, claudeArgs []string) (name, did string, err error) {
 	m := prRE.FindStringSubmatch(pr)
 	url := fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
 	// cdpr checks the pull request out again, under whoever works there.
 	if h, ok := holderIn(root, filepath.Join(root, m[2]+"-pr-"+m[3])); ok {
 		fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
-		return h.Name, nil
+		return h.Name, "running", nil
 	}
 
 	skill := ""
@@ -606,39 +621,38 @@ func prep(root, pr string, claudeArgs []string) (string, error) {
 		}
 	}
 	if skill == "" { // not in the inbox: the user's own pull request or not
-		out, err := exec.Command("gh", "pr", "view", url, "--json", "author", "--jq", ".author.login").Output()
+		own, err := ownPR(pr)
 		if err != nil {
-			return "", fmt.Errorf("gh pr view %s: %w", url, err)
+			return "", "", err
 		}
-		me, _ := exec.Command("gh", "api", "user", "--jq", ".login").Output()
 		skill = "actionable-pr-review"
-		if strings.EqualFold(strings.TrimSpace(string(out)), strings.TrimSpace(string(me))) {
+		if own {
 			skill = "review-pr"
 		}
 	}
 
 	f, err := os.CreateTemp("", "ws-prep-")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	f.Close()
 	defer os.Remove(f.Name())
 	cdpr := exec.Command("__cdpr", "--cwd-file", f.Name(), url)
 	cdpr.Stdout, cdpr.Stderr = os.Stderr, os.Stderr
 	if err := cdpr.Run(); err != nil {
-		return "", fmt.Errorf("cdpr: %w", err)
+		return "", "", fmt.Errorf("cdpr: %w", err)
 	}
 	b, err := os.ReadFile(f.Name())
 	if err != nil || len(b) == 0 {
-		return "", fmt.Errorf("cdpr did not say where it checked out %s", pr)
+		return "", "", fmt.Errorf("cdpr did not say where it checked out %s", pr)
 	}
 	ws := workspaceOf(root, strings.TrimSpace(string(b)))
 	if ws == "" {
-		return "", fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
+		return "", "", fmt.Errorf("cdpr checked out %s outside the workspaces", pr)
 	}
 	if h, ok := holderIn(root, filepath.Join(root, ws)); ok {
 		fmt.Fprintf(os.Stderr, "%s already has a sandbox running: %s\n", pr, h.Name)
-		return h.Name, nil
+		return h.Name, "running", nil
 	}
 
 	// Work already done on it is carried on, not started over.
@@ -646,10 +660,10 @@ func prep(root, pr string, claudeArgs []string) (string, error) {
 	if cmd := resumeCommand(filepath.Join(home, ".claude", "projects"), filepath.Join(root, ws), ""); cmd != "" && len(claudeArgs) == 0 {
 		name, err := start(root, filepath.Join(root, ws), cmd)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		fmt.Fprintf(os.Stderr, "started %s on %s, resuming its earlier conversation\n", name, pr)
-		return name, nil
+		return name, "resumed", nil
 	}
 
 	words := []string{"claude"}
@@ -657,10 +671,10 @@ func prep(root, pr string, claudeArgs []string) (string, error) {
 		words = append(words, shellQuote(a))
 	}
 	words = append(words, "--", shellQuote("/"+skill+" "+url))
-	name, err := start(root, filepath.Join(root, ws), strings.Join(words, " "))
+	name, err = start(root, filepath.Join(root, ws), strings.Join(words, " "))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fmt.Fprintf(os.Stderr, "started %s on %s with /%s\n", name, pr, skill)
-	return name, nil
+	return name, "started", nil
 }

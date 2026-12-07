@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,7 +48,8 @@ type ui struct {
 	shown      []row
 	noPreview  bool // the preview pane is hidden
 	refreshing bool
-	loading    bool // a load is under way; the next tick waits for it
+	reviewing  map[string]bool // pull requests with a `ws review` under way
+	loading    bool            // a load is under way; the next tick waits for it
 	loaded     bool
 }
 
@@ -59,11 +61,15 @@ type (
 		warn  []string
 		now   time.Time
 	}
-	acctMsg  string
-	failMsg  string // the rows could not be read; no reload, which would fail the same way at once
-	jobsMsg  []job
-	noteMsg  string
-	tickMsg  time.Time
+	acctMsg     string
+	failMsg     string // the rows could not be read; no reload, which would fail the same way at once
+	jobsMsg     []job
+	noteMsg     string
+	tickMsg     time.Time
+	reviewedMsg struct { // a `ws review` came back
+		pr   string
+		note noteMsg
+	}
 	fetchMsg struct {
 		err   error
 		quiet bool // fetched in the background, so no note
@@ -152,11 +158,9 @@ func (m ui) quiet(done string, args ...string) tea.Cmd {
 			self, _ = os.Executable()
 		}
 		out, err := exec.Command(self, args...).CombinedOutput()
-		if err != nil {
-			return noteMsg(strings.TrimSpace(string(out)))
-		}
-		if done == "" { // the command says what it did
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		// The status is one line: the last, which is the error or, with no
+		// note given, what the command says it did.
+		if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); err != nil || done == "" {
 			done = lines[len(lines)-1]
 		}
 		return noteMsg(done)
@@ -279,20 +283,22 @@ func (m *ui) render() {
 		if m.sessions && (r.Kind == "github" || (r.Level != act && r.Level != turn)) {
 			continue
 		}
-		if m.filter != "" && !strings.Contains(strings.ToLower(r.Name()+" "+r.State+" "+r.Move+" "+r.Project), strings.ToLower(m.filter)) {
+		if !matches(m.filter, r.State+" "+r.Move, r.Name(), r.Project) {
 			continue
 		}
 		m.shown = append(m.shown, r)
 	}
 	if m.view == "projects" {
 		// A row per project, also those with nothing on the list.
-		views := m.views
-		if m.filter != "" {
-			views = slices.DeleteFunc(slices.Clone(views), func(v projectView) bool {
-				return !strings.Contains(strings.ToLower(v.Name), strings.ToLower(m.filter))
-			})
-		}
-		m.shown = projectRowsOf(views, m.rs, m.all)
+		// Filtered as the other views are: by name, state, what its
+		// session last said, and its goal.
+		m.shown = slices.DeleteFunc(projectRowsOf(m.views, m.rs, m.all), func(r row) bool {
+			goal := ""
+			if i := slices.IndexFunc(m.views, func(v projectView) bool { return v.Name == r.Project }); i >= 0 {
+				goal = m.views[i].Goal
+			}
+			return !matches(m.filter, r.State+" "+r.Move+" "+goal, r.Name())
+		})
 	}
 	listW, listH, _, _ := m.split()
 	s := screen{now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1}
@@ -403,6 +409,11 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.jobs = msg
 	case failMsg:
 		m.loading, m.loaded, m.note = false, true, string(msg)
+	case reviewedMsg:
+		reviewing := maps.Clone(m.reviewing)
+		delete(reviewing, msg.pr)
+		m.reviewing = reviewing
+		return m.Update(msg.note)
 	case noteMsg:
 		m.note = string(msg)
 		m.render()
@@ -483,10 +494,17 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	}
 	if m.filtering {
 		switch k {
+		// Enter keeps the filter and hands the keys back to the rows.
 		case "enter":
 			m.filtering = false
 		case "esc":
 			m.filtering, m.filter = false, ""
+		// The arrows move in what the filter has found so far, without
+		// ending it: letters would be typed into it.
+		case "up":
+			m.move(-1)
+		case "down":
+			m.move(1)
 		case "backspace":
 			if r := []rune(m.filter); len(r) > 0 {
 				m.filter = string(r[:len(r)-1])
@@ -592,6 +610,11 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		if !ok {
 			break
 		}
+		// A project's session stands for the pull request of its current
+		// wave, when that is a single one: the review it is working on.
+		if r.Kind != "github" && r.ReviewOf == "" && r.Project != "" {
+			r.ReviewOf = wavePR(m.views, r.Project)
+		}
 		a := keyAction(k, r)
 		switch {
 		case a.run != nil:
@@ -600,8 +623,23 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			if a.quiet[0] == "done" && r.Kind != "reminder" {
 				m.lastDone = a.quiet[1]
 			}
-			if a.note == "" { // it may take a while: a checkout, a sandbox
-				m.note = "ws " + strings.Join(a.quiet, " ") + " ..."
+			if a.quiet[0] == "review" {
+				// It may take a while (a checkout, a sandbox), and a second
+				// one on the same pull request would trip over the first.
+				pr := a.quiet[1]
+				if m.reviewing[pr] {
+					m.note = "still working on " + pr
+					break
+				}
+				reviewing := maps.Clone(m.reviewing)
+				if reviewing == nil {
+					reviewing = map[string]bool{}
+				}
+				reviewing[pr] = true
+				m.reviewing, m.note = reviewing, "ws review "+pr+" ..."
+				inner := m.quiet(a.note, a.quiet...)
+				cmd = func() tea.Msg { return reviewedMsg{pr: pr, note: inner().(noteMsg)} }
+				break
 			}
 			cmd = m.quiet(a.note, a.quiet...)
 		default:
@@ -689,7 +727,7 @@ func (m ui) View() string {
 	status := m.note
 	switch {
 	case m.filtering:
-		status = "filter: " + m.filter + "█  (enter to keep, esc to clear)"
+		status = "filter: " + m.filter + "█  (arrows move, enter keeps it and frees the keys, esc clears)"
 	case status == "" && m.filter != "":
 		status = "filter: " + m.filter + "  (esc to clear)"
 	case status == "" && m.sessions:
@@ -722,4 +760,51 @@ func interactive(w world, home string, all, sessions bool) error {
 	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
+}
+
+// wavePR is the pull request of a project's current wave, when the wave
+// names exactly one.
+func wavePR(views []projectView, project string) string {
+	for _, v := range views {
+		if v.Name == project && v.Current > 0 && v.Current <= len(v.Waves) {
+			if ps := v.Waves[v.Current-1].Pulls; len(ps) == 1 {
+				return ps[0].PR
+			}
+		}
+	}
+	return ""
+}
+
+// matches reports whether a row passes the filter. Every word of the filter
+// must be found: anywhere in the row's text, or loosely in one of its names,
+// with the letters in order but not together ("wfprio" finds
+// "wf-priority-fairness"). Only names match loosely: in a sentence the
+// letters of almost any word turn up in order somewhere.
+func matches(filter, text string, names ...string) bool {
+	text = strings.ToLower(text + " " + strings.Join(names, " "))
+word:
+	for _, w := range strings.Fields(strings.ToLower(filter)) {
+		if strings.Contains(text, w) {
+			continue
+		}
+		for _, n := range names {
+			if inOrder(w, strings.ToLower(n)) {
+				continue word
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// inOrder reports whether the letters of w appear in s in that order.
+func inOrder(w, s string) bool {
+	for _, c := range w {
+		i := strings.IndexRune(s, c)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(string(c)):]
+	}
+	return true
 }

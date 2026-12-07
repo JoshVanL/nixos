@@ -66,7 +66,7 @@ func previewKeys(r row) string {
 	case r.ReviewOf != "":
 		return "enter open   v view   f diff   P post   R review   b browser   n next steps   t terminal   d done   z snooze"
 	case r.Project != "":
-		return "enter open   n next steps   p project   t terminal   d done   z snooze"
+		return "enter open   n next steps   p project   R review   P post   t terminal   d done   z snooze"
 	}
 	return "enter open   n next steps   t terminal   d done   z snooze"
 }
