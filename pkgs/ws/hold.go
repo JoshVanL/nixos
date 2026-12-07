@@ -331,7 +331,10 @@ func start(root, dir, command string) (string, error) {
 	if tmux("has-session", "-t", "="+name).Run() != nil {
 		return "", fmt.Errorf("the sandbox for %s stopped as soon as it started; run `ws __sandbox %s` to see why", name, dir)
 	}
-	_ = tmux("set-option", "-t", "="+name, "@ws_instructions", stamp).Run()
+	// The target is a pane's, so the session needs its trailing colon.
+	if out, err := tmux("set-option", "-t", "="+name+":", "@ws_instructions", stamp).CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "ws: could not record the instructions %s started with: %s\n", name, strings.TrimSpace(string(out)))
+	}
 	if command != "" {
 		trust(name, dir)
 	}

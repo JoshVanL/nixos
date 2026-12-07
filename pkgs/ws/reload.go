@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -122,10 +123,14 @@ func containersIn(h holder) bool {
 type reloaded struct {
 	At    int64 `json:"at"`
 	Since int64 `json:"since"`
+	// The instructions it was restarted for. A sandbox is restarted for the
+	// same ones only once, whatever it reports afterwards: a restart that
+	// did not take must never turn into restarting it over and over.
+	For string `json:"for,omitempty"`
 }
 
 // reload restarts one sandbox with its conversation carried on.
-func reload(w world, h holder, s session) error {
+func reload(w world, h holder, s session, want string) error {
 	cmd := resumeCommand(w.projectsDir, h.Dir, s.SessionID)
 	if cmd == "" {
 		return fmt.Errorf("%s has no conversation on disk to carry on; left running", h.Name)
@@ -141,24 +146,47 @@ func reload(w world, h holder, s session) error {
 	if old, ok := st.Reloaded[h.Workspace]; ok && since < old.At+reloadGrace.Milliseconds() {
 		since = old.Since // restarted before, and idle ever since
 	}
-	st.Reloaded[h.Workspace] = reloaded{At: time.Now().UnixMilli(), Since: since}
+	st.Reloaded[h.Workspace] = reloaded{At: time.Now().UnixMilli(), Since: since, For: want}
 	if err := st.save(w.statePath); err != nil {
 		return err
 	}
 	if err := tmux("kill-session", "-t", "="+h.Name).Run(); err != nil {
 		return fmt.Errorf("could not stop %s: %w", h.Name, err)
 	}
-	// start refuses while the old sandbox still holds the workspace.
-	for range 50 {
-		if _, ok := holderIn(w.root, h.Dir); !ok {
+	// A new sandbox exits at once while the old one still holds the
+	// workspace's lock, which it does until its last process is gone.
+	gone := false
+	for range 200 {
+		if _, ok := holderIn(w.root, h.Dir); !ok && unlocked(filepath.Join(h.Dir, ".sandbox.lock")) {
+			gone = true
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if _, err := start(w.root, h.Dir, cmd); err != nil {
-		return fmt.Errorf("%s was stopped and did not start again (ws resume %s): %w", h.Name, h.Workspace, err)
+	if !gone {
+		return fmt.Errorf("%s was stopped but its sandbox has not let go of the workspace after 20s; start it with: ws resume %s", h.Name, h.Workspace)
 	}
-	return nil
+	for range 3 {
+		if _, err = start(w.root, h.Dir, cmd); err == nil {
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("%s was stopped and did not start again (ws resume %s): %w", h.Name, h.Workspace, err)
+}
+
+// unlocked reports whether nothing holds a sandbox's lock file.
+func unlocked(path string) bool {
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer syscall.Close(fd)
+	if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return false
+	}
+	_ = syscall.Flock(fd, syscall.LOCK_UN)
+	return true
 }
 
 // reloadGrace is how long after a restart a session's own idle time is
@@ -167,12 +195,16 @@ const reloadGrace = 3 * time.Minute
 
 // outdated lists the sandboxes running on older instructions: those that can
 // be restarted now, and for the rest why not.
-func outdated(w world, home string) (ready []holder, of map[string]session, blocked map[string]string) {
-	want := instructions(loadConfig(), home)
+func outdated(w world, home string) (ready []holder, of map[string]session, blocked map[string]string, want string) {
+	want = instructions(loadConfig(), home)
 	of, blocked = map[string]session{}, map[string]string{}
 	now := time.Now()
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return nil, of, blocked, want // without the record of restarts, restart nothing
+	}
 	for _, h := range holders(w.root) {
-		if h.Instructions == want || h.Workspace == "" {
+		if !stale(h, want, st) {
 			continue
 		}
 		in := sessionsIn(h, w.sessionsDir)
@@ -186,19 +218,19 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 		ready = append(ready, h)
 		of[h.Name] = in[0]
 	}
-	return ready, of, blocked
+	return ready, of, blocked, want
 }
 
 // reloadAll restarts every outdated sandbox that can be, or only those
 // named, and says what it did.
 func reloadAll(w world, home string, names []string) error {
-	ready, of, blocked := outdated(w, home)
+	ready, of, blocked, want := outdated(w, home)
 	failed := 0
 	for _, h := range ready {
 		if len(names) > 0 && !slices.Contains(names, h.Name) && !slices.Contains(names, h.Workspace) {
 			continue
 		}
-		if err := reload(w, h, of[h.Name]); err != nil {
+		if err := reload(w, h, of[h.Name], want); err != nil {
 			fmt.Printf("%-40s FAILED: %s\n", h.Name, err)
 			failed++
 			continue
@@ -223,4 +255,14 @@ func reloadAll(w world, home string, names []string) error {
 		return fmt.Errorf("%d did not start again", failed)
 	}
 	return nil
+}
+
+// stale reports whether a sandbox runs on instructions other than want and
+// has not been restarted for them yet.
+func stale(h holder, want string, st state) bool {
+	if h.Workspace == "" || h.Instructions == want {
+		return false
+	}
+	// Restarted for these already: it has them, whatever it reports.
+	return st.Reloaded[h.Workspace].For != want
 }

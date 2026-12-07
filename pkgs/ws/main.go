@@ -975,11 +975,33 @@ own review workspace. With none running, this starts one on the pull request
 				// else in its own review workspace, where prep puts one.
 				var h holder
 				running := false
+				reviewWS := m[2] + "-pr-" + m[3] // the workspace of a review of it
+				inWS := ""                       // the other workspace it is worked on in
 				if dir, err := pathOf(w, pr); err == nil {
 					h, running = holderIn(root, dir)
+					if in := workspaceOf(root, dir); in != "" && !strings.EqualFold(in, reviewWS) {
+						inWS = in
+					}
+				}
+				// A pull request worked on in another workspace (its
+				// project's) belongs to that workspace's session, where its
+				// branch and any commits not pushed yet are. That one is
+				// started; a second checkout is never made for it.
+				if !running && inWS != "" {
+					dir := filepath.Join(root, inWS)
+					cmd := resumeCommand(w.projectsDir, dir, "")
+					if cmd == "" {
+						return fmt.Errorf("%s is worked on in %s, which has no session and no conversation to carry on: ws open %s", pr, inWS, inWS)
+					}
+					name, err := start(root, dir, cmd)
+					if err != nil {
+						return err
+					}
+					fmt.Printf("started %s, where %s is worked on, with its earlier conversation; R again in a moment to hand it the work\n", name, pr)
+					return nil
 				}
 				if !running {
-					h, running = holderIn(root, filepath.Join(root, m[2]+"-pr-"+m[3]))
+					h, running = holderIn(root, filepath.Join(root, reviewWS))
 				}
 				if !running {
 					name, did, err := prep(root, pr, nil)
@@ -1214,6 +1236,14 @@ func openName(w world, name string) error {
 	if ws != "" {
 		if h, ok := holderIn(w.root, filepath.Join(w.root, ws)); ok {
 			return attach(h)
+		}
+		// A pull request worked on in another workspace (its project's)
+		// belongs to that workspace's session, where its branch and any
+		// commits not pushed yet are: that one is started, not a second
+		// checkout made for it.
+		if m := prRE.FindStringSubmatch(pr); !strings.EqualFold(ws, m[2]+"-pr-"+m[3]) && exists(w.root, ws) {
+			dir := filepath.Join(w.root, ws)
+			return open(w.root, dir, resumeCommand(w.projectsDir, dir, ""))
 		}
 	}
 	started, _, err := prep(w.root, pr, nil)

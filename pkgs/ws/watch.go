@@ -271,7 +271,7 @@ func watch(w world, home string) {
 			reloading.Store(true)
 			go func() {
 				defer reloading.Store(false)
-				ready, of, blocked := outdated(w, home)
+				ready, of, blocked, want := outdated(w, home)
 				note := ""
 				if n := len(ready) + len(blocked); n > 0 {
 					note = fmt.Sprintf("↻ %d sessions run on an older CLAUDE.md or skills: each is restarted, conversation carried on, once it is idle with nothing else running (ws reload says why one is not)", n)
@@ -281,7 +281,7 @@ func watch(w world, home string) {
 					return
 				}
 				h := ready[0]
-				if err := reload(w, h, of[h.Name]); err != nil {
+				if err := reload(w, h, of[h.Name], want); err != nil {
 					fmt.Fprintf(os.Stderr, "reload: %s\n", err)
 					return
 				}

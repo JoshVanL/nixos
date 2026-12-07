@@ -2261,3 +2261,43 @@ func TestUIAccountSwitch(t *testing.T) {
 		t.Fatalf("tab after the last view: %q", m.view)
 	}
 }
+
+// A sandbox ws restarted for the current instructions is never restarted
+// for them again, even when it does not report having them: a restart that
+// failed to record itself once restarted the same sandboxes in a loop.
+func TestReloadOnlyOnceForTheSameInstructions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WS_CONFIG", filepath.Join(home, "none.json"))
+	w := world{root: filepath.Join(home, "ws"), sessionsDir: filepath.Join(home, "sessions"), statePath: filepath.Join(home, "state.json")}
+	want := instructions(loadConfig(), home)
+	st := state{Parked: map[string]int64{}, Snoozed: map[string]int64{}, Reloaded: map[string]reloaded{"w": {At: 1, Since: 1, For: want}}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadState(w.statePath)
+	if err != nil || got.Reloaded["w"].For != want {
+		t.Fatalf("the instructions a restart was for are not kept: %+v %v", got.Reloaded, err)
+	}
+	h := holder{Name: "w", Workspace: "w"} // reports no instructions at all
+	if stale(h, want, got) {
+		t.Error("restarted for these instructions already, and still counted as out of date")
+	}
+	if !stale(h, "other", got) || !stale(holder{Name: "x", Workspace: "x"}, want, got) {
+		t.Error("new instructions, or a sandbox never restarted, not counted as out of date")
+	}
+	if stale(holder{Name: "w", Workspace: "w", Instructions: want}, want, state{}) || stale(holder{Name: "control"}, want, state{}) {
+		t.Error("a current sandbox, or one outside the workspaces, counted as out of date")
+	}
+	// The lock probe: free when nothing holds it, or there is no file.
+	lock := filepath.Join(home, "lock")
+	if !unlocked(lock) {
+		t.Error("a missing lock file counts as held")
+	}
+	held, err := lockFile(lock)
+	if err != nil || !held {
+		t.Fatalf("lockFile: %v %v", held, err)
+	}
+	if unlocked(lock) {
+		t.Error("a held lock counts as free")
+	}
+}
