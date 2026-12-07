@@ -41,7 +41,8 @@ type ui struct {
 	note       string // the result of the last action
 	lastDone   string // for undo
 	lines      []string
-	rowOf      []int // per line, index into shown, or -1
+	rowOf      []int    // per line, index into shown, or -1
+	order      []string // keys of the selectable rows, as last listed
 	shown      []row
 	noPreview  bool // the preview pane is hidden
 	refreshing bool
@@ -288,8 +289,22 @@ func (m *ui) render() {
 		return (r.Parent == "" || !leads[r.Parent]) && (r.Level != quiet || m.all)
 	}
 	if m.sel == "" || !slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == m.sel && listed(r) }) {
+		// The row left the list (done, snoozed): take the one that was below
+		// it, else the nearest above, so the cursor stays where it was.
+		at := slices.Index(m.order, m.sel)
 		m.sel = ""
-		for _, g := range groups { // the first row on screen
+		still := func(k string) bool {
+			return slices.ContainsFunc(m.shown, func(r row) bool { return rowKey(r) == k && listed(r) })
+		}
+		if at >= 0 {
+			above := slices.Clone(m.order[:at])
+			slices.Reverse(above)
+			near := append(slices.Clone(m.order[at+1:]), above...)
+			if i := slices.IndexFunc(near, still); i >= 0 {
+				m.sel = near[i]
+			}
+		}
+		for _, g := range groups { // else the first row on screen
 			for _, r := range m.shown {
 				if m.sel == "" && r.Level == g.level && listed(r) {
 					m.sel = rowKey(r)
@@ -301,6 +316,12 @@ func (m *ui) render() {
 	s.projects = projectTable(m.views, s)
 	s.next = nextLine(m.rs, m.now)
 	m.lines, m.rowOf = s.layout(m.shown, m.warn)
+	m.order = m.order[:0]
+	for _, i := range m.rowOf {
+		if i >= 0 {
+			m.order = append(m.order, rowKey(m.shown[i]))
+		}
+	}
 
 	// Keep the selected line in view, with the headings above it when the
 	// selection is near the top.

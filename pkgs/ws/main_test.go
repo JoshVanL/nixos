@@ -1666,3 +1666,27 @@ func TestDoneHidesIdleSession(t *testing.T) {
 		t.Errorf("a session with a new question stayed hidden: %+v", rs)
 	}
 }
+
+// A row that leaves the list hands the cursor to the one below it, or the
+// one above when it was last, not to the top.
+func TestUICursorStaysWhenRowLeaves(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "github", Level: turn, State: "review", PR: "dapr/dapr#1", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "dapr/dapr#2", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "dapr/dapr#3", Since: now},
+	}
+	m := ui{width: 100, height: 30, now: now, loaded: true, rs: rs}
+	m.render()
+	m.move(1)
+	m.rs = []row{rs[0], rs[2]}
+	m.render()
+	if r, _ := m.selected(); r.PR != "dapr/dapr#3" {
+		t.Fatalf("after the middle row left: %+v", r)
+	}
+	m.rs = []row{rs[0]}
+	m.render()
+	if r, _ := m.selected(); r.PR != "dapr/dapr#1" {
+		t.Fatalf("after the last row left: %+v", r)
+	}
+}
