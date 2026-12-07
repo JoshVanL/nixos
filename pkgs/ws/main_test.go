@@ -1690,3 +1690,30 @@ func TestUICursorStaysWhenRowLeaves(t *testing.T) {
 		t.Fatalf("after the last row left: %+v", r)
 	}
 }
+
+// A review workspace whose pull request has merged drops to the quiet rows,
+// unless its session is asking something.
+func TestMergedReviewGoesQuiet(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "repo-pr-7")
+	if err := os.MkdirAll(filepath.Join(dir, "repo", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "repo", ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/o/repo.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s := session{SessionID: "s", Cwd: dir, Status: "idle", StatusUpdatedAt: now.Add(-3 * time.Hour).UnixMilli()}
+	gh := ghCache{Closed: map[string]string{"o/repo#7": "MERGED"}}
+	rs := rows(root, nil, []session{s}, nil, nil, gh, state{}, now)
+	if len(rs) != 1 || rs[0].PRState != "merged" || rs[0].Level != quiet {
+		t.Fatalf("merged review not quiet: %+v", rs)
+	}
+	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, state{}, now); rs[0].Level == quiet {
+		t.Errorf("an open review went quiet: %+v", rs[0])
+	}
+	s.Status = "waiting"
+	if rs := rows(root, nil, []session{s}, nil, nil, gh, state{}, now); rs[0].Level != act {
+		t.Errorf("a question on a merged review was hidden: %+v", rs[0])
+	}
+}

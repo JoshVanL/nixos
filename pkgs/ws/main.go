@@ -1602,6 +1602,7 @@ type row struct {
 	Lead                         bool      // the row the project's GitHub rows follow
 	Reminder                     string    // a reminder's row: its name
 	ReviewOf                     string    // a review workspace's row: the pull request it reviews
+	PRState                      string    // of ReviewOf, once it is over: "merged" or "closed"
 	LastText                     string    // a session: what Claude last said, for the preview
 	Stage                        string    // a pull request reviewed in its own workspace: how far that is
 	Drafted                      bool      // its review workspace holds a conversation, running or not
@@ -1795,6 +1796,9 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		out = append(out, r)
 	}
 
+	for i := range out {
+		out[i].PRState = strings.ToLower(gh.Closed[out[i].ReviewOf])
+	}
 	classify(out, st, now)
 	return out
 }
@@ -1804,6 +1808,11 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 func classify(rs []row, st state, now time.Time) {
 	for i := range rs {
 		rs[i].Level = levelOf(rs[i], now)
+		// A review of a pull request that has merged or closed is over,
+		// unless its session is mid-work or asking something.
+		if rs[i].PRState != "" && rs[i].State != "busy" && rs[i].State != "waiting" && rs[i].State != "blocked" {
+			rs[i].Level = quiet
+		}
 		// The control session waiting at its prompt is not something to do.
 		if rs[i].Sandbox == controlName && rs[i].State != "waiting" {
 			rs[i].Level = quiet

@@ -43,6 +43,10 @@ type ghCache struct {
 	Fetched time.Time `json:"fetched"`
 	Items   []ghItem  `json:"items"`
 	Mine    []myPR    `json:"mine"`
+	// Others' pull requests the user had a part in that closed lately, by
+	// owner/repo#number: MERGED or CLOSED. They are in no open search, so a
+	// workspace reviewing one would otherwise never learn it is over.
+	Closed map[string]string `json:"closed,omitempty"`
 }
 
 func ghCachePath() string {
@@ -65,6 +69,16 @@ func refreshGitHub() (ghCache, error) {
 		return ghCache{}, err
 	}
 	c := ghCache{Fetched: time.Now(), Items: items, Mine: mine}
+	var closed myResult
+	if err := ghSearch("", myQuery, "is:pr is:closed involves:@me -author:@me closed:>="+time.Now().Add(-recent).Format("2006-01-02"), &closed); err != nil {
+		old, _ := loadGitHub() // the inbox must not depend on this search
+		c.Closed = old.Closed
+	} else {
+		c.Closed = map[string]string{}
+		for _, p := range closed.prs() {
+			c.Closed[p.PR] = p.State
+		}
+	}
 	b, _ := json.Marshal(c)
 	if err := os.MkdirAll(filepath.Dir(ghCachePath()), 0o700); err != nil {
 		return c, err
