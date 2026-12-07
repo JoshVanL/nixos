@@ -399,3 +399,125 @@ func (s screen) projectRows(rs []row, footer []string) (lines []string, rowOf []
 	}
 	return lines, rowOf
 }
+
+// accountRowsOf is a row per Claude account, to list them and switch
+// between them.
+func accountRowsOf(accs []account) []row {
+	var out []row
+	for _, a := range accs {
+		name := a.Name
+		if name == "" {
+			name = "(unsaved)"
+		}
+		out = append(out, row{Kind: "account", Workspace: name, Level: quiet})
+	}
+	return out
+}
+
+// accountRows lists the Claude accounts (s.accounts, one per row of rs):
+// each limit as a bar with when it resets, the live account marked, and
+// where there is most room when the live one is running out.
+func (s screen) accountRows(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "No Claude account matches. Add one with `ws account add <name>`."))
+	}
+	nameW, labelW := 0, 0
+	for i, a := range s.accounts {
+		if i < len(rs) {
+			nameW = max(nameW, len([]rune(rs[i].Workspace)))
+		}
+		if a.Usage != nil {
+			for _, l := range a.Usage.Limits {
+				labelW = max(labelW, len([]rune(l.Label)))
+			}
+		}
+	}
+	pad := func(text string, w int) string { return text + strings.Repeat(" ", max(0, w-len([]rune(text)))) }
+	const cells = 20
+	for i, a := range s.accounts {
+		if i >= len(rs) {
+			break
+		}
+		if i > 0 {
+			put(-1, "")
+		}
+		// The account is as full as its fullest limit that still applies.
+		top := 0.0
+		if a.Usage != nil {
+			for _, l := range a.Usage.Limits {
+				if !s.now.After(l.Resets) {
+					top = max(top, l.Percent)
+				}
+			}
+		}
+		dot := usageColour(top)
+		if dot == "" {
+			dot = green
+		}
+		live := "    "
+		if a.Live {
+			live = "live"
+		}
+		head := "● " + pad(rs[i].Workspace, nameW) + "  " + live + "  " + a.Email
+		if s.selected && i == s.sel {
+			put(i, reverse+bold+head+strings.Repeat(" ", max(0, s.width-len([]rune(head))))+reset)
+		} else {
+			put(i, s.paint(dot, "●")+" "+s.paint(bold, pad(rs[i].Workspace, nameW))+"  "+s.paint(green, live)+"  "+s.paint(dim, a.Email))
+		}
+		switch {
+		case a.Usage == nil:
+			put(i, s.paint(dim, "    usage not read yet"))
+		case len(a.Usage.Limits) == 0:
+			put(i, s.paint(dim, "    no limit applies now"))
+		}
+		if a.Usage != nil {
+			for _, l := range a.Usage.Limits {
+				pct, when := l.Percent, "resets "+resetTime(l.Resets, s.now)
+				if s.now.After(l.Resets) { // a saved reading whose window has ended
+					pct, when = 0, "has reset"
+				}
+				full := min(cells, max(0, int(pct/100*cells+0.5)))
+				colour := usageColour(pct)
+				if colour == "" {
+					colour = green
+				}
+				put(i, "    "+pad(l.Label, labelW)+"  "+s.paint(colour, strings.Repeat("█", full))+s.paint(dim, strings.Repeat("░", cells-full))+
+					fmt.Sprintf("  %3.0f%%   ", pct)+s.paint(dim, when))
+			}
+		}
+		if a.Unsure != "" {
+			note := "    " + a.Unsure
+			if a.Usage != nil {
+				note = "    last read " + agoText(s.now.Sub(a.Usage.Fetched)) + ": " + a.Unsure
+			}
+			put(i, s.paint(dim, note))
+		}
+		if a.Name == "" {
+			put(i, s.paint(dim, "    not saved: ws account save <name>"))
+		}
+	}
+	for _, a := range s.accounts {
+		if !a.Live || a.Usage == nil {
+			continue
+		}
+		if top, ok := a.Usage.highest(); ok && top.Percent >= 75 {
+			if alt, l, ok := alternative(s.accounts, top.Label); ok {
+				put(-1, "")
+				put(-1, s.paint(bold, fmt.Sprintf("Most room for %s: %s (%.0f%%). Enter on it, twice, to switch.", top.Label, alt.Name, l.Percent)))
+			}
+		}
+	}
+	if len(footer) > 0 {
+		put(-1, "")
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}

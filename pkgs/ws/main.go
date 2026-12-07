@@ -141,6 +141,10 @@ once.`,
 			if st, _ := loadState(statePath); !only && !s.wide {
 				s.view = st.View
 			}
+			if s.view == "accounts" { // as ws account prints them
+				printAccounts(os.Stdout, accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s, now)
+				return nil
+			}
 			if s.view == "projects" {
 				rs = projectRowsOf(s.views, rs, s.all)
 			}

@@ -26,9 +26,12 @@ type ui struct {
 	gh    ghCache
 	jobs  []job
 	views []projectView
-	acct  string
-	warn  []string // workspaces left with two sandboxes
-	now   time.Time
+	acct  string    // the live account's usage, for the top of the lists
+	accs  []account // every account, for the accounts view
+	// The account an Enter asked to switch to: a second Enter does it.
+	confirm string
+	warn    []string // workspaces left with two sandboxes
+	now     time.Time
 
 	sel        string // key of the selected row, which survives a refresh
 	top        int    // first line shown
@@ -61,7 +64,7 @@ type (
 		warn  []string
 		now   time.Time
 	}
-	acctMsg     string
+	acctMsg     []account
 	failMsg     string // the rows could not be read; no reload, which would fail the same way at once
 	jobsMsg     []job
 	noteMsg     string
@@ -119,13 +122,17 @@ func (m ui) load() tea.Cmd {
 // Background sessions and the account's usage are slow to ask for (the
 // Claude CLI, the network), so they come on their own, about once a minute.
 func (m ui) loadJobs() tea.Cmd {
-	home := m.home
 	return tea.Batch(
 		func() tea.Msg { return jobsMsg(blockedJobs()) },
-		func() tea.Msg {
-			return acctMsg(accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), screen{colour: true}))
-		},
+		m.loadAccounts(10*time.Minute),
 	)
+}
+
+// loadAccounts reads every Claude account's usage, from readings no older
+// than maxAge.
+func (m ui) loadAccounts(maxAge time.Duration) tea.Cmd {
+	home := m.home
+	return func() tea.Msg { return acctMsg(accounts{home: home, whois: tokenOwner}.list(maxAge)) }
 }
 
 // ws runs a ws command on the terminal, with the list put aside meanwhile.
@@ -300,8 +307,30 @@ func (m *ui) render() {
 			return !matches(m.filter, r.State+" "+r.Move+" "+goal, r.Name())
 		})
 	}
+	var accs []account
+	if m.view == "accounts" {
+		for _, a := range m.accs {
+			if matches(m.filter, a.Email, a.Name) {
+				accs = append(accs, a)
+			}
+		}
+		// The live one first: it is the one being used up.
+		slices.SortStableFunc(accs, func(a, b account) int {
+			switch {
+			case a.Live == b.Live:
+				return 0
+			case a.Live:
+				return -1
+			}
+			return 1
+		})
+		m.shown = accountRowsOf(accs)
+	}
 	listW, listH, _, _ := m.split()
-	s := screen{now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1}
+	s := screen{now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1, accounts: accs}
+	if m.view == "accounts" {
+		s.account = "" // the whole view is the accounts
+	}
 	// Rows grouped under a listed one are part of it, not rows to select.
 	leads := map[string]bool{}
 	for _, r := range m.shown {
@@ -311,7 +340,7 @@ func (m *ui) render() {
 	}
 	listed := func(r row) bool {
 		switch m.view {
-		case "projects":
+		case "projects", "accounts":
 			return true
 		case "inbox":
 			return (r.Parent == "" || !leads[r.Parent]) && (r.Level == act || r.Level == turn)
@@ -404,7 +433,10 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.rs, m.gh, m.views, m.warn, m.now = msg.rs, msg.gh, msg.views, msg.warn, msg.now
 	case acctMsg:
-		m.acct = string(msg)
+		m.accs, m.acct = msg, accountLine(msg, screen{colour: true})
+		if m.view == "accounts" && strings.HasPrefix(m.note, "reading ") {
+			m.note = ""
+		}
 	case jobsMsg:
 		m.jobs = msg
 	case failMsg:
@@ -518,6 +550,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.note = ""
+	// Any key but the Enter that confirms it drops a pending switch.
+	confirming := m.confirm
+	m.confirm = ""
 	var cmd tea.Cmd
 	switch k {
 	case "q", "ctrl+c":
@@ -542,7 +577,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
-	case "tab", "shift+tab", "1", "2", "3", "4":
+	case "tab", "shift+tab", "1", "2", "3", "4", "5":
 		at := max(0, slices.IndexFunc(uiViews, func(v [2]string) bool { return v[0] == m.view }))
 		switch k {
 		case "tab":
@@ -595,6 +630,10 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	case "H":
 		cmd = m.ws("gh")
 	case "r":
+		if m.view == "accounts" {
+			m.note, cmd = "reading usage...", m.loadAccounts(time.Second)
+			break
+		}
 		if !m.refreshing {
 			m.refreshing, m.note = true, "refreshing GitHub..."
 			cmd = func() tea.Msg { _, err := refreshGitHub(); return fetchMsg{err: err} }
@@ -608,6 +647,25 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	default:
 		r, ok := m.selected()
 		if !ok {
+			break
+		}
+		if r.Kind == "account" {
+			acc, _ := m.account(r.Workspace)
+			switch {
+			case k != "enter":
+				m.note = "an account: enter switches to it, r reads the usage again"
+			case acc.Live:
+				m.note = r.Workspace + " is already the live login"
+			case acc.Name == "":
+				m.note = "this login is not saved: ws account save <name>"
+			case confirming != r.Workspace:
+				// It changes the login of every session: asked for twice.
+				m.confirm = r.Workspace
+				m.note = "Enter again to make " + r.Workspace + " the login for all sessions (any other key cancels)"
+			default:
+				m.note = "switching to " + r.Workspace + "..."
+				cmd = tea.Sequence(m.quiet(r.Workspace+" is now the login for every session", "account", "use", r.Workspace), m.loadAccounts(time.Second))
+			}
 			break
 		}
 		// A project's session stands for the pull request of its current
@@ -651,9 +709,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 }
 
 // uiViews are the lists tab cycles through, as screen.view and its title.
-var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}}
+var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}, {"accounts", "Accounts"}}
 
-const uiKeys = "tab, 1-4 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab, 1-5 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -678,9 +736,11 @@ const uiHelp = `
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
-  tab, 1-4       the view, which ws remembers: Inbox (a to-do list in order,
-                 with why each waits on you), Urgency, Grouped (by project)
-                 and Projects (a row per project, where d marks one done)
+  tab, 1-5       the view, which ws remembers: Inbox (a to-do list in order,
+                 with why each waits on you), Urgency, Grouped (by project),
+                 Projects (a row per project, where d marks one done) and
+                 Accounts (each Claude account's usage; enter twice switches
+                 every session to it, r reads the usage again)
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now
@@ -742,7 +802,7 @@ func (m ui) View() string {
 func (m ui) split() (listW, listH, prevW, prevH int) {
 	body := max(1, m.height-3) // less the tabs, the status and the keys
 	switch {
-	case m.noPreview || m.width < 60 || body < 12:
+	case m.noPreview || m.width < 60 || body < 12 || m.view == "accounts": // its rows say it all
 		return m.width, body, 0, 0
 	case m.width >= 140:
 		listW = min(max(64, m.width*45/100), 84)
@@ -807,4 +867,14 @@ func inOrder(w, s string) bool {
 		s = s[i+len(string(c)):]
 	}
 	return true
+}
+
+// account is the account a row of the accounts view stands for.
+func (m ui) account(name string) (account, bool) {
+	for _, a := range m.accs {
+		if a.Name == name || (a.Name == "" && name == "(unsaved)") {
+			return a, true
+		}
+	}
+	return account{}, false
 }

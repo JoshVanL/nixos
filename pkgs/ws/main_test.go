@@ -1856,7 +1856,7 @@ func TestProjectsViewAndDone(t *testing.T) {
 	}
 }
 
-// Tab goes round the four views and back, and number keys jump to one.
+// Tab goes round the views and back, and number keys jump to one.
 func TestUIViewKeys(t *testing.T) {
 	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: time.Now(), loaded: true}
 	var seen []string
@@ -1865,7 +1865,7 @@ func TestUIViewKeys(t *testing.T) {
 		m = next.(ui)
 		seen = append(seen, m.view)
 	}
-	if got := strings.Join(seen, ","); got != "tree,projects,inbox,,inbox,inbox,projects" {
+	if got := strings.Join(seen, ","); got != "tree,projects,accounts,inbox,accounts,inbox,projects" {
 		t.Errorf("views: %s", got)
 	}
 	if st, _ := loadState(m.w.statePath); st.View != "projects" {
@@ -2177,5 +2177,87 @@ func TestReloadKeepsWaitingTime(t *testing.T) {
 	s.StatusUpdatedAt = now.Add(time.Hour).UnixMilli()
 	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now.Add(time.Hour)); rs[0].Since.Equal(time.UnixMilli(waited.UnixMilli())) {
 		t.Fatalf("a session that worked again still shows the old time: %+v", rs[0])
+	}
+}
+
+// The accounts view shows each account's limits as bars, marks the live one
+// and says where there is most room when it is running out.
+func TestAccountsView(t *testing.T) {
+	now := time.Now()
+	later := now.Add(48 * time.Hour)
+	accs := []account{
+		{Name: "personal", Email: "me@example.com", Live: true, Usage: &usage{Fetched: now, Limits: []limit{{"week", 50, later}, {"Fable week", 84, later}}}},
+		{Name: "work", Email: "w@example.com", Unsure: "login not used for a while", Usage: &usage{Fetched: now.Add(-24 * time.Hour), Limits: []limit{{"Fable week", 60, now.Add(-time.Hour)}}}},
+		{Name: "new", Email: "n@example.com"},
+	}
+	rs := accountRowsOf(accs)
+	lines, rowOf := screen{now: now, view: "accounts", accounts: accs}.layout(rs, nil)
+	got := strings.Join(lines, "\n")
+	at := 0
+	for _, w := range []string{"● personal  live  me@example.com", "week", " 50%", "Fable week", " 84%", "● work", "  0%   has reset", "login not used for a while", "● new", "usage not read yet", "Most room for Fable week: work (0%)"} {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	// 84% of twenty cells.
+	if !strings.Contains(got, strings.Repeat("█", 17)+strings.Repeat("░", 3)) {
+		t.Errorf("no bar for 84%%:\n%s", got)
+	}
+	seen := map[int]bool{}
+	for _, i := range rowOf {
+		if i >= 0 {
+			seen[i] = true
+		}
+	}
+	if len(seen) != 3 {
+		t.Errorf("%d selectable accounts, want 3", len(seen))
+	}
+	// Colour by how full: yellow from 75%.
+	if c, _ := (screen{now: now, view: "accounts", accounts: accs, colour: true}).layout(rs, nil); !strings.Contains(strings.Join(c, "\n"), yellow+"●") {
+		t.Errorf("the live account at 84%% is not yellow")
+	}
+}
+
+// Switching account takes two Enters on the same row; anything else in
+// between cancels, and the live account is never switched to.
+func TestUIAccountSwitch(t *testing.T) {
+	now := time.Now()
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "accounts",
+		accs: []account{{Name: "personal", Live: true}, {Name: "work"}}}
+	m.render()
+	press := func(k string) tea.Cmd {
+		next, cmd := m.key(k)
+		m = next.(ui)
+		return cmd
+	}
+	if cmd := press("enter"); cmd != nil || !strings.Contains(m.note, "already the live login") {
+		t.Fatalf("enter on the live account: cmd %v, note %q", cmd != nil, m.note)
+	}
+	press("down")
+	if cmd := press("enter"); cmd != nil || m.confirm != "work" || !strings.Contains(m.note, "Enter again") {
+		t.Fatalf("first enter: cmd %v, confirm %q, note %q", cmd != nil, m.confirm, m.note)
+	}
+	press("up")
+	press("down")
+	if cmd := press("enter"); cmd != nil || m.confirm != "work" {
+		t.Fatalf("enter after moving away switched at once: cmd %v, confirm %q", cmd != nil, m.confirm)
+	}
+	if cmd := press("enter"); cmd == nil || m.confirm != "" {
+		t.Fatalf("second enter did not switch: cmd %v, confirm %q", cmd != nil, m.confirm)
+	}
+	if cmd := press("d"); cmd != nil || !strings.Contains(m.note, "an account") {
+		t.Fatalf("d on an account: cmd %v, note %q", cmd != nil, m.note)
+	}
+	// 5 jumps here, and tab goes round all five views.
+	m.view = ""
+	press("5")
+	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
+		t.Fatalf("5: view %q, saved %q", m.view, st.View)
+	}
+	press("tab")
+	if m.view != "inbox" {
+		t.Fatalf("tab after the last view: %q", m.view)
 	}
 }
