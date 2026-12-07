@@ -37,9 +37,11 @@ Gather everything before judging anything. Prefer `gh` over a local
    workspace the clone is already on the PR's branch; confirm with
    `git rev-parse HEAD` against `headRefOid`, and fetch
    (`git fetch origin pull/<N>/head`) if it is behind.
-5. The repo's own rules: `CONTRIBUTING.md`, `CLAUDE.md`/`AGENTS.md`, the lint
-   configuration, the Makefile targets CI runs. These decide what counts as a
-   CI failure and what style is enforced.
+5. The repo's own rules, whichever of these exist: `CONTRIBUTING.md`,
+   `CLAUDE.md`/`AGENTS.md` (in the repo and in the workspace), the lint
+   configuration, the Makefile targets and workflow files CI runs. These
+   decide what counts as a CI failure and what style is enforced. Note which
+   checks CI does *not* run (the race detector, for example).
 6. **Everything already said on the PR**: review threads
    (`gh api repos/<o>/<r>/pulls/<n>/comments --paginate`), reviews
    (`.../reviews`), and conversation comments (`.../issues/<n>/comments`).
@@ -68,16 +70,23 @@ Check whether the user has reviewed this PR before
 Read `angles.md`. Each angle is one way of reading the change that catches
 what the others miss. Finders only propose candidates; they do not decide.
 
-Scale to the size of the change (lines added plus removed, excluding
-generated files, lockfiles and vendored code):
+Scale to the size of what is under review: the whole diff on a first
+review, only the changes since the last review on a re-review. Count lines
+added plus removed, without generated files, lockfiles and vendored code.
 
 - **Under about 150 lines:** work through every angle yourself, one at a
   time, in the order of `angles.md`. Do not skip an angle because the diff
   "looks simple".
-- **About 150 to 800 lines:** spawn four finder subagents in parallel, with
-  the angles grouped as `angles.md` suggests.
-- **Over about 800 lines, or anything touching security, concurrency or
-  persisted data formats:** one finder subagent per angle, in parallel.
+- **About 150 to 800 lines:** four finder subagents in parallel, with the
+  angles grouped as `angles.md` suggests.
+- **Over about 800 lines:** one finder subagent per angle, in parallel.
+- A change whose main subject is authentication, cryptography, locking or a
+  persisted data format moves up one size. Merely containing a mutex or a
+  goroutine does not.
+
+Spawn all finders in one message so they run together, and wait for every
+one to report before step 4. If you cannot spawn subagents, do the angles
+yourself as for a small diff, and say so in the notes.
 
 Give each finder: the paragraph from step 1, the path of the checkout, the
 head commit, the diff (or the command to get it), its angle's section of
@@ -85,7 +94,8 @@ head commit, the diff (or the command to get it), its angle's section of
 points already raised on the PR, and this instruction: "Return candidates
 only, each as `file:line`, one sentence on what is wrong, the concrete
 inputs or state that trigger it, and how you would prove it. Do not filter
-for importance. Do not report praise or restate the code." Finders must not
+for importance. Do not report praise, restate the code, or return a point
+already raised on the PR or a variant of one." Finders must not
 write to GitHub or edit the checkout.
 
 Collect the candidates and merge duplicates. Keep each one's `file:line` and
@@ -122,8 +132,16 @@ enforced and find where the new code keeps it.
   workspace under `pr<n>-review/repro/` and name it in the comment.
 - Follow the repo's rules for integration tests (in a Dapr repo, pre-built
   binaries in a unique path; see the workspace `CLAUDE.md`).
-- Leave the checkout as you found it: no commits, and remove or stash any
-  test you added once it has run.
+- Never edit the main checkout. A verifier that needs to change code (add a
+  test, revert a line to see whether a test notices) works in its own
+  `git worktree add --detach <dir> <head>` and removes it afterwards. Copy a
+  repro worth keeping into `pr<n>-review/repro/` first.
+- For anything that fails, run the same thing on the base branch too. A
+  failure that is also there is not the PR's; it is at most "Already
+  there".
+- A result you got by running a command is its own proof: record the
+  command and the output. It needs no second verifier, only the base-branch
+  comparison above.
 
 Outcome for each candidate: CONFIRMED goes on to step 5. REFUTED is dropped,
 but if the change *looks* dangerous, one line in the notes ("looked at X,
@@ -142,6 +160,12 @@ of its comment, so the author knows what is required of them.
 | **Cleanup** | A simpler way, or one the codebase already has: a helper that exists, duplicated logic, dead code the change leaves behind, a needless abstraction. | The replacement is given, as a `suggestion` block when it fits on the changed lines. No replacement, no comment. |
 | **Nit** | Naming, a typo, a small style point the linter does not enforce. | At most five in a review. The same nit in several places is one comment that lists the places. |
 | **Already there** | A bug this PR did not introduce, in code it touches, calls or relies on. | It is real and relevant to this change. Say plainly that it predates the PR and that a follow-up is fine. If the PR makes it worse or newly reachable, it is **Blocking** instead. |
+
+A failure that CI would not catch (only under the race detector, only when
+the whole package runs, only on another platform) is judged by what breaks,
+not by whether CI is red: in product code it is Blocking; confined to tests
+or tooling it is Should fix. Say in the comment that CI does not run the
+check.
 
 Leave out, always: taste with no reason behind it; anything a formatter or
 the repo's linter decides; praise; a comment that restates what the code
@@ -172,7 +196,8 @@ the review on GitHub.
   make, as a `suggestion` block when it is short.
 - `body.md`: thank the author, say in one sentence what blocks merge (or
   that nothing does), mention the most useful non-blocking point, and end
-  with "Details inline." No list of every finding.
+  with "Details inline." No list of every finding. On a re-review,
+  `re-review.md` says what goes here instead.
 - A comment whose line is not in the diff moves to the nearest changed line
   with the real location named in its text, or into `body.md`.
 - `NOTES.md` in the same directory, for the user only (it is never posted):

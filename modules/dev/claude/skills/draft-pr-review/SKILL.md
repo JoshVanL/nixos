@@ -31,9 +31,10 @@ submits a review and never passes an `event` to the API.
    finds it:
 
    - `body.md`: the review summary, two to four sentences. Thank the author,
-     name the one or two things that block merge, mention the biggest
-     optional suggestion, end with "Details inline." Optional; omit for no
-     summary.
+     name the one or two things that block merge (one raised in an earlier
+     review and still open is named as still open, not as new), mention the
+     biggest optional suggestion, end with "Details inline." Optional; omit
+     for no summary.
    - One file per inline comment, named `NN-<slug>.md` with `NN` ordering by
      severity (01 = most severe). Format:
 
