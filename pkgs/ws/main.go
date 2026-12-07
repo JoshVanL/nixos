@@ -131,6 +131,14 @@ once.`,
 				} else {
 					footer = append(warnings(statePath, holders(root)), footer...)
 				}
+				// Only when it has gone wrong: a backup nobody sees fail is none.
+				if age, ok := backupAge(cfg, now); cfg.BackupDir != "" && (!ok || age > time.Hour) {
+					warn := "! The backup of plans and drafts has never finished: ws backup"
+					if ok {
+						warn = fmt.Sprintf("! The backup of plans and drafts last finished %s: ws backup", agoText(age))
+					}
+					footer = append([]string{warn}, footer...)
+				}
 				if !gh.Fetched.IsZero() {
 					footer = append(footer, fmt.Sprintf("GitHub fetched %s (ws --refresh)", agoText(now.Sub(gh.Fetched))))
 				}
@@ -688,7 +696,78 @@ you now after 7.`,
 		}
 		return prNames(nil), cobra.ShellCompDirectiveNoFileComp
 	}
+	backupCmd := &cobra.Command{
+		Use:   "backup",
+		Short: "Copy each workspace's plans and drafts, and ws's state, to where the machine's backups reach",
+		Long: `Workspaces are not uploaded with the machine's backups. This copies the small
+part of them that exists nowhere else into a directory that is: the Markdown
+files at the top of each workspace (PROJECT.md, HANDOVER.md, drafted replies,
+reports) and ws's own state (done, snoozed, reminders, the resume list). Not
+the repo clones, and not Claude's conversations.
+
+The watcher does this every 10 minutes; run it by hand to do it now. Nothing
+is ever removed from the copy, so a workspace deleted by mistake keeps its
+backup; --prune removes the copies of workspaces that no longer exist.
+
+--restore <workspace> copies a workspace's files back, creating it if needed.
+A file there that is newer than its copy is kept unless --force.`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, _ []string) error {
+			if cfg.BackupDir == "" {
+				return fmt.Errorf("backups are off: no backupDir is set for ws (me.shell.cdgo.backupDir)")
+			}
+			quiet, _ := c.Flags().GetBool("quiet")
+			if name, _ := c.Flags().GetString("restore"); name != "" {
+				force, _ := c.Flags().GetBool("force")
+				restored, kept, err := backupRestore(w, cfg, name, force)
+				for _, f := range restored {
+					fmt.Printf("restored  %s/%s\n", name, f)
+				}
+				for _, f := range kept {
+					fmt.Printf("kept      %s/%s (newer than its copy; --force to overwrite)\n", name, f)
+				}
+				if err == nil && len(restored)+len(kept) == 0 {
+					fmt.Printf("%s already matches its backup\n", name)
+				}
+				return err
+			}
+			if prune, _ := c.Flags().GetBool("prune"); prune {
+				removed, err := backupPrune(w, cfg)
+				for _, n := range removed {
+					fmt.Printf("removed the copy of %s (no such workspace now)\n", n)
+				}
+				if err == nil && len(removed) == 0 {
+					fmt.Println("nothing to prune")
+				}
+				return err
+			}
+			copied, err := backup(w, cfg)
+			if !quiet {
+				slices.Sort(copied)
+				for _, f := range copied {
+					fmt.Println("copied  " + f)
+				}
+				fmt.Printf("%d copied to %s\n", len(copied), cfg.BackupDir)
+			}
+			return err
+		},
+	}
+	backupCmd.Flags().BoolP("quiet", "q", false, "print nothing unless something fails")
+	backupCmd.Flags().Bool("prune", false, "remove the copies of workspaces that no longer exist")
+	backupCmd.Flags().String("restore", "", "copy this workspace's files back from the backup")
+	backupCmd.Flags().Bool("force", false, "with --restore: overwrite files that are newer than their copy")
+	_ = backupCmd.RegisterFlagCompletionFunc("restore", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+		var names []string
+		dirs, _ := filepath.Glob(filepath.Join(cfg.BackupDir, "workspace", "*"))
+		for _, d := range dirs {
+			names = append(names, filepath.Base(d))
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
+	})
+
 	cmd.AddCommand(
+		backupCmd,
 		func() *cobra.Command {
 			c := remindCmd(statePath)
 			c.Flags().StringP("name", "n", "", "the reminder's name, instead of one made from its first words")

@@ -17,7 +17,9 @@
       "Bash(ws help)",
       "Bash(ws help *)",
       "Bash(ws view *)",
-      "Bash(ws diff *)"
+      "Bash(ws diff *)",
+      "Bash(ws backup)",
+      "Bash(ws backup -q)"
     ],
     "ask": [
       "Bash(ws send *)",
@@ -33,7 +35,10 @@
       "Bash(ws project new *)",
       "Bash(ws resume)",
       "Bash(ws resume *)",
-      "Bash(ws stop)"
+      "Bash(ws stop)",
+      "Bash(ws backup --restore *)",
+      "Bash(ws backup --prune)",
+      "Bash(ws backup --prune *)"
     ],
     "deny": [
       "Edit(~/sandbox/workspace/**)",

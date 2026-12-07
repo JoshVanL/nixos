@@ -6,7 +6,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens;
+    inherit (cfg) groups forkOwner ownerTokens backupDir;
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -43,6 +43,18 @@ in {
       type = types.attrsOf (types.listOf types.str);
       default = {};
       description = "Named groups of repos. e.g. { daprgo = [ \"dapr/dapr\" \"dapr/kit\" ]; }";
+    };
+
+    backupDir = mkOption {
+      type = types.str;
+      default = "";
+      example = "/persist/home/.local/share/ws";
+      description = ''
+        Where `ws` copies each workspace's plans and drafts (its top-level
+        Markdown) and its own state, every 10 minutes. Workspaces are kept
+        where they are not backed up; this should be somewhere that is.
+        Empty for off.
+      '';
     };
 
     forkOwner = mkOption {
@@ -88,6 +100,11 @@ in {
       "L+ /home/${config.me.username}/sandbox - - - - /keep/home/sandbox"
       # Where the control Claude of `ws control` and `ws brief` runs (pkgs/ws).
       "d /keep/home/sandbox/control 0755 ${config.me.username} wheel - -"
+    ] ++ optionals (cfg.backupDir != "") [
+      # Its parents first, so that they are the user's too.
+      "d ${dirOf (dirOf cfg.backupDir)} 0755 ${config.me.username} wheel - -"
+      "d ${dirOf cfg.backupDir} 0755 ${config.me.username} wheel - -"
+      "d ${cfg.backupDir} 0755 ${config.me.username} wheel - -"
     ];
 
     environment.etc."ws/config.json".text = builtins.toJSON wsConfig;

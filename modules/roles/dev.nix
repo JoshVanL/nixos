@@ -36,6 +36,8 @@ in {
       shell.cdgo = {
         enable = true;
         forkOwner = "joshvanl";
+        # On the dataset that is uploaded; the workspaces themselves are not.
+        backupDir = "/persist/home/.local/share/ws";
         # Read-only tokens: sessions draft, they never push or post.
         ownerTokens.diagridio = "GH_TOKEN_DIAGRIDIO";
         sandbox = {

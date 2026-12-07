@@ -1456,3 +1456,92 @@ func TestReminders(t *testing.T) {
 		t.Errorf("popup: %s %s %s", u, title, body)
 	}
 }
+
+func TestBackup(t *testing.T) {
+	home := t.TempDir()
+	w := world{root: filepath.Join(home, "sandbox", "workspace"), statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	template := filepath.Join(home, "template.md")
+	cfg := config{BackupDir: filepath.Join(home, "backup"), ClaudeMD: template}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(template, "template\n")
+	write(filepath.Join(w.root, "proj", "PROJECT.md"), "# Goal\n")
+	write(filepath.Join(w.root, "proj", "replies-1.md"), "reply\n")
+	write(filepath.Join(w.root, "proj", "CLAUDE.md"), "template\n")           // unchanged template
+	write(filepath.Join(w.root, "edited", "CLAUDE.md"), "template, edited\n") // changed: kept
+	write(filepath.Join(w.root, "proj", "dapr", "README.md"), "a clone's file\n")
+	write(filepath.Join(w.root, "proj", ".claude", "settings.json"), "{}")
+	write(filepath.Join(w.root, "proj", "notes.txt"), "not markdown\n")
+	write(filepath.Join(w.root, "proj", "huge.md"), strings.Repeat("x", backupMax+1))
+	write(w.statePath, `{"parked":{}}`)
+	write(filepath.Join(filepath.Dir(w.statePath), "running.json"), "[]")
+
+	copied, err := backup(w, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(copied)
+	want := []string{"workspace/edited/CLAUDE.md", "workspace/proj/PROJECT.md", "workspace/proj/replies-1.md", "ws/running.json", "ws/state.json"}
+	if !slices.Equal(copied, want) {
+		t.Fatalf("copied %v, want %v", copied, want)
+	}
+	if again, _ := backup(w, cfg); len(again) != 0 {
+		t.Errorf("a second pass copied %v", again)
+	}
+	if age, ok := backupAge(cfg, time.Now()); !ok || age > time.Minute {
+		t.Errorf("backupAge: %v %v", age, ok)
+	}
+
+	// A changed file is copied again.
+	later := time.Now().Add(time.Minute)
+	write(filepath.Join(w.root, "proj", "PROJECT.md"), "# Goal\n- [ ] 1. wave\n")
+	_ = os.Chtimes(filepath.Join(w.root, "proj", "PROJECT.md"), later, later)
+	if again, _ := backup(w, cfg); !slices.Equal(again, []string{"workspace/proj/PROJECT.md"}) {
+		t.Errorf("after a change: %v", again)
+	}
+
+	// A workspace deleted by mistake keeps its copy, and can be restored.
+	if err := os.RemoveAll(filepath.Join(w.root, "proj")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backup(w, cfg); err != nil {
+		t.Fatal(err)
+	}
+	restored, kept, err := backupRestore(w, cfg, "proj", false)
+	slices.Sort(restored)
+	if err != nil || !slices.Equal(restored, []string{"PROJECT.md", "replies-1.md"}) || len(kept) != 0 {
+		t.Fatalf("restore: %v %v %v", restored, kept, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(w.root, "proj", "PROJECT.md")); string(b) != "# Goal\n- [ ] 1. wave\n" {
+		t.Errorf("restored content: %q", b)
+	}
+	// A file edited since is not overwritten without force.
+	newer := time.Now().Add(time.Hour)
+	write(filepath.Join(w.root, "proj", "PROJECT.md"), "newer work\n")
+	_ = os.Chtimes(filepath.Join(w.root, "proj", "PROJECT.md"), newer, newer)
+	if restored, kept, _ := backupRestore(w, cfg, "proj", false); len(restored) != 0 || !slices.Equal(kept, []string{"PROJECT.md"}) {
+		t.Errorf("restore over newer: %v %v", restored, kept)
+	}
+	if _, _, err := backupRestore(w, cfg, "../x", false); err == nil {
+		t.Errorf("a path was accepted as a workspace name")
+	}
+
+	// Prune removes only the copies of workspaces that are gone.
+	if err := os.RemoveAll(filepath.Join(w.root, "edited")); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := backupPrune(w, cfg); err != nil || !slices.Equal(removed, []string{"edited"}) {
+		t.Errorf("prune: %v %v", removed, err)
+	}
+	// Off: nothing happens, and it is not an error.
+	if copied, err := backup(w, config{}); err != nil || copied != nil {
+		t.Errorf("with no destination: %v %v", copied, err)
+	}
+}

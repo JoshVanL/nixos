@@ -22,6 +22,7 @@ type config struct {
 	ClaudeMD              string              `json:"claudeMd"`              // the CLAUDE.md copied into a new workspace
 	Tokens                map[string]string   `json:"tokens"`                // environment variables for every sandbox, each read from a file
 	OwnerTokens           map[string]string   `json:"ownerTokens"`           // for an owner with private repos: the Tokens variable that reads them
+	BackupDir             string              `json:"backupDir"`             // where `ws backup` copies plans, drafts and state; "" for off
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 }
 

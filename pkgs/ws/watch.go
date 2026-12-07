@@ -168,7 +168,8 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt time.Time
+	var jobsAt, ghAt, briefAt, backupAt time.Time
+	cfg := loadConfig()
 	briefing := make(chan struct{}, 1)
 	// Slow work (the Claude CLI, the network) runs beside the loop and hands
 	// its result over here, so the bar's clock and the popups keep moving.
@@ -220,6 +221,15 @@ func watch(w world, home string) {
 			go func() {
 				if _, err := refreshGitHub(); err != nil {
 					fmt.Fprintf(os.Stderr, "GitHub inbox not updated: %s\n", err)
+				}
+			}()
+		}
+		// Plans, drafts and state, to where the machine's backups reach.
+		if cfg.BackupDir != "" && now.Sub(backupAt) > 10*time.Minute {
+			backupAt = now
+			go func() {
+				if _, err := backup(w, cfg); err != nil {
+					fmt.Fprintf(os.Stderr, "backup: %s\n", err)
 				}
 			}()
 		}
