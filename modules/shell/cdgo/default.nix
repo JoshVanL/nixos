@@ -111,9 +111,9 @@ in {
             command ws "$@"
           fi
         }
-        # In a shell the ws list opened (key t): say where, and how to go back.
+        # In a shell the ws list opened (key t): say where.
         if [ -n "''${WS_SHELL:-}" ]; then
-          PROMPT="[ws:$WS_SHELL, exit returns] $PROMPT"
+          PROMPT="[ws:$WS_SHELL] $PROMPT"
         fi
         # A file rather than $(...), which would swallow --help and the
         # interactive shell of --sandbox.
