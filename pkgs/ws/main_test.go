@@ -1225,7 +1225,7 @@ func TestCompactAndPreview(t *testing.T) {
 	text := func(segs []seg) string {
 		var t []string
 		for _, s := range segs {
-			t = append(t, s.text+"/"+map[string]string{red: "red", green: "green", cyan: "cyan", yellow: "yellow", dim: "dim", "": "plain"}[s.colour])
+			t = append(t, s.text+"/"+map[string]string{red: "red", green: "green", yellow: "yellow", dim: "dim", "": "plain"}[s.colour])
 		}
 		return strings.Join(t, " ")
 	}
@@ -1233,7 +1233,7 @@ func TestCompactAndPreview(t *testing.T) {
 		0: "review/plain draft ready/green",
 		2: "changes requested/red",
 		3: "CI failing/red question/red",
-		4: "working/cyan wave 2/5/dim 1 PR/yellow",
+		4: "working/green wave 2/5/dim 1 PR/yellow",
 	} {
 		if got := text(tag(rs[i], kidsOf(rs, rs[i]))); got != want {
 			t.Errorf("tag of row %d = %q, want %q", i, got, want)

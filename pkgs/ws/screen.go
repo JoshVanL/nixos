@@ -41,7 +41,6 @@ var groups = []struct {
 
 const (
 	red     = "\033[31m"
-	cyan    = "\033[36m"
 	yellow  = "\033[33m"
 	green   = "\033[32m"
 	dim     = "\033[2m"
@@ -380,7 +379,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 }
 
 // seg is a piece of a row's tag, with the colour that says what it means:
-// red waits on an answer, green is ready to act on, cyan is Claude at work,
+// red waits on an answer, green is ready to act on or Claude at work,
 // yellow is the user's move, dim is the rest.
 type seg struct{ text, colour string }
 
@@ -406,7 +405,7 @@ func tag(r row, kids []row) []seg {
 		case "draft ready":
 			out = append(out, seg{r.Stage, green})
 		case "Claude is working on it":
-			out = append(out, seg{"working", cyan})
+			out = append(out, seg{"working", green})
 		case "Claude has a question":
 			out = append(out, seg{"question", red})
 		case "draft saved, session stopped":
@@ -436,7 +435,7 @@ func tag(r row, kids []row) []seg {
 	case "blocked":
 		out = append(out, seg{"blocked", red})
 	case "busy":
-		out = append(out, seg{"working", cyan})
+		out = append(out, seg{"working", green})
 	case "idle", "idle+shell":
 		out = append(out, seg{"idle", yellow})
 	case "stalled", "untracked":
