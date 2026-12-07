@@ -1310,6 +1310,7 @@ type row struct {
 	Project, Parent, Goal, Wave  string
 	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
 	Lead                         bool      // the row the project's GitHub rows follow
+	ReviewOf                     string    // a review workspace's row: the pull request it reviews
 	LastText                     string    // a session: what Claude last said, for the preview
 	Stage                        string    // a pull request reviewed in its own workspace: how far that is
 	Drafted                      bool      // its review workspace holds a conversation, running or not
@@ -1806,7 +1807,30 @@ func currentWorkspace(root string) (string, error) {
 	return filepath.Join(root, ws), nil
 }
 
+var reviewDir = regexp.MustCompile(`^(.+)-pr-(\d+)$`)
+
+// reviewOf is the pull request a review workspace (<repo>-pr-<number>) is
+// for, from where its clone came from, or "".
+func reviewOf(dir string) string {
+	m := reviewDir.FindStringSubmatch(filepath.Base(dir))
+	if m == nil {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, m[1], ".git", "config"))
+	if err != nil {
+		return ""
+	}
+	u := regexp.MustCompile(`url = (?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?\s`).FindStringSubmatch(string(b) + "\n")
+	if u == nil {
+		return ""
+	}
+	return u[1] + "/" + u[2] + "#" + m[2]
+}
+
+var reviews memo[string]
+
 func describe(r *row, dir string) {
+	r.ReviewOf = reviews.get(dir, time.Hour, func() string { return reviewOf(dir) })
 	if b, err := os.ReadFile(filepath.Join(dir, "HANDOVER.md")); err == nil {
 		r.Task, r.Next = parseHandover(string(b))
 	}

@@ -178,6 +178,12 @@ func target(r row) string {
 
 func keyAction(key string, r row) action {
 	name := target(r)
+	// A review workspace's session stands for its pull request too, when the
+	// pull request has no row of its own (marked done, or no longer waiting).
+	pr := r.PR
+	if pr == "" {
+		pr = r.ReviewOf
+	}
 	outside := fmt.Sprintf("%s runs in a plain terminal, outside ws: go to its window", r.Name())
 	switch key {
 	case "enter":
@@ -191,15 +197,15 @@ func keyAction(key string, r row) action {
 		}
 		return action{run: []string{"next", name}}
 	case "v", "f", "P":
-		if r.Kind != "github" {
-			return action{note: "v, f and P are for a pull request: pick a GitHub row"}
+		if pr == "" {
+			return action{note: "v, f and P are for a pull request: pick a pull request or a review of one"}
 		}
-		return action{run: []string{map[string]string{"v": "view", "f": "diff", "P": "post"}[key], r.PR}}
+		return action{run: []string{map[string]string{"v": "view", "f": "diff", "P": "post"}[key], pr}}
 	case "b":
-		if r.Kind != "github" {
-			return action{note: "b opens a pull request in the browser: pick a GitHub row"}
+		if pr == "" {
+			return action{note: "b opens a pull request in the browser: pick a pull request or a review of one"}
 		}
-		return action{quiet: []string{"web", r.PR}, note: "opened " + r.PR + " in the browser"}
+		return action{quiet: []string{"web", pr}, note: "opened " + pr + " in the browser"}
 	case "p":
 		if r.Project == "" {
 			return action{note: r.Name() + " is not part of a project"}

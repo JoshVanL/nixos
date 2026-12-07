@@ -891,6 +891,7 @@ func TestUI(t *testing.T) {
 		{"v", 2, "view dapr/dapr#2"},
 		{"b", 2, "web dapr/dapr#2"},
 		{"b", 0, ""},
+		{"b", 4, ""},
 		{"f", 2, "diff dapr/dapr#2"},
 		{"v", 0, ""},
 		{"p", 1, "project proj"},
@@ -1356,5 +1357,37 @@ func TestPopup(t *testing.T) {
 		if got := [3]string{u, title, body}; got != want {
 			t.Errorf("%q: got %q, want %q", note, got, want)
 		}
+	}
+}
+
+func TestReviewOf(t *testing.T) {
+	root := t.TempDir()
+	conf := filepath.Join(root, "cli-pr-1734", "cli", ".git", "config")
+	if err := os.MkdirAll(filepath.Dir(conf), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for url, want := range map[string]string{
+		"https://github.com/dapr/cli":       "dapr/cli#1734",
+		"git@github.com:dapr/cli.git":       "dapr/cli#1734",
+		"ssh://git@github.com/dapr/cli.git": "dapr/cli#1734",
+		"https://example.com/dapr/cli":      "",
+	} {
+		if err := os.WriteFile(conf, []byte("[remote \"origin\"]\n\turl = "+url+"\n\tfetch = +refs/heads/*\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := reviewOf(filepath.Join(root, "cli-pr-1734")); got != want {
+			t.Errorf("%s: got %q, want %q", url, got, want)
+		}
+	}
+	if got := reviewOf(filepath.Join(root, "my-task")); got != "" {
+		t.Errorf("a plain workspace reviews %q", got)
+	}
+	// Its session's row acts on the pull request.
+	r := row{Kind: "session", State: "idle", Workspace: "cli-pr-1734", Sandbox: "cli-pr-1734", ReviewOf: "dapr/cli#1734"}
+	if a := keyAction("b", r); strings.Join(a.quiet, " ") != "web dapr/cli#1734" {
+		t.Errorf("b: %+v", a)
+	}
+	if a := keyAction("v", r); strings.Join(a.run, " ") != "view dapr/cli#1734" {
+		t.Errorf("v: %+v", a)
 	}
 }

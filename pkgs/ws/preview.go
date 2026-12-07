@@ -61,6 +61,8 @@ func previewKeys(r row) string {
 		return "enter open its session   v view   f diff   b browser   P post   t terminal   d done   z snooze"
 	case target(r) == "":
 		return "this session runs in a plain terminal, outside ws"
+	case r.ReviewOf != "":
+		return "enter open   v view   f diff   b browser   P post   n next steps   t terminal   d done   z snooze"
 	case r.Project != "":
 		return "enter open   n next steps   p project   t terminal   d done   z snooze"
 	}
@@ -137,6 +139,10 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		state := r.State
 		if state == "-" {
 			state = "no session"
+		}
+		if r.ReviewOf != "" {
+			m := prRE.FindStringSubmatch(r.ReviewOf)
+			field("Reviews", fmt.Sprintf("%s  https://github.com/%s/%s/pull/%s", r.ReviewOf, m[1], m[2], m[3]))
 		}
 		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
 		if r.Workspace != "" && r.Workspace != r.Name() {

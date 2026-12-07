@@ -412,6 +412,9 @@ func tag(r row, kids []row) []seg {
 		}
 		return out
 	}
+	if r.ReviewOf != "" {
+		out = append(out, seg{"review of " + r.ReviewOf, dim})
+	}
 	switch r.State {
 	case "waiting":
 		out = append(out, seg{"question", red})
