@@ -210,9 +210,12 @@ func post(w world, name string) error {
 
 	// Replies and comments a session drafted in the workspace.
 	var ds []draft
+	var staged stagedReview
+	hasStaged := false
 	if dir, err := pathOf(w, pr); err == nil {
 		if ws := workspaceOf(w.root, dir); ws != "" {
 			ds = findDrafts(filepath.Join(w.root, ws), pr)
+			staged, hasStaged = findStagedReview(filepath.Join(w.root, ws), num)
 		}
 	}
 	if len(ds) > 0 {
@@ -285,10 +288,38 @@ func post(w world, name string) error {
 	}
 	pending := false
 	for _, r := range reviews {
+		pending = pending || (r.State == "PENDING" && strings.EqualFold(r.User.Login, me.Login))
+	}
+
+	// A review a session staged in the workspace: created as a draft, then
+	// read and submitted by the user in the browser.
+	switch {
+	case hasStaged && pending:
+		fmt.Printf("\n%sA review is staged in %s, but you already have a draft review on %s and GitHub allows one.%s\nSubmit or discard that one first (below, or in the browser).\n", yellow, filepath.Base(staged.Dir), pr, reset)
+	case hasStaged:
+		fmt.Printf("\n%sReview staged for %s%s (%s): %d inline comments\n", bold, pr, reset, filepath.Base(staged.Dir), len(staged.Comments))
+		if staged.Body != "" {
+			fmt.Printf("%s\n", indent(staged.Body))
+		}
+		for _, c := range staged.Comments {
+			fmt.Printf("\n  %s%s:%d%s\n%s\n", bold, c.Path, c.Line, reset, indent(c.Body))
+		}
+		if a := ask("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o: "); a == "y" || a == "yes" {
+			if err := staged.create(repo, num); err != nil {
+				fmt.Printf("%sNot created: %s%s\n", red, err, reset)
+			} else {
+				url := "https://github.com/" + repo + "/pull/" + num + "/files"
+				fmt.Printf("%sDraft created.%s Nobody else sees it yet.\nRead and edit it at %s, then press \"Finish your review\" there (or run ws post again to submit it from here).\n", green, reset, url)
+				_ = exec.Command("xdg-open", url).Start()
+				return nil
+			}
+		}
+	}
+
+	for _, r := range reviews {
 		if r.State != "PENDING" || !strings.EqualFold(r.User.Login, me.Login) {
 			continue
 		}
-		pending = true
 		var cs []reviewComment
 		_ = ghJSON(&cs, fmt.Sprintf("repos/%s/pulls/%s/reviews/%d/comments?per_page=100", repo, num, r.ID))
 		fmt.Printf("\n%sPending review on %s%s: %d inline comments\n", bold, pr, reset, len(cs))
@@ -314,8 +345,8 @@ func post(w world, name string) error {
 		posted++
 	}
 
-	if len(ds) == 0 && !pending {
-		fmt.Printf("Nothing drafted for %s: no replies in its workspace's Markdown files, and no pending review on GitHub.\nHave its session draft them: ws open %s\n", pr, pr)
+	if len(ds) == 0 && !pending && !hasStaged {
+		fmt.Printf("Nothing drafted for %s: no replies or staged review in its workspace, and no draft review on GitHub.\nHave its session draft them: ws open %s (R in the list asks it for a review)\n", pr, pr)
 		return nil
 	}
 	fmt.Printf("\n%d posted.\n", posted)

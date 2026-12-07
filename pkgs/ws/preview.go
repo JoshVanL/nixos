@@ -58,13 +58,13 @@ var drafts memo[int]
 func previewKeys(r row) string {
 	switch {
 	case r.Kind == "github":
-		return "enter open its session   v view   f diff   b browser   P post   t terminal   d done   z snooze"
+		return "enter open its session   v view   f diff   P post   R review   b browser   t terminal   d done   z snooze"
 	case r.Kind == "reminder":
 		return "d done (removes it)   z remind me again in an hour"
 	case target(r) == "":
 		return "this session runs in a plain terminal, outside ws"
 	case r.ReviewOf != "":
-		return "enter open   v view   f diff   b browser   P post   n next steps   t terminal   d done   z snooze"
+		return "enter open   v view   f diff   P post   R review   b browser   n next steps   t terminal   d done   z snooze"
 	case r.Project != "":
 		return "enter open   n next steps   p project   t terminal   d done   z snooze"
 	}
@@ -124,6 +124,11 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 			if n := drafts.get(dir+" "+r.PR, 10*time.Second, func() int { return len(findDrafts(dir, r.PR)) }); n > 0 {
 				field("Drafted", fmt.Sprintf("%d replies ready to post: P", n))
 			}
+			if m := prRE.FindStringSubmatch(r.PR); m != nil {
+				if rv, ok := findStagedReview(dir, m[3]); ok {
+					field("Review", fmt.Sprintf("staged with %d inline comments: P creates it as a draft on GitHub", len(rv.Comments)))
+				}
+			}
 		} else {
 			field("Workspace", "none yet: enter starts a session on it")
 		}
@@ -158,6 +163,9 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		if r.ReviewOf != "" {
 			m := prRE.FindStringSubmatch(r.ReviewOf)
 			field("Reviews", fmt.Sprintf("%s  https://github.com/%s/%s/pull/%s", r.ReviewOf, m[1], m[2], m[3]))
+			if rv, ok := findStagedReview(filepath.Join(root, r.Workspace), m[3]); ok {
+				field("Review", fmt.Sprintf("staged with %d inline comments: P creates it as a draft on GitHub", len(rv.Comments)))
+			}
 		}
 		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
 		if r.Workspace != "" && r.Workspace != r.Name() {

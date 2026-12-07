@@ -204,6 +204,11 @@ func keyAction(key string, r row) action {
 			return action{note: "n asks a session for your next steps: pick a session or workspace row"}
 		}
 		return action{run: []string{"next", name}}
+	case "R":
+		if pr == "" || name == "" {
+			return action{note: "R asks a session to stage its review of a pull request: pick a pull request with a session, or a review"}
+		}
+		return action{quiet: []string{"send", name, "/draft-pr-review"}, note: "asked " + name + " to stage its review; P creates it as a draft on GitHub once it is ready"}
 	case "v", "f", "P":
 		if pr == "" {
 			return action{note: "v, f and P are for a pull request: pick a pull request or a review of one"}
@@ -613,9 +618,11 @@ const uiHelp = `
                  its clone), for diffs, commits and pushes; exit comes back
   n              ask the row's session for your exact next steps (ws next)
   v, f           view the pull request with comments and checks; its diff
+  R              ask the row's session to stage its review (/draft-pr-review)
+  P              post what was drafted for the pull request, each after you
+                 confirm: replies, and a staged review, which is created as a
+                 draft only you see and opened in the browser to submit
   b              open the pull request in the browser
-  P              post what its session drafted (replies, a pending review),
-                 each after you confirm it
   p              the row's project: waves and pull requests
   d, u           done: hide the row (a pull request until new activity); undo
   z              snooze the row for an hour

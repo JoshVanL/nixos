@@ -113,7 +113,9 @@ and a `state`:
 | re-review | GitHub: a pull request Josh reviewed has new commits or replies |
 
 Posting is Josh's: `ws post <pr>` walks him through the replies and the
-pending review a session drafted and posts what he confirms. You cannot run
+pending review a session drafted and posts what he confirms. A review a
+session staged in its workspace (a `pr<n>-review` directory) is created
+there as a draft only Josh sees, and opened in his browser to submit. You cannot run
 it. When drafts are ready, give him that command.
 
 A pull request reviewed in its own workspace (`<repo>-pr-<number>`) has a

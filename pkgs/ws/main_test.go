@@ -1894,3 +1894,40 @@ func TestUIInboxMoves(t *testing.T) {
 		t.Fatalf("up selected %s", r.PR)
 	}
 }
+
+// A review a session staged in the workspace is read for ws post, and is
+// not offered again once it has been created on GitHub.
+func TestFindStagedReview(t *testing.T) {
+	ws := t.TempDir()
+	dir := filepath.Join(ws, "pr4723-review")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"body.md":       "Thanks. Details inline.\n",
+		"02-second.md":  "pkg/b.go:7\n\nSecond.\n",
+		"01-first.md":   "pkg/a b.go:12\n\nFirst,\nover two lines.\n",
+		"notes.md":      "# not a comment\n",
+		"03-no-body.md": "pkg/c.go:1\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rv, ok := findStagedReview(ws, "4723")
+	if !ok || rv.Body != "Thanks. Details inline." || len(rv.Comments) != 2 {
+		t.Fatalf("staged review: %v %+v", ok, rv)
+	}
+	if c := rv.Comments[0]; c.Path != "pkg/a b.go" || c.Line != 12 || c.Side != "RIGHT" || c.Body != "First,\nover two lines." {
+		t.Errorf("first comment: %+v", c)
+	}
+	if _, ok := findStagedReview(ws, "99"); ok {
+		t.Error("found a review staged for another pull request")
+	}
+	if err := os.WriteFile(filepath.Join(dir, createdMark), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findStagedReview(ws, "4723"); ok {
+		t.Error("a review already created on GitHub is offered again")
+	}
+}

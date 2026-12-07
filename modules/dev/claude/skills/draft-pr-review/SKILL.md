@@ -26,7 +26,9 @@ submits a review and never passes an `event` to the API.
    been pushed since, re-check every line number against the current diff.
 
 2. **Write the comments directory** in the scratchpad, e.g.
-   `<scratchpad>/pr<n>-review/`:
+   `<scratchpad>/pr<n>-review/`. In a `ws` workspace (`CDGO_WORKSPACE` is
+   set), write it at `$CDGO_WORKSPACE/pr<n>-review/` instead, where `ws post`
+   finds it:
 
    - `body.md`: the review summary, two to four sentences. Thank the author,
      name the one or two things that block merge, mention the biggest
@@ -70,8 +72,12 @@ submits a review and never passes an `event` to the API.
    The script refuses to run if the user already has a pending review on the
    PR (GitHub allows one per user) and prints how to delete it.
 
-   If the workspace rules forbid any write to GitHub from Claude, do not run
-   this step. Give the user the exact command instead and stop.
+   In a `ws` workspace (`CDGO_WORKSPACE` is set), or wherever the rules
+   forbid Claude writing to GitHub, do not run this step. The user creates
+   the draft: in a `ws` workspace by pressing `P` on the pull request in `ws`
+   (or `ws post <owner/repo>#<n>`), which reads the comments directory,
+   creates the pending review and opens the browser; elsewhere with the
+   exact command, which you give them.
 
 6. **Report.** Tell the user: the review is a draft only they can see, the
    number of inline comments, the URL
