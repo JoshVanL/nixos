@@ -146,6 +146,11 @@ EOF
       ExecStart = sys.exec;
     } // optionalAttrs (sys.type == "oneshot") {
       RemainAfterExit = true;
+    } // optionalAttrs (sys.restart or false) {
+      # Started again if it ever stops, after a pause so that a fault which
+      # repeats does not spin.
+      Restart = "always";
+      RestartSec = 5;
     };
   };
 
@@ -265,15 +270,27 @@ in {
           exec = "${pkgs.picom}/bin/picom --backend glx";
           after = afterXrandr;
         };
-        # The bar text. With cdgo, `ws` adds the sessions that need attention.
+      } // (if config.me.shell.cdgo.enable then {
+        # ws's watcher. Much depends on it staying up: the bar text, the
+        # notifications, the snapshot every `ws` reads, the list `ws resume`
+        # works from, and the copies of plans and drafts for the backup.
+        ws-watch = mkSystemd {
+          type = "simple";
+          desc = "ws: bar, notifications, the list's snapshot and backups";
+          exec = "${pkgs.ws}/bin/ws watch";
+          after = afterXrandr;
+          restart = true;
+        };
+      } else {
+        # The bar text: the date and time.
         xpropdate = mkSystemd {
           type = "simple";
           desc = "set WM_NAME to the bar text";
-          exec = if config.me.shell.cdgo.enable
-            then "${pkgs.ws}/bin/ws watch"
-            else "${pkgs.xpropdate}/bin/xpropdate";
+          exec = "${pkgs.xpropdate}/bin/xpropdate";
           after = afterXrandr;
+          restart = true;
         };
+      }) // {
         dunst = mkSystemd {
           type = "simple";
           desc = "dunst notifications";
