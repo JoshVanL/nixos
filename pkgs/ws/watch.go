@@ -16,6 +16,7 @@ type watcher struct {
 	root   string
 	status map[string]string // session ID to last seen status
 	level  map[string]string // row ID to last seen level
+	said   map[string]bool   // sessions that say where they stand, by ID
 	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
 	warned map[string]bool   // account limits already warned about, by limit and reset
 
@@ -69,6 +70,9 @@ func (w *watcher) step(sessions []session, focused string) (notes []string) {
 		if w.quiet != nil && w.quiet(ws) {
 			continue
 		}
+		if w.said[s.SessionID] {
+			continue // it says itself where it stands: moved reports that
+		}
 		name := ws
 		switch {
 		case ws == "" && s.Name != "":
@@ -88,22 +92,44 @@ func (w *watcher) step(sessions []session, focused string) (notes []string) {
 	return notes
 }
 
-// cold returns a notification for each row that has waited on the user long
-// enough to move from YOUR TURN to NEEDS YOU NOW since the last call.
-func (w *watcher) cold(rs []row, now time.Time) (notes []string) {
+// moved returns a notification for each row that has come to need the user
+// since the last call: a session that says it is asking or blocked, one with
+// something for them to review, and one whose wait on others is over. A
+// session that only went to wait on CI or an author is no news. The row whose
+// window has the focus is being looked at already.
+func (w *watcher) moved(rs []row, focused string) (notes []string) {
 	level := map[string]string{}
+	said := map[string]bool{}
 	for _, r := range rs {
 		id := r.SessionID
 		if id == "" {
 			id = r.Kind + ":" + r.Name()
 		}
 		level[id] = r.Level
-		// A project raised by one of its pull requests: that row says it.
-		if w.level[id] == turn && r.Level == act && !r.Raised {
-			notes = append(notes, fmt.Sprintf("Going cold: %s has waited %s", r.Name(), ago(now.Sub(r.since()))))
+		if r.Eff == "" {
+			continue // step speaks for a session that does not say where it stands
+		}
+		said[r.SessionID] = true
+		was, known := w.level[id]
+		if !known || was == r.Level || resolve(r.Workspace) == resolve(focused) {
+			continue
+		}
+		what := r.Note
+		if what == "" {
+			what = r.Line
+		}
+		switch {
+		case r.Level == act && what == "": // a question on its screen
+			notes = append(notes, fmt.Sprintf("Needs you: %s: has a question for you", r.Name()))
+		case r.Level == act:
+			notes = append(notes, fmt.Sprintf("Needs you: %s: %s: %s", r.Name(), r.Eff, what))
+		case r.Level == turn && what == "":
+			notes = append(notes, fmt.Sprintf("To review: %s: finished", r.Name()))
+		case r.Level == turn:
+			notes = append(notes, fmt.Sprintf("To review: %s: %s", r.Name(), what))
 		}
 	}
-	w.level = level
+	w.level, w.said = level, said
 	return notes
 }
 
@@ -153,13 +179,18 @@ func popup(note string) (urgency, title, body string) {
 	switch {
 	case strings.HasPrefix(note, "Reminder: "): // first: its text may end like the others
 		return "critical", "Reminder", strings.TrimPrefix(note, "Reminder: ")
+	// By their start first: a session's own line ends them, and may end
+	// like one of the notes told by their ending below.
+	case strings.HasPrefix(note, "Needs you: "):
+		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "Needs you: "), ": ")
+		return "critical", name, rest
+	case strings.HasPrefix(note, "To review: "):
+		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "To review: "), ": ")
+		return "normal", name, "for you to review: " + rest
 	case strings.HasSuffix(note, " needs input"):
 		return "critical", strings.TrimSuffix(note, " needs input"), "has a question for you"
 	case strings.HasSuffix(note, " finished"):
 		return "normal", strings.TrimSuffix(note, " finished"), "finished: your turn"
-	case strings.HasPrefix(note, "Going cold: "):
-		name, rest, _ := strings.Cut(strings.TrimPrefix(note, "Going cold: "), " ")
-		return "critical", name, "still waiting: " + rest
 	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped"):
 		what, cmd, _ := strings.Cut(note, "; ")
 		if cmd == "" {
@@ -180,7 +211,10 @@ func bar(c map[string]int, now time.Time) string {
 		parts = append(parts, fmt.Sprintf("%d need you", c[act]))
 	}
 	if c[turn] > 0 {
-		parts = append(parts, fmt.Sprintf("%d your turn", c[turn]))
+		parts = append(parts, fmt.Sprintf("%d to review", c[turn]))
+	}
+	if c[yours] > 0 {
+		parts = append(parts, fmt.Sprintf("%d of your PRs", c[yours]))
 	}
 	date := fmt.Sprintf("%s %d/%.2d/%.2d %.2d:%.2d",
 		now.Weekday(), now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute())
@@ -339,8 +373,11 @@ func watch(w world, home string) {
 		}
 
 		notes = append(notes, wt.reminders(rs)...)
-		notes = append(notes, wt.step(sessions, focusedWorkspace())...)
-		for _, note := range append(notes, wt.cold(rs, now)...) {
+		focused := focusedWorkspace()
+		// moved first: it says which sessions step is to leave to it.
+		notes = append(notes, wt.moved(rs, focused)...)
+		notes = append(notes, wt.step(sessions, focused)...)
+		for _, note := range notes {
 			// Best effort: a missing notification daemon must not stop the bar.
 			urgency, title, body := popup(note)
 			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()

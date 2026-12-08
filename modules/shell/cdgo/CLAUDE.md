@@ -6,6 +6,10 @@ For `gh` or GitHub API access to `diagridio` org repos, use `GH_TOKEN="$GH_TOKEN
 NEVER use em dashes (—) in any output, commit messages, comments, strings, or file content. Use commas, parentheses, colons, hyphens, or separate sentences instead.
 ALWAYS use European-style dates (DD/MM/YYYY) in any output, commit messages, comments, strings, or file content. Do not use American-style dates (MM/DD/YYYY).
 
+## Status
+
+Before you stop, say where this stands with `ws status <state> "<one line>"` (states: asking, blocked, review, waiting, done; `ws status --help` explains each). The user's list of sessions shows it, and a turn that ends without it is sent back once.
+
 ## Sandbox
 
 You are running inside a bubblewrap (bwrap) sandbox. Its /tmp is a private tmpfs: the user cannot see it or copy files out of it, and it is wiped when the sandbox exits. This includes Claude Code's scratchpad directory, which lives under /tmp.

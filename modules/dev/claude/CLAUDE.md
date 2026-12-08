@@ -22,8 +22,19 @@ How to apply, before any `go test ./tests/integration/...` run:
 When the `CDGO_WORKSPACE` environment variable is set, keep `$CDGO_WORKSPACE/HANDOVER.md` current. A dashboard reads it to show what each workspace is for.
 
 - Line 1: `# <the task, in one short line>`.
-- A line starting `Next: ` with the single next step, and who it waits on (e.g. `Next: Josh to post the review on dapr/dapr#1234`).
-- Update the `Next:` line whenever the next step changes, and before you stop to wait for input. Create the file if it is missing. The rest of the file is free-form notes.
+- Create the file if it is missing. The rest of the file is free-form notes.
+
+# Workspaces: say where you stand
+
+When `CDGO_WORKSPACE` is set, Josh's list of sessions (`ws`) shows what you say about yourself. Say it with `ws status` whenever it changes, and always before you stop: a turn that ends without it is sent back once.
+
+- `ws status asking "<the question>"`: you need Josh's answer or OK, here in the chat, to go on.
+- `ws status blocked "<what blocks you>" --next "<his exact step>"`: you cannot go on until he does something elsewhere (push, log in, merge, decide).
+- `ws status review "<what there is to read>" --next "<how to see it>"`: you finished something for him to read: a diff, a plan, a drafted review or replies.
+- `ws status waiting "<on what>" --on ci|author|reviewer|other [--pr owner/repo#n]`: you wait on someone or something else and he has nothing to do. With `--pr`, `ws` tells him when CI finishes, the author pushes or a reviewer answers.
+- `ws status done "<what was finished>"`: the task is complete and nothing is left.
+
+Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: make it the question, the blocker or the thing to read, in plain words, with no preamble.
 
 When you draft replies to review comments on a pull request, write them to a Markdown file at the top of `$CDGO_WORKSPACE` (for example `replies-dapr-11146.md`) in this form, which Josh's `ws post` reads to post them after he confirms each one. Never post them yourself.
 
@@ -39,4 +50,4 @@ When `$CDGO_WORKSPACE/PROJECT.md` exists, the workspace is a project landing in 
 - Line 1: `# <the goal>`. Leave it unless Josh changes the goal.
 - Under `## Waves`, one checkbox line per wave, in order: `- [ ] 2. SDK support: dapr/go-sdk#701, dapr/go-sdk#702`.
 - When you open a pull request, add it (`owner/repo#number`) to its wave's line. Tick a wave (`- [x]`) once all its pull requests have merged. Add, split or reorder waves when the plan changes.
-- The rest of the file is free-form notes: decisions, links, what each wave covers. HANDOVER.md still holds the single next step.
+- The rest of the file is free-form notes: decisions, links, what each wave covers. The single next step is what you say with `ws status`.

@@ -35,6 +35,16 @@ let
     CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1";
   };
 
+  # Sessions in a ws sandbox say where they stand with `ws status`, which the
+  # list (ws) and the control Claude read. These hooks keep that current: a
+  # prompt marks the start of a turn, and a turn that ends without the
+  # session having said where it stands is sent back once to do so. Outside a
+  # sandbox the command does nothing.
+  statusHooks = optionalAttrs (cfg.statusHooks && config.me.shell.cdgo.enable) {
+    UserPromptSubmit = [ { hooks = [ { type = "command"; command = "${pkgs.ws}/bin/ws status --hook prompt"; timeout = 10; } ]; } ];
+    Stop = [ { hooks = [ { type = "command"; command = "${pkgs.ws}/bin/ws status --hook stop"; timeout = 10; } ]; } ];
+  };
+
   claudeSettings = pkgs.writeText "claude-settings.json" (builtins.toJSON {
     permissions = {
       deny = [
@@ -67,6 +77,7 @@ let
     };
     effortLevel = "high";
     env = claudeEnv;
+    hooks = statusHooks;
     skipDangerousModePermissionPrompt = true;
     askUserQuestionTimeout = "never";
   });
@@ -74,6 +85,10 @@ let
 in {
   options.me.dev.claude = {
     enable = mkEnableOption "dev.claude";
+    statusHooks = mkEnableOption ''
+      the Claude Code hooks that make every session in a ws sandbox say where
+      it stands (ws status) before a turn ends
+    '';
   };
 
   config = mkIf cfg.enable {
@@ -87,7 +102,8 @@ in {
     # Claude Code writes to settings.json itself, so it cannot be a link.
     # The settings from here are merged over what is there at every
     # activation: these win, and whatever else Claude Code keeps in the file
-    # stays.
+    # stays. The hooks are only ever the ones from here, so that turning
+    # them off removes them.
     # For sessions on the host; the sandbox sets its own (pkgs/ws).
     environment.variables = claudeEnv;
 
@@ -96,7 +112,7 @@ in {
       text = ''
         if [ -d /keep/home/.claude ]; then
           f=/keep/home/.claude/settings.json
-          if [ -s "$f" ] && ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$f" ${claudeSettings} > "$f.new" 2>/dev/null; then
+          if [ -s "$f" ] && ${pkgs.jq}/bin/jq -s '.[1] as $ours | .[0] * $ours | .hooks = ($ours.hooks // {})' "$f" ${claudeSettings} > "$f.new" 2>/dev/null; then
             :
           else
             ${pkgs.coreutils}/bin/cp ${claudeSettings} "$f.new"

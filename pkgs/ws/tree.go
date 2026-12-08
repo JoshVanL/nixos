@@ -224,6 +224,22 @@ func why(r row, kids []row) string {
 		detail = strings.TrimPrefix(detail, "["+r.Stage+"] ")
 	}
 	detail = strings.Join(strings.Fields(strings.ReplaceAll(detail, "**", "")), " ")
+	// What the session says itself, and what ws adds when it sees otherwise.
+	// A project raised by its pull requests is listed for those, not for
+	// what its session says: that case is below.
+	if r.Eff != "" && !r.Raised && (r.Line != "" || r.Note != "") {
+		said := r.Line
+		switch {
+		case r.Note != "" && said != "":
+			said = r.Note + " (it said: " + said + ")"
+		case r.Note != "":
+			said = r.Note
+		}
+		if r.NextStep != "" {
+			said += ". Next: " + r.NextStep
+		}
+		return said
+	}
 	lead := ""
 	switch {
 	case r.Kind == "github" || r.Kind == "reminder":
@@ -231,7 +247,7 @@ func why(r row, kids []row) string {
 		// Its session is not what waits: say which pull requests do.
 		var prs []string
 		for _, k := range kids {
-			if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+			if k.Kind == "github" && needsUser(k.Level) {
 				prs = append(prs, k.PR+" ("+plainTag(tag(k, nil))+")")
 			}
 		}
@@ -244,7 +260,7 @@ func why(r row, kids []row) string {
 	case r.State == "blocked":
 		lead = "Claude is blocked and needs you"
 	case r.State == "idle" || r.State == "idle+shell":
-		lead = "Claude finished its turn and waits for you"
+		lead = "Claude finished its turn without saying what it needs"
 	case r.State == "stalled":
 		lead = "nothing has happened here for a while"
 	}
@@ -277,7 +293,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 	var top []int
 	nameW, tagW, ageW := 0, 0, 0
 	for i, r := range rs {
-		if (r.Parent != "" && leads[r.Parent]) || (r.Level != act && r.Level != turn) {
+		if (r.Parent != "" && leads[r.Parent]) || !needsUser(r.Level) {
 			continue
 		}
 		top = append(top, i)

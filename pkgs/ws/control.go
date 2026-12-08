@@ -159,7 +159,7 @@ func briefPath() string {
 func attentionKey(rs []row) string {
 	var k []string
 	for _, r := range rs {
-		if r.Level == act || r.Level == turn {
+		if needsUser(r.Level) {
 			k = append(k, r.Level+":"+r.Name())
 		}
 	}

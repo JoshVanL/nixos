@@ -186,11 +186,16 @@ func resumeCommand(projectsDir, dir, session string) string {
 	if session == "" {
 		return ""
 	}
-	if skip {
-		return "claude-d --resume " + shellQuote(session)
-	}
-	return "claude --resume " + shellQuote(session)
+	_ = skip // every sandboxed session skips them now: see sandboxClaude
+	return sandboxClaude + " --resume " + shellQuote(session)
 }
+
+// sandboxClaude is how ws starts Claude inside a sandbox: without permission
+// prompts. The sandbox is what limits a session (what it can reach, tokens
+// that only read, no push), so a prompt there protects nothing and only
+// leaves sessions stuck waiting on one. The deny rules in Claude's settings
+// still hold.
+const sandboxClaude = "claude-d"
 
 // resume starts the sandboxes that were running and are not now, each with
 // its Claude conversation resumed. names limits it to those workspaces.

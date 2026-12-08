@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +28,15 @@ func instructions(cfg config, home string) string {
 	if cfg.ClaudeMD != "" {
 		b, _ = os.ReadFile(cfg.ClaudeMD)
 		add("workspace", b)
+	}
+	// The hooks a session runs under are read at its start too.
+	var settings struct {
+		Hooks json.RawMessage `json:"hooks"`
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json")); err == nil && json.Unmarshal(b, &settings) == nil {
+		if h := strings.TrimSpace(string(settings.Hooks)); h != "" && h != "{}" && h != "null" {
+			add("hooks", settings.Hooks)
+		}
 	}
 	skills := filepath.Join(home, ".claude", "skills")
 	entries, _ := os.ReadDir(skills)

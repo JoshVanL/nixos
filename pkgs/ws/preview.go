@@ -168,6 +168,16 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 			}
 		}
 		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
+		// Where the session itself says it stands, and what ws adds.
+		if r.Declared != "" {
+			field("Says", strings.TrimSuffix(r.Declared+": "+r.Line, ": "))
+		}
+		if r.NextStep != "" {
+			field("Next step", r.NextStep)
+		}
+		if r.Note != "" {
+			field("ws sees", r.Note)
+		}
 		if r.Workspace != "" && r.Workspace != r.Name() {
 			field("Workspace", r.Workspace)
 		}
@@ -182,7 +192,7 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		}
 		var need []row
 		for _, k := range kids {
-			if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+			if k.Kind == "github" && needsUser(k.Level) {
 				need = append(need, k)
 			}
 		}

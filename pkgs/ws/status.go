@@ -1,0 +1,259 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// A session says itself where it stands, with `ws status`, since only it
+// knows what its being idle means: finished and to be read, waiting on CI,
+// or nothing left to do. Claude Code hooks keep that current: a prompt marks
+// the start of a turn, and a turn may not end without the session having
+// said where it stands (statusHook). ws shows what was declared only while
+// it agrees with what it can observe (effective).
+
+// declared is what a session says about itself, kept in the workspace.
+type declared struct {
+	State string `json:"state"`          // one of statusStates
+	Line  string `json:"line,omitempty"` // what and why, in a line
+	Next  string `json:"next,omitempty"` // the user's exact next step
+	On    string `json:"on,omitempty"`   // for waiting: ci, author, reviewer or other
+	PR    string `json:"pr,omitempty"`   // the pull request it is about
+	At    int64  `json:"at,omitempty"`   // when it was said, Unix milliseconds
+
+	// For the hooks: when the session's latest turn started (at its prompt,
+	// or for a turn nothing prompted, when the one before ended), when a
+	// turn last ended, and when one was last sent back to say where it
+	// stands. Session is the Claude session the hooks ran for.
+	TurnAt   int64  `json:"turn_at,omitempty"`
+	StopAt   int64  `json:"stop_at,omitempty"`
+	SentBack int64  `json:"sent_back_at,omitempty"`
+	Session  string `json:"session,omitempty"`
+}
+
+// statusStates are the states a session may declare, with what each means.
+var statusStates = [][2]string{
+	{"working", "doing the task (ws shows this by itself while a turn runs)"},
+	{"asking", "you need the user's answer or OK, here in the chat, to go on"},
+	{"blocked", "you cannot go on until the user does something elsewhere: push, log in, merge, decide"},
+	{"review", "you finished something for the user to read: a diff, a plan, a drafted review or replies"},
+	{"waiting", "you wait on someone or something else and the user has nothing to do; say what with --on"},
+	{"done", "the task is complete and nothing is left"},
+}
+
+func statusPath(dir string) string { return filepath.Join(dir, ".ws", "status.json") }
+
+// loadDeclared reads a workspace's status; ok is false when it has none.
+func loadDeclared(dir string) (declared, bool) {
+	var d declared
+	b, err := os.ReadFile(statusPath(dir))
+	if err != nil || json.Unmarshal(b, &d) != nil {
+		return declared{}, false
+	}
+	return d, true
+}
+
+func (d declared) save(dir string) error {
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := statusPath(dir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	// Beside it and renamed: ws reads this file every few seconds.
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// current reports whether the state was declared in the session's latest
+// turn, so that it speaks for where the session stands now. Without the
+// hooks nothing says when a turn began, so nothing declared can be told
+// from something said long ago: it does not count.
+func (d declared) current() bool { return d.State != "" && d.TurnAt > 0 && d.At >= d.TurnAt }
+
+// setStatus records what a session declares.
+func setStatus(dir, state, line, next, on, pr string, now time.Time) error {
+	valid := false
+	for _, s := range statusStates {
+		valid = valid || s[0] == state
+	}
+	if !valid {
+		var list []string
+		for _, s := range statusStates {
+			list = append(list, fmt.Sprintf("  %-8s %s", s[0], s[1]))
+		}
+		return fmt.Errorf("unknown state %q; the states are:\n%s", state, strings.Join(list, "\n"))
+	}
+	line = strings.Join(strings.Fields(line), " ")
+	if line == "" && state != "working" && state != "done" {
+		return fmt.Errorf("say in a line what %s is about: ws status %s \"...\"", state, state)
+	}
+	switch on {
+	case "", "ci", "author", "reviewer", "other":
+	default:
+		return fmt.Errorf("--on is one of ci, author, reviewer, other")
+	}
+	if pr != "" {
+		key, ok := prKey(pr)
+		if !ok {
+			return fmt.Errorf("--pr %q is not a pull request (owner/repo#number, or its URL)", pr)
+		}
+		pr = key
+	}
+	d, _ := loadDeclared(dir)
+	d.State, d.Line, d.Next, d.On, d.PR, d.At = state, line, strings.TrimSpace(next), on, pr, now.UnixMilli()
+	return d.save(dir)
+}
+
+// statusHook is what Claude Code's hooks run. It returns the message for
+// the session and whether the turn must go on (the stop hook's way of
+// sending it back). Whatever goes wrong, the session is let be: a hook must
+// never be what a session is stuck on.
+func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sendBack bool) {
+	var input struct {
+		StopHookActive bool   `json:"stop_hook_active"`
+		SessionID      string `json:"session_id"`
+	}
+	if b, err := io.ReadAll(io.LimitReader(in, 1<<20)); err == nil {
+		_ = json.Unmarshal(b, &input)
+	}
+	d, _ := loadDeclared(dir)
+	switch event {
+	case "prompt":
+		d.TurnAt, d.Session = now.UnixMilli(), input.SessionID
+		_ = d.save(dir)
+	case "stop":
+		// A turn has ended since this one's start was noted: nothing
+		// prompted this one (a background task woke the session), and it
+		// began when that one ended.
+		if d.StopAt > d.TurnAt || d.TurnAt == 0 {
+			d.TurnAt = max(d.StopAt, 1)
+		}
+		if input.SessionID != "" {
+			d.Session = input.SessionID
+		}
+		// Said where it stands this turn, or already sent back for it once
+		// (as Claude Code reports, or as recorded here): let it stop.
+		if d.current() || input.StopHookActive || d.SentBack >= d.TurnAt {
+			d.StopAt = now.UnixMilli()
+			_ = d.save(dir)
+			return "", false
+		}
+		d.SentBack = now.UnixMilli()
+		if d.save(dir) != nil {
+			return "", false // cannot record it: never risk sending back twice
+		}
+		var list []string
+		for _, s := range statusStates[1:] {
+			list = append(list, fmt.Sprintf("  %-8s %s", s[0], s[1]))
+		}
+		return "Before you stop, say where this stands, so the user's list is right. Run one of:\n" +
+			strings.Join(list, "\n") + "\n" +
+			`as: ws status <state> "<one line: what and why>" [--next "<the user's exact next step>"] [--on ci|author|reviewer|other] [--pr owner/repo#n]` + "\n" +
+			"Then stop, without repeating your answer.", true
+	}
+	return "", false
+}
+
+// The states ws shows for a session, from what it declared and what ws
+// sees. Besides the declared ones: stalled, and "" for a session that is at
+// its prompt without having said where it stands.
+const stalledAfter = 2 * time.Minute
+
+// effective is the state to show for a session, and a note when that is not
+// simply what it declared. observed is Claude Code's own status ("busy",
+// "waiting" for a question on screen, "idle", "idle+shell"), since when;
+// ok is whether the session has declared anything.
+func effective(observed string, since time.Time, d declared, ok bool, gh ghCache, now time.Time) (state, note string) {
+	switch observed {
+	case "busy":
+		return "working", ""
+	case "waiting":
+		return "asking", "" // a question or permission prompt is on screen
+	case "idle", "idle+shell":
+	default:
+		return "", ""
+	}
+	if !ok || !d.current() {
+		return "", "finished without saying what it needs"
+	}
+	switch d.State {
+	case "working":
+		if now.Sub(since) > stalledAfter {
+			return "stalled", "says it is working, but is at its prompt"
+		}
+	case "waiting":
+		if over := waitOver(d, gh); over != "" {
+			return "review", "its wait is over: " + over
+		}
+	}
+	return d.State, ""
+}
+
+// waitOver says what a session waiting on a pull request was waiting for,
+// when GitHub shows it has happened since; "" while it has not, or when
+// what it waits on is not something ws can see.
+func waitOver(d declared, gh ghCache) string {
+	if d.PR == "" {
+		return ""
+	}
+	at := time.UnixMilli(d.At)
+	switch d.On {
+	case "ci":
+		// What was read before it said so, or just after, is the run it is
+		// not waiting for: a push takes a moment to show as pending.
+		if gh.Fetched.Before(at.Add(2 * time.Minute)) {
+			return ""
+		}
+		for _, p := range gh.Mine {
+			if !strings.EqualFold(p.PR, d.PR) {
+				continue
+			}
+			switch p.Checks {
+			case "SUCCESS":
+				return "CI passed"
+			case "FAILURE", "ERROR":
+				return "CI failed"
+			}
+		}
+	case "author":
+		for _, it := range gh.Items {
+			if strings.EqualFold(it.PR, d.PR) && it.State == "re-review" && it.Since.After(at) {
+				return "the author pushed or replied"
+			}
+		}
+		if s := gh.Closed[d.PR]; s != "" {
+			return "the pull request is " + strings.ToLower(s)
+		}
+	case "reviewer":
+		for _, it := range gh.Items {
+			if strings.EqualFold(it.PR, d.PR) && it.State == "reply" && it.Since.After(at) {
+				return it.Reason
+			}
+		}
+		for _, p := range gh.Mine {
+			if !strings.EqualFold(p.PR, d.PR) {
+				continue
+			}
+			switch {
+			case p.State == "MERGED":
+				return "it merged"
+			case p.Review == "APPROVED" && p.UpdatedAt.After(at):
+				return "it was approved"
+			case p.Review == "CHANGES_REQUESTED" && p.UpdatedAt.After(at):
+				return "changes were requested"
+			}
+		}
+	}
+	return ""
+}

@@ -112,14 +112,17 @@ func TestRows(t *testing.T) {
 		}, now)
 
 	want := []row{
-		// NEEDS YOU NOW, longest waiting first.
+		// NEEDS YOU, longest waiting first. How long something has waited
+		// never moves it to another section.
 		{Level: act, State: "blocked", Workspace: "/elsewhere", Session: "bg"},
-		{Level: act, State: "review", PR: "dapr/dapr#1"},
 		{Level: act, State: "blocked", Workspace: "/dismissed", Session: "new"},
-		{Level: act, State: "idle", Workspace: "cold-ws"},
 		{Level: act, State: "waiting", Workspace: "waiting-ws", Session: "ask"},
-		{Level: turn, State: "reply", PR: "dapr/dapr#2"},
+		// REVIEW: a pull request to read, and sessions at their prompt.
+		{Level: turn, State: "review", PR: "dapr/dapr#1"},
+		{Level: turn, State: "idle", Workspace: "cold-ws"},
 		{Level: turn, State: "idle+shell", Workspace: "shell-ws"},
+		// YOUR PRS.
+		{Level: yours, State: "reply", PR: "dapr/dapr#2"},
 		{Level: working, State: "busy", Workspace: "busy-ws", Sandbox: "busy-ws"},
 		// QUIET, newest first.
 		{Level: quiet, State: "no-claude", Workspace: "quiet-ws", Sandbox: "quiet-ws"},
@@ -150,10 +153,12 @@ func TestLevels(t *testing.T) {
 		{"waiting", time.Minute, act},
 		{"blocked", time.Minute, act},
 		{"idle", 59 * time.Minute, turn},
-		{"idle", 61 * time.Minute, act},
-		{"idle+shell", 61 * time.Minute, act},
+		{"idle", 61 * time.Minute, turn}, // time moves nothing
+		{"idle+shell", 61 * time.Minute, turn},
 		{"review", 23 * time.Hour, turn},
-		{"reply", 25 * time.Hour, act},
+		{"re-review", 48 * time.Hour, turn},
+		{"reply", 25 * time.Hour, yours},
+		{"ci-fail", time.Minute, yours},
 		{"busy", 48 * time.Hour, working},
 		{"no-claude", 0, quiet},
 		{"-", 0, quiet},
@@ -191,28 +196,41 @@ func TestWatcher(t *testing.T) {
 		t.Errorf("got %q", notes)
 	}
 
-	// Going cold: once, when a row moves from YOUR TURN to NEEDS YOU NOW.
-	now := time.Now()
-	r := row{SessionID: "x", Workspace: "five", Since: now.Add(-61 * time.Minute)}
-	r.Level = act
-	if notes := w.cold([]row{r}, now); len(notes) != 0 {
+	// A session that says where it stands is reported when it comes to
+	// need the user, once, and not when it only goes to wait on others.
+	r := row{SessionID: "x", Workspace: "five", Eff: "working", Level: working}
+	if notes := w.moved([]row{r}, ""); len(notes) != 0 {
 		t.Errorf("first look: got %q", notes)
 	}
-	r.Level = turn
-	w.cold([]row{r}, now)
-	r.Level = act
-	if notes := w.cold([]row{r}, now); len(notes) != 1 || notes[0] != "Going cold: five has waited 1h" {
-		t.Errorf("got %q", notes)
+	r.Eff, r.Level, r.Line, r.On = "waiting", waiting, "CI on the fix", "ci"
+	if notes := w.moved([]row{r}, ""); len(notes) != 0 {
+		t.Errorf("went to wait on CI: got %q", notes)
 	}
-	if notes := w.cold([]row{r}, now); len(notes) != 0 {
+	r.Eff, r.Level, r.Note = "review", turn, "its wait is over: CI failed"
+	if notes := w.moved([]row{r}, ""); len(notes) != 1 || notes[0] != "To review: five: its wait is over: CI failed" {
+		t.Errorf("wait over: got %q", notes)
+	}
+	r.Eff, r.Level, r.Note, r.Line = "blocked", act, "", "cannot push"
+	if notes := w.moved([]row{r}, ""); len(notes) != 1 || notes[0] != "Needs you: five: blocked: cannot push" {
+		t.Errorf("blocked: got %q", notes)
+	}
+	if notes := w.moved([]row{r}, ""); len(notes) != 0 {
 		t.Errorf("repeat: got %q", notes)
+	}
+	// And step leaves such a session to moved.
+	w.step([]session{{SessionID: "x", Cwd: filepath.Join(root, "five"), Status: "busy"}}, "")
+	if notes := w.step([]session{{SessionID: "x", Cwd: filepath.Join(root, "five"), Status: "idle"}}, ""); len(notes) != 0 {
+		t.Errorf("step spoke for a session that says where it stands: %q", notes)
+	}
+	if u, title, body := popup("Needs you: five: blocked: cannot push"); u != "critical" || title != "five" || body != "blocked: cannot push" {
+		t.Errorf("popup: %s %q %q", u, title, body)
 	}
 
 	day := time.Date(2026, 12, 5, 14, 2, 0, 0, time.UTC)
 	if got := bar(map[string]int{}, day); got != "Saturday 2026/12/05 14:02" {
 		t.Errorf("got %q", got)
 	}
-	if got := bar(map[string]int{act: 2, turn: 3, working: 4}, day); got != "2 need you, 3 your turn | Saturday 2026/12/05 14:02" {
+	if got := bar(map[string]int{act: 2, turn: 3, working: 4}, day); got != "2 need you, 3 to review | Saturday 2026/12/05 14:02" {
 		t.Errorf("got %q", got)
 	}
 }
@@ -248,7 +266,7 @@ func TestScreen(t *testing.T) {
 	var b strings.Builder
 	screen{width: 60, now: now}.print(&b, rs, nil)
 	out := b.String()
-	for _, want := range []string{"1 need you now · 1 your turn · 1 quiet", "NEEDS YOU NOW", "YOUR TURN", "ws1-2", "12m"} {
+	for _, want := range []string{"1 need you · 1 to review · 1 quiet", "NEEDS YOU", "REVIEW", "ws1-2", "12m"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -615,14 +633,14 @@ func TestProject(t *testing.T) {
 		return rows(root, loadProjects(root), sessions, nil, nil, ghCache{Items: items, Mine: mine}, state{}, now)
 	}
 
-	// Quiet while recent, stalled after 3 days, needs you after 7.
+	// Quiet while recent, stalled after 3 days; time moves it no further.
 	for _, c := range []struct {
 		d            time.Duration
 		state, level string
 	}{
 		{2 * 24 * time.Hour, "-", quiet},
 		{4 * 24 * time.Hour, "stalled", turn},
-		{8 * 24 * time.Hour, "stalled", act},
+		{8 * 24 * time.Hour, "stalled", turn},
 	} {
 		rs := at(c.d, nil, nil)
 		if len(rs) != 1 || rs[0].State != c.state || rs[0].Level != c.level || rs[0].Project != "proj" || rs[0].WaveN != 2 || rs[0].WavesTotal != 2 {
@@ -636,12 +654,15 @@ func TestProject(t *testing.T) {
 	// A pull request on a project branch goes under the project and raises it.
 	reply.Since = base.Add(-30 * time.Hour)
 	rs := at(time.Hour, []ghItem{reply, {PR: "dapr/dapr#99", State: "review", Since: base}}, nil)
-	if len(rs) != 3 || rs[0].Workspace != "proj" || rs[0].Level != act || !rs[0].Raised || rs[1].Parent != "proj" || rs[1].PR != "dapr/dapr#10" || rs[2].Parent != "" {
+	// A reply on the user's own pull request puts the project in YOUR PRS,
+	// after the review someone else asked for.
+	if len(rs) != 3 || rs[0].PR != "dapr/dapr#99" || rs[0].Level != turn || rs[0].Parent != "" ||
+		rs[1].Workspace != "proj" || rs[1].Level != yours || !rs[1].Raised || rs[2].Parent != "proj" || rs[2].PR != "dapr/dapr#10" {
 		t.Fatalf("grouping: %+v", rs)
 	}
 	// It waits as long as the pull request that raised it.
-	if !rs[0].since().Equal(reply.Since) {
-		t.Errorf("raised row waits since %v, want %v", rs[0].since(), reply.Since)
+	if !rs[1].since().Equal(reply.Since) {
+		t.Errorf("raised row waits since %v, want %v", rs[1].since(), reply.Since)
 	}
 	// Someone else's pull request on a branch of the same name stays out.
 	others := at(time.Hour, []ghItem{{PR: "dapr/dapr#77", HeadRef: "feat/x", State: "review", Since: base}}, nil)
@@ -652,7 +673,7 @@ func TestProject(t *testing.T) {
 		!strings.Contains(lines[0], "wave 2/2") || !strings.Contains(lines[0], "1 PR") {
 		t.Errorf("projects block: %q", lines)
 	}
-	if c := counts(rs); c[act] != 1 || c[turn] != 1 {
+	if c := counts(rs); c[yours] != 1 || c[turn] != 1 {
 		t.Errorf("counts: %v", c)
 	}
 	var b strings.Builder
@@ -661,7 +682,7 @@ func TestProject(t *testing.T) {
 	// One row for the project, saying a pull request of its needs the user;
 	// the pull request has no row of its own. -w still lists it under.
 	i := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "● proj ") })
-	if !strings.HasPrefix(lines[0], "1 need you now · 1 your turn") || i < 0 || !strings.Contains(lines[i], "wave 2/2 · 1 PR") || strings.Contains(b.String(), "dapr/dapr#10") {
+	if !strings.HasPrefix(lines[0], "1 to review · 1 of your PRs") || i < 0 || !strings.Contains(lines[i], "wave 2/2 · 1 PR") || strings.Contains(b.String(), "dapr/dapr#10") {
 		t.Errorf("screen:\n%s", b.String())
 	}
 	b.Reset()
@@ -1360,7 +1381,8 @@ func TestPopup(t *testing.T) {
 	for note, want := range map[string][3]string{
 		"docs (ask) needs input":                                                 {"critical", "docs (ask)", "has a question for you"},
 		"workflow-retention finished":                                            {"normal", "workflow-retention", "finished: your turn"},
-		"Going cold: dapr/dapr#12 has waited 2h":                                 {"critical", "dapr/dapr#12", "still waiting: has waited 2h"},
+		"Needs you: wf-retention: blocked: cannot push":                          {"critical", "wf-retention", "blocked: cannot push"},
+		"To review: scheduled-cron: wave 4 diff ready":                           {"normal", "scheduled-cron", "for you to review: wave 4 diff ready"},
 		"dapr/kit#185: Review requested by @amy":                                 {"low", "dapr/kit#185", "Review requested by @amy"},
 		"3 sandboxes have stopped: ws resume":                                    {"critical", "3 sandboxes have stopped", "ws resume"},
 		"Claude work is at 92% of its week limit; ws account use personal (10%)": {"critical", "Claude work is at 92% of its week limit", "ws account use personal (10%)"},
@@ -2299,5 +2321,262 @@ func TestReloadOnlyOnceForTheSameInstructions(t *testing.T) {
 	}
 	if unlocked(lock) {
 		t.Error("a held lock counts as free")
+	}
+}
+
+// What ws shows for a session: what it declared, as far as that agrees with
+// what ws sees of it.
+func TestEffectiveStatus(t *testing.T) {
+	now := time.Now()
+	said := func(state string) declared {
+		return declared{State: state, Line: "l", At: now.Add(-time.Minute).UnixMilli(), TurnAt: now.Add(-10 * time.Minute).UnixMilli()}
+	}
+	idleSince := now.Add(-time.Minute)
+	for name, c := range map[string]struct {
+		observed    string
+		since       time.Time
+		d           declared
+		ok          bool
+		gh          ghCache
+		state, note string
+	}{
+		"a turn is running":           {"busy", idleSince, said("review"), true, ghCache{}, "working", ""},
+		"a question is on screen":     {"waiting", idleSince, said("waiting"), true, ghCache{}, "asking", ""},
+		"declared this turn":          {"idle", idleSince, said("blocked"), true, ghCache{}, "blocked", ""},
+		"with a background shell":     {"idle+shell", idleSince, said("waiting"), true, ghCache{}, "waiting", ""},
+		"nothing declared":            {"idle", idleSince, declared{}, false, ghCache{}, "", "finished without saying what it needs"},
+		"declared in an earlier turn": {"idle", idleSince, declared{State: "review", At: 5, TurnAt: 9}, true, ghCache{}, "", "finished without saying what it needs"},
+		"says working, just stopped":  {"idle", idleSince, said("working"), true, ghCache{}, "working", ""},
+		"says working, long stopped":  {"idle", now.Add(-10 * time.Minute), said("working"), true, ghCache{}, "stalled", "says it is working, but is at its prompt"},
+		"no session":                  {"-", idleSince, said("review"), true, ghCache{}, "", ""},
+	} {
+		if state, note := effective(c.observed, c.since, c.d, c.ok, c.gh, now); state != c.state || note != c.note {
+			t.Errorf("%s: got %q %q, want %q %q", name, state, note, c.state, c.note)
+		}
+	}
+
+	// Waiting on something GitHub shows has happened: the wait is over.
+	wait := func(on string) declared {
+		d := said("waiting")
+		d.On, d.PR = on, "o/r#1"
+		return d
+	}
+	after := now
+	fresh := now.Add(5 * time.Minute) // read well after it said so
+	for name, c := range map[string]struct {
+		d    declared
+		gh   ghCache
+		note string
+	}{
+		"CI still running":                 {wait("ci"), ghCache{Mine: []myPR{{PR: "o/r#1", Checks: "PENDING"}}}, ""},
+		"CI failed":                        {wait("ci"), ghCache{Fetched: fresh, Mine: []myPR{{PR: "o/r#1", Checks: "FAILURE"}}}, "its wait is over: CI failed"},
+		"CI result from before it said so": {wait("ci"), ghCache{Fetched: now.Add(-30 * time.Second), Mine: []myPR{{PR: "o/r#1", Checks: "FAILURE"}}}, ""},
+		"CI passed":                        {wait("ci"), ghCache{Fetched: fresh, Mine: []myPR{{PR: "O/R#1", Checks: "SUCCESS"}}}, "its wait is over: CI passed"},
+		"author pushed":                    {wait("author"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "re-review", Since: after}}}, "its wait is over: the author pushed or replied"},
+		"author, old push":                 {wait("author"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "re-review", Since: now.Add(-time.Hour)}}}, ""},
+		"author, merged":                   {wait("author"), ghCache{Closed: map[string]string{"o/r#1": "MERGED"}}, "its wait is over: the pull request is merged"},
+		"reviewer replied":                 {wait("reviewer"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "reply", Reason: "@amy replied", Since: after}}}, "its wait is over: @amy replied"},
+		"approved":                         {wait("reviewer"), ghCache{Mine: []myPR{{PR: "o/r#1", Review: "APPROVED", UpdatedAt: after}}}, "its wait is over: it was approved"},
+		"another PR":                       {wait("ci"), ghCache{Mine: []myPR{{PR: "o/r#2", Checks: "FAILURE"}}}, ""},
+		"on something ws cannot see":       {wait("other"), ghCache{Mine: []myPR{{PR: "o/r#1", Checks: "FAILURE"}}}, ""},
+	} {
+		state, note := effective("idle", idleSince, c.d, true, c.gh, now)
+		want := "waiting"
+		if c.note != "" {
+			want = "review"
+		}
+		if state != want || note != c.note {
+			t.Errorf("%s: got %q %q, want %q %q", name, state, note, want, c.note)
+		}
+	}
+}
+
+// ws status takes only the known states, wants a line for those that ask
+// something of the user, and keeps what the hooks recorded.
+func TestSetStatus(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	for _, bad := range [][]string{{"idle", "x", ""}, {"blocked", "", ""}, {"waiting", "CI", "someone"}} {
+		if err := setStatus(dir, bad[0], bad[1], "", bad[2], "", now); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if err := setStatus(dir, "waiting", "x", "", "ci", "not a pr", now); err == nil {
+		t.Error("accepted a pull request that is none")
+	}
+	statusHook("prompt", dir, strings.NewReader("{}"), now.Add(-time.Second))
+	if err := setStatus(dir, "waiting", "  CI on\nthe fix ", "nothing", "ci", "https://github.com/o/r/pull/7", now); err != nil {
+		t.Fatal(err)
+	}
+	d, ok := loadDeclared(dir)
+	if !ok || d.State != "waiting" || d.Line != "CI on the fix" || d.Next != "nothing" || d.On != "ci" || d.PR != "o/r#7" || d.TurnAt == 0 || !d.current() {
+		t.Fatalf("status: %v %+v", ok, d)
+	}
+	if err := setStatus(dir, "done", "", "", "", "", now); err != nil {
+		t.Errorf("done needs no line: %v", err)
+	}
+}
+
+// The stop hook sends a turn back once to say where it stands, never twice,
+// and never when anything is wrong with what it is given.
+func TestStatusHook(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	stop := func(s int, in string) bool {
+		_, back := statusHook("stop", dir, strings.NewReader(in), at(s))
+		return back
+	}
+	statusHook("prompt", dir, strings.NewReader(`{"prompt":"go"}`), at(0))
+	if !stop(10, `{"stop_hook_active":false}`) {
+		t.Fatal("a turn that said nothing was let stop")
+	}
+	if msg, _ := statusHook("stop", t.TempDir(), strings.NewReader(""), at(1)); !strings.Contains(msg, "ws status") || !strings.Contains(msg, "blocked") {
+		t.Errorf("the message does not say what to run: %q", msg)
+	}
+	if stop(11, `{"stop_hook_active":false}`) {
+		t.Fatal("sent back twice in one turn")
+	}
+	// The next turn says where it stands: let go at once.
+	statusHook("prompt", dir, strings.NewReader("{}"), at(20))
+	if err := setStatus(dir, "review", "diff ready", "", "", "", at(25)); err != nil {
+		t.Fatal(err)
+	}
+	if stop(30, "{}") {
+		t.Fatal("sent back although it said where it stands")
+	}
+	// A turn nothing prompted (a background task woke it) counts from the
+	// end of the one before.
+	if !stop(40, "{}") {
+		t.Fatal("a turn after the last stop, with nothing said, was let stop")
+	}
+	// Claude Code says it is already carrying on for a stop hook: let go.
+	statusHook("prompt", dir, strings.NewReader("{}"), at(50))
+	if stop(55, `{"stop_hook_active":true}`) {
+		t.Fatal("sent back while already carrying on for a stop hook")
+	}
+	// Bad input, an unknown event, a directory that cannot be written.
+	statusHook("prompt", dir, strings.NewReader("{}"), at(60))
+	if !stop(65, "not json") {
+		t.Error("bad input should count as nothing said, and send back once")
+	}
+	if _, back := statusHook("other", dir, strings.NewReader("{}"), at(70)); back {
+		t.Error("an unknown event sent a turn back")
+	}
+	if _, back := statusHook("stop", "/proc/nowhere/at/all", strings.NewReader("{}"), at(80)); back {
+		t.Error("sent back although it could not record having done so")
+	}
+}
+
+// Rows that say where they stand are listed in the five sections, with
+// their own line.
+func TestStatusSections(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", SessionID: "1", State: "idle", Eff: "blocked", Line: "cannot push", Workspace: "wf-retention", Since: now},
+		{Kind: "session", SessionID: "2", State: "idle", Eff: "asking", Line: "OK to rename?", Workspace: "grants", Since: now},
+		{Kind: "session", SessionID: "3", State: "idle", Eff: "review", Line: "wave 4 diff ready", Workspace: "cron", Since: now},
+		{Kind: "session", SessionID: "4", State: "idle", Eff: "review", Line: "2 blocking, 1 nit", Workspace: "dapr-pr-9", ReviewOf: "dapr/dapr#9", Since: now},
+		{Kind: "github", State: "review", PR: "dapr/dapr#11", Since: now},
+		{Kind: "github", State: "ci-fail", PR: "dapr/cli#1", Since: now},
+		{Kind: "session", SessionID: "5", State: "busy", Eff: "working", Workspace: "pubsub", Since: now},
+		{Kind: "session", SessionID: "6", State: "idle", Eff: "waiting", On: "author", Line: "asked for a reword", Workspace: "docs-pr-5", Since: now},
+		{Kind: "session", SessionID: "7", State: "idle", Eff: "done", Line: "merged", Workspace: "old", Since: now},
+		{Kind: "session", SessionID: "8", State: "idle", Eff: "stalled", Note: "says it is working, but is at its prompt", Workspace: "stuck", Since: now},
+	}
+	classify(rs, state{}, now)
+	var b strings.Builder
+	screen{now: now}.print(&b, rs, nil)
+	got := b.String()
+	at := 0
+	for _, w := range []string{
+		"3 need you · 3 to review · 1 of your PRs · 1 working · 1 waiting on others · 1 quiet",
+		"NEEDS YOU", "REVIEW", "YOUR PRS", "dapr/cli#1", "WORKING", "pubsub", "WAITING ON OTHERS", "docs-pr-5", "author · asked for a reword",
+	} {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	for _, w := range []string{"blocked · cannot push", "asking · OK to rename?", "stalled · says it is working", "your work · wave 4 diff ready", "to post · 2 blocking, 1 nit"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("%q missing in:\n%s", w, got)
+		}
+	}
+	if strings.Contains(got, "● old") {
+		t.Errorf("a done session is listed without -a:\n%s", got)
+	}
+	// The inbox is what is for the user: not working, waiting or done.
+	lines, _ := screen{now: now, view: "inbox"}.layout(rs, nil)
+	in := strings.Join(lines, "\n")
+	for _, hidden := range []string{"pubsub", "docs-pr-5", "● old"} {
+		if strings.Contains(in, hidden) {
+			t.Errorf("the inbox lists %q:\n%s", hidden, in)
+		}
+	}
+	if !strings.Contains(in, "dapr/cli#1") || !strings.Contains(in, "cannot push") {
+		t.Errorf("the inbox lacks a row for the user:\n%s", in)
+	}
+	// And for scripts and the control Claude.
+	b.Reset()
+	if err := writeJSON(&b, rs, now); err != nil {
+		t.Fatal(err)
+	}
+	if js := b.String(); !strings.Contains(js, `"status": "waiting"`) || !strings.Contains(js, `"waiting_on": "author"`) || !strings.Contains(js, `"status_line": "cannot push"`) {
+		t.Errorf("JSON lacks the status fields:\n%s", js)
+	}
+}
+
+// What a session declared still speaks for it after its turn has ended, and
+// stops doing so once a later turn ends without it.
+func TestDeclaredOutlivesItsTurn(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	statusHook("prompt", dir, strings.NewReader(`{"session_id":"s1"}`), at(20))
+	if err := setStatus(dir, "review", "diff ready", "", "", "", at(25)); err != nil {
+		t.Fatal(err)
+	}
+	statusHook("stop", dir, strings.NewReader("{}"), at(30))
+	d, _ := loadDeclared(dir)
+	if !d.current() || d.Session != "s1" {
+		t.Fatalf("not current after its own turn ended: %+v", d)
+	}
+	if state, note := effective("idle", at(30), d, true, ghCache{}, at(600)); state != "review" || note != "" {
+		t.Fatalf("shown as %q %q, want review", state, note)
+	}
+	// A later turn, prompted or not, that says nothing: no longer current.
+	statusHook("stop", dir, strings.NewReader("{}"), at(40)) // sent back
+	statusHook("stop", dir, strings.NewReader("{}"), at(41)) // let go
+	if d, _ := loadDeclared(dir); d.current() {
+		t.Fatalf("still current after a turn that said nothing: %+v", d)
+	}
+	// Without the hooks nothing tells when it was said: it does not count.
+	if (declared{State: "done", At: 5}).current() {
+		t.Error("a status with no turn recorded counts as current")
+	}
+}
+
+// A row that says where it stands keeps its project's wave and pull request
+// tags, a raised one is explained by its pull requests, and a line ending
+// like an old note is still read as what it is.
+func TestStatusRowDetails(t *testing.T) {
+	lead := row{Kind: "session", State: "idle", Eff: "waiting", On: "ci", Line: "CI on the fix", Workspace: "proj", Project: "proj", Lead: true, Raised: true, WaveN: 2, WavesTotal: 4, Level: yours}
+	kid := row{Kind: "github", State: "reply", Reason: "@bob replied", PR: "o/r#10", Parent: "proj", Project: "proj", Level: yours}
+	if got := plainTag(tag(lead, []row{kid})); got != "CI · CI on the fix · wave 2/4 · 1 PR" {
+		t.Errorf("tag: %q", got)
+	}
+	if got := why(lead, []row{kid}); !strings.Contains(got, "its pull request needs you: o/r#10") {
+		t.Errorf("why: %q", got)
+	}
+	for note, want := range map[string][3]string{
+		"Needs you: x: blocked: cannot merge until CI finished": {"critical", "x", "blocked: cannot merge until CI finished"},
+		"To review: y: wave 4 finished":                         {"normal", "y", "for you to review: wave 4 finished"},
+	} {
+		u, title, body := popup(note)
+		if got := [3]string{u, title, body}; got != want {
+			t.Errorf("%q: got %q, want %q", note, got, want)
+		}
 	}
 }

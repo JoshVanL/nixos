@@ -287,7 +287,7 @@ func (m *ui) move(n int) {
 func (m *ui) render() {
 	m.shown = m.shown[:0]
 	for _, r := range m.rs {
-		if m.sessions && (r.Kind == "github" || (r.Level != act && r.Level != turn)) {
+		if m.sessions && (r.Kind == "github" || !needsUser(r.Level)) {
 			continue
 		}
 		if !matches(m.filter, r.State+" "+r.Move, r.Name(), r.Project) {
@@ -343,7 +343,7 @@ func (m *ui) render() {
 		case "projects", "accounts":
 			return true
 		case "inbox":
-			return (r.Parent == "" || !leads[r.Parent]) && (r.Level == act || r.Level == turn)
+			return (r.Parent == "" || !leads[r.Parent]) && needsUser(r.Level)
 		}
 		// The grouped view lists a project's pull requests beneath it.
 		return (r.Parent == "" || !leads[r.Parent] || (m.view == "tree" && r.Kind == "github")) && (r.Level != quiet || m.all)

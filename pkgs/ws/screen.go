@@ -8,34 +8,34 @@ import (
 	"time"
 )
 
-// Levels: how much a row needs the user.
+// Levels: what a row asks of the user, and so the section it is listed in.
 const (
-	act     = "act"     // NEEDS YOU NOW
-	turn    = "turn"    // YOUR TURN
+	act     = "act"     // NEEDS YOU: asking, blocked, stalled
+	turn    = "turn"    // REVIEW: something for the user to read
+	yours   = "yours"   // YOUR PRS: replies and failing CI on their own pull requests
 	working = "working" // WORKING
+	waiting = "waiting" // WAITING ON OTHERS: CI, an author, a reviewer
 	quiet   = "quiet"   // QUIET
 )
 
-// How long a row may wait on the user before it needs them now. GitHub gets
-// longer so that a batch of review requests does not turn everything red.
-const (
-	sessionCold = time.Hour
-	githubCold  = 24 * time.Hour
-)
+// needsUser reports whether a row at this level is for the user to act on.
+func needsUser(level string) bool { return level == act || level == turn || level == yours }
+
+// How long something for the user may wait before its age is shown in red.
+const overdue = 24 * time.Hour
 
 // How long a project with no session may go with nothing happening before it
-// is stalled, and before a stalled project needs the user now.
-const (
-	projectStall = 3 * 24 * time.Hour
-	projectCold  = 7 * 24 * time.Hour
-)
+// is stalled.
+const projectStall = 3 * 24 * time.Hour
 
 var groups = []struct {
 	level, title, summary, colour string
 }{
-	{act, "NEEDS YOU NOW", "need you now", red},
-	{turn, "YOUR TURN", "your turn", yellow},
+	{act, "NEEDS YOU", "need you", red},
+	{turn, "REVIEW", "to review", yellow},
+	{yours, "YOUR PRS", "of your PRs", magenta},
 	{working, "WORKING", "working", green},
+	{waiting, "WAITING ON OTHERS", "waiting on others", blue},
 	{quiet, "QUIET", "quiet", dim},
 }
 
@@ -43,6 +43,8 @@ const (
 	red     = "\033[31m"
 	yellow  = "\033[33m"
 	green   = "\033[32m"
+	blue    = "\033[34m"
+	magenta = "\033[35m"
 	dim     = "\033[2m"
 	bold    = "\033[1m"
 	reverse = "\033[7m"
@@ -50,31 +52,35 @@ const (
 )
 
 func levelOf(r row, now time.Time) string {
-	waited := now.Sub(r.Since)
+	// A session's own account of where it stands, as far as ws sees it
+	// hold (status.go), decides its section. Time never moves a row.
+	switch r.Eff {
+	case "working":
+		return working
+	case "asking", "blocked", "stalled":
+		return act
+	case "review":
+		return turn
+	case "waiting":
+		return waiting
+	case "done":
+		return quiet
+	}
 	switch r.State {
 	case "waiting", "blocked":
 		return act
-	case "idle", "idle+shell":
-		if waited > sessionCold {
-			return act
-		}
+	case "idle", "idle+shell": // at its prompt without having said why
 		return turn
 	case "busy":
 		return working
-	case "review", "reply", "ci-fail", "re-review":
-		if waited > githubCold {
-			return act
-		}
+	case "review", "re-review": // someone else's pull request to read
 		return turn
-	case "stalled":
-		if waited > projectCold {
-			return act
-		}
-		return turn
-	case "finished", "untracked":
+	case "reply", "ci-fail": // the user's own pull request
+		return yours
+	case "stalled", "finished", "untracked":
 		return turn
 	case "reminder":
-		if waited >= 0 { // due
+		if now.Sub(r.Since) >= 0 { // due
 			return act
 		}
 		return quiet
@@ -157,7 +163,7 @@ func (s screen) summary(c map[string]int) string {
 		}
 	}
 	line := strings.Join(parts, " · ")
-	if c[act]+c[turn] == 0 {
+	if c[act]+c[turn]+c[yours] == 0 {
 		line = s.paint(bold+green, "Nothing needs you.") + "  " + line
 	}
 	return strings.TrimSpace(line)
@@ -373,6 +379,14 @@ type jsonRow struct {
 	WavesDone    int    `json:"waves_done,omitempty"`
 	WavesTotal   int    `json:"waves_total,omitempty"`
 	Stage        string `json:"review_stage,omitempty"`
+	// What the session says of itself (ws status), and what ws makes of it.
+	Status   string `json:"status,omitempty"`      // working, asking, blocked, review, waiting, done, stalled
+	Declared string `json:"declared,omitempty"`    // the state the session declared
+	Line     string `json:"status_line,omitempty"` // its line: what and why
+	NextStep string `json:"next_step,omitempty"`   // the user's next step, in its words
+	On       string `json:"waiting_on,omitempty"`  // ci, author, reviewer or other
+	SaidAt   string `json:"declared_at,omitempty"`
+	Note     string `json:"status_note,omitempty"` // when what ws sees differs from what it declared
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time) error {
@@ -384,10 +398,14 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Name: r.Name(), Workspace: r.Workspace, Sandbox: r.Sandbox, Attached: r.Attached,
 			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
+			Status: r.Eff, Declared: r.Declared, Line: r.Line, NextStep: r.NextStep, On: r.On, Note: r.Note,
 			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
 		}
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)
+		}
+		if !r.DeclaredAt.IsZero() {
+			j.SaidAt = r.DeclaredAt.Format(time.RFC3339)
 		}
 		js = append(js, j)
 	}
@@ -447,23 +465,60 @@ func tag(r row, kids []row) []seg {
 	if r.ReviewOf != "" {
 		out = append(out, seg{"review of " + r.ReviewOf, dim})
 	}
-	switch r.State {
-	case "waiting":
-		out = append(out, seg{"question", red})
+	said := true
+	switch r.Eff {
+	case "working":
+		out = append(out, seg{"working", green})
+	case "asking":
+		out = append(out, seg{"asking", red})
 	case "blocked":
 		out = append(out, seg{"blocked", red})
-	case "busy":
-		out = append(out, seg{"working", green})
-	case "idle", "idle+shell":
-		out = append(out, seg{"idle", yellow})
-	case "stalled", "untracked":
-		out = append(out, seg{r.State, yellow})
-	case "finished":
-		out = append(out, seg{"finished", green})
-	case "no-claude":
-		out = append(out, seg{"shell only", dim})
+	case "stalled":
+		out = append(out, seg{"stalled", red})
+	case "review":
+		// What a review workspace finished is a review to post; elsewhere
+		// it is the user's own work to look over.
+		if r.ReviewOf != "" {
+			out = append(out, seg{"to post", yellow})
+		} else {
+			out = append(out, seg{"your work", yellow})
+		}
+	case "waiting":
+		on := map[string]string{"ci": "CI", "author": "author", "reviewer": "reviewer"}[r.On]
+		if on == "" {
+			on = "waiting"
+		}
+		out = append(out, seg{on, blue})
+	case "done":
+		out = append(out, seg{"done", dim})
 	default:
-		out = append(out, seg{"no session", dim})
+		said = false
+	}
+	if said {
+		if r.Note != "" {
+			out = append(out, seg{r.Note, ""})
+		} else if r.Line != "" {
+			out = append(out, seg{r.Line, ""})
+		}
+	} else {
+		switch r.State {
+		case "waiting":
+			out = append(out, seg{"question", red})
+		case "blocked":
+			out = append(out, seg{"blocked", red})
+		case "busy":
+			out = append(out, seg{"working", green})
+		case "idle", "idle+shell":
+			out = append(out, seg{"idle", yellow})
+		case "stalled", "untracked":
+			out = append(out, seg{r.State, yellow})
+		case "finished":
+			out = append(out, seg{"finished", green})
+		case "no-claude":
+			out = append(out, seg{"shell only", dim})
+		default:
+			out = append(out, seg{"no session", dim})
+		}
 	}
 	if r.WavesTotal > 0 {
 		if r.WaveN > 0 {
@@ -474,7 +529,7 @@ func tag(r row, kids []row) []seg {
 	}
 	n, colour := 0, yellow
 	for _, k := range kids {
-		if k.Kind == "github" && (k.Level == act || k.Level == turn) {
+		if k.Kind == "github" && needsUser(k.Level) {
 			n++
 			if k.Level == act {
 				colour = red
@@ -634,8 +689,8 @@ func (s screen) rowLine(i int, r row, label string, segs []seg, indent string, n
 		t = append(t, s.paint(sg.colour, text))
 	}
 	ageColour := dim
-	if r.Level == act && r.State != "waiting" && r.State != "blocked" {
-		ageColour = red // it has waited past its limit
+	if needsUser(r.Level) && s.now.Sub(r.since()) > overdue {
+		ageColour = red // it has waited on the user a long time
 	}
 	nameColour := ""
 	if r.Level == quiet {

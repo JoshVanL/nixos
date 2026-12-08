@@ -33,6 +33,10 @@ in {
         ai.enable = true;
       };
 
+      # Sessions in a sandbox say where they stand (ws status) before a turn
+      # ends, which the ws list and the control Claude read.
+      dev.claude.statusHooks = true;
+
       shell.cdgo = {
         enable = true;
         forkOwner = "joshvanl";

@@ -15,8 +15,9 @@ from someone who just switched in from other work.
 ## How the setup works
 
 A workspace is a directory `~/sandbox/workspace/<name>` holding one or more
-repo clones. Its `HANDOVER.md`, when present, gives the task on line 1 and the
-next step on a `Next:` line. Each workspace's Claude session runs in a sandbox
+repo clones. Its `HANDOVER.md`, when present, gives the task on line 1; an
+old one may still have a `Next:` line, which no session keeps up any more
+(the next step is the session's `next_step`, below). Each workspace's Claude session runs in a sandbox
 that `ws` keeps alive whether or not a terminal window shows it; Josh opens
 one with `ws open <name>`. You run on the host, outside the sandboxes, so you
 can see all of them. They cannot see each other or you.
@@ -88,12 +89,38 @@ Each row of `ws --json` has a `level`, the group `ws` shows it in:
 
 | level | shown as | meaning |
 | :- | :- | :- |
-| act | NEEDS YOU NOW | Josh is blocking something: a question or permission prompt, a blocked background session, a finished session left more than an hour, or a GitHub item left more than a day |
-| turn | YOUR TURN | the next move is Josh's: a session finished its turn, or a GitHub item needs him |
+| act | NEEDS YOU | a session is asking Josh something, is blocked on him, or has stalled; a blocked background session; a reminder that is due |
+| turn | REVIEW | something for Josh to read: a session's finished work, a review or replies it drafted for him to post, a review someone requested on GitHub |
+| yours | YOUR PRS | a reply or failing CI on a pull request Josh wrote |
 | working | WORKING | a session is busy; nothing for Josh to do |
-| quiet | QUIET | no session, snoozed, or parked |
+| waiting | WAITING ON OTHERS | a session waits on CI, an author or a reviewer; nothing for Josh to do |
+| quiet | QUIET | done, no session, snoozed, or parked |
 
-and a `state`:
+How long something has waited never changes its level; `waited` says how
+long.
+
+Each session says itself where it stands, with `ws status`, and Claude Code
+makes it do so before a turn ends. A row of a session then also has:
+
+| field | meaning |
+| :- | :- |
+| status | what `ws` shows for it: `working`, `asking`, `blocked`, `review`, `waiting`, `done`, or `stalled` |
+| declared | the state the session declared |
+| status_line | its own line: the question, the blocker, what there is to read, or what it waits on |
+| next_step | Josh's exact next step, in the session's words |
+| waiting_on | for `waiting`: `ci`, `author`, `reviewer` or `other` |
+| declared_at | when it said so |
+| status_note | set when `ws` sees something else than it declared: `its wait is over: CI failed`, `says it is working, but is at its prompt`, or `finished without saying what it needs` |
+
+Use these, not the transcript, for what a session needs: the session knows
+its intent and you do not. `status` is `declared` checked against what `ws`
+observes, so prefer it. When a `status_note` says a session finished without
+saying what it needs, or a status looks wrong for what `ws log` shows, ask
+the session to say where it stands (`ws send <name> "say where this stands
+with ws status"`) and do not guess. A row with no `status` is a session from
+before this, or one outside a sandbox: for it, fall back on `state` below.
+
+and a `state`, which is what Claude Code itself reports:
 
 | state | meaning |
 | :- | :- |
@@ -105,7 +132,7 @@ and a `state`:
 | no-claude | a sandbox with a shell but no Claude |
 | untracked | a sandbox where Claude runs but `ws` cannot read its state; it may be waiting on Josh, so have him look with `ws open <name>` |
 | - | a workspace with no session, touched in the last 14 days (a project shows however old it is) |
-| stalled | a project with no session in which nothing has happened for 3 days, with waves or pull requests left; `act` after 7 days |
+| stalled | a project with no session in which nothing has happened for 3 days, with waves or pull requests left |
 | finished | a project with every wave ticked and no pull request open |
 | review | GitHub: review requested from Josh personally |
 | reply | GitHub: someone replied or requested changes on Josh's pull request |

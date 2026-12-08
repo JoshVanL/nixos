@@ -56,13 +56,14 @@ once.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(c *cobra.Command, _ []string) error {
-			// note only writes this workspace's HANDOVER.md, which the sandbox
+			// note and status only write files of this workspace (its
+			// HANDOVER.md, where its session stands), which the sandbox
 			// shares. Completion must not fail noisily either.
-			if os.Getenv("CDGO_SANDBOX") == "" || c.Name() == "note" ||
+			if os.Getenv("CDGO_SANDBOX") == "" || c.Name() == "note" || c.Name() == "status" ||
 				strings.HasPrefix(c.Name(), "__complete") || c.Name() == "completion" || c.Name() == "help" {
 				return nil
 			}
-			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws note`)")
+			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws status` and `ws note`)")
 		},
 		RunE: func(c *cobra.Command, _ []string) error {
 			now := time.Now()
@@ -100,14 +101,14 @@ once.`,
 					}
 					n := 0
 					for _, k := range rs {
-						if k.Parent != "" && k.Project == r.Project && (k.Level == act || k.Level == turn) {
+						if k.Parent != "" && k.Project == r.Project && needsUser(k.Level) {
 							n++
 						}
 					}
 					rs[i].Move = fmt.Sprintf("%s (%d pull requests need you: ws project %s)", r.Move, n, r.Project)
 				}
 				rs = slices.DeleteFunc(rs, func(r row) bool {
-					return r.Kind == "github" || (r.Level != act && r.Level != turn)
+					return r.Kind == "github" || !needsUser(r.Level)
 				})
 			}
 			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
@@ -343,10 +344,7 @@ passed to claude as they are:
 			prompt, _ := c.Flags().GetString("prompt")
 			skip, _ := c.Flags().GetBool("skip-permissions")
 			if prompt != "" || len(claudeArgs) > 0 || skip {
-				words := []string{"claude"}
-				if skip {
-					words[0] = "claude-d"
-				}
+				words := []string{sandboxClaude}
 				for _, a := range claudeArgs {
 					words = append(words, shellQuote(a))
 				}
@@ -379,7 +377,7 @@ passed to claude as they are:
 		},
 	}
 	startCmd.Flags().StringP("prompt", "p", "", "start Claude in the sandbox on this prompt")
-	startCmd.Flags().BoolP("skip-permissions", "d", false, "run Claude as claude-d, which never asks for permission")
+	startCmd.Flags().BoolP("skip-permissions", "d", false, "start Claude with no prompt (it never asks for permission in a sandbox, with or without this)")
 
 	rowNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
@@ -852,6 +850,74 @@ in that workspace.`,
 			ValidArgsFunction: workspaceNames,
 			RunE:              func(_ *cobra.Command, args []string) error { return resume(w, args) },
 		},
+		func() *cobra.Command {
+			c := &cobra.Command{
+				Use:   "status [state] [line]",
+				Short: "For a session: say where it stands, for the user's list",
+				Long: `Run by a Claude session inside its sandbox, to say where its work stands.
+The user's list (ws) and the control Claude read it, so say it whenever it
+changes and before stopping; a turn that ends without it is sent back once.
+
+  working   doing the task (ws shows this by itself while a turn runs)
+  asking    you need the user's answer or OK, here in the chat, to go on
+  blocked   you cannot go on until the user does something elsewhere:
+            push, log in, merge, decide
+  review    you finished something for the user to read: a diff, a plan, a
+            drafted review or replies
+  waiting   you wait on someone or something else and the user has nothing to
+            do; say what with --on, and --pr when it is a pull request, so ws
+            can tell the user when that has happened
+  done      the task is complete and nothing is left
+
+The line says what and why, as the user will read it in a list: the question
+you are asking, what blocks you, what there is to review and where. With no
+arguments, print what was last said.`,
+				Example: `  ws status asking "OK to rename the proto field? It breaks the v1 client"
+  ws status blocked "cannot push: branch is protected" --next "git push fork feat-x from ws cd"
+  ws status review "wave 4 diff ready, 6 files" --next "ws cd, then git diff main"
+  ws status waiting "CI on the fix" --on ci --pr dapr/dapr#11290
+  ws status done "merged; nothing left"`,
+				Args: cobra.MaximumNArgs(2),
+			}
+			next := c.Flags().String("next", "", "the user's exact next step")
+			on := c.Flags().String("on", "", "for waiting: ci, author, reviewer or other")
+			pr := c.Flags().String("pr", "", "the pull request it is about (owner/repo#number or its URL)")
+			hook := c.Flags().String("hook", "", "run as a Claude Code hook: prompt or stop")
+			_ = c.Flags().MarkHidden("hook")
+			c.RunE = func(_ *cobra.Command, args []string) error {
+				dir := os.Getenv("CDGO_WORKSPACE")
+				if *hook != "" {
+					// A hook must never be what a session trips over: outside
+					// a sandbox, and on any failure, it does nothing.
+					if dir == "" {
+						return nil
+					}
+					if msg, back := statusHook(*hook, dir, os.Stdin, time.Now()); back {
+						fmt.Fprintln(os.Stderr, msg)
+						os.Exit(2) // Claude Code's sign to carry the turn on, with that message
+					}
+					return nil
+				}
+				if dir == "" {
+					return fmt.Errorf("ws status is for a session inside a ws sandbox (CDGO_WORKSPACE is not set)")
+				}
+				if len(args) == 0 {
+					d, ok := loadDeclared(dir)
+					if !ok || d.State == "" {
+						fmt.Println("nothing said yet")
+						return nil
+					}
+					fmt.Printf("%s: %s (%s)\n", d.State, d.Line, agoText(time.Since(time.UnixMilli(d.At))))
+					return nil
+				}
+				line := ""
+				if len(args) > 1 {
+					line = args[1]
+				}
+				return setStatus(dir, args[0], line, *next, *on, *pr, time.Now())
+			}
+			return c
+		}(),
 		&cobra.Command{
 			Use:   "reload [name]...",
 			Short: "Restart idle sessions that run on an older CLAUDE.md or skills, conversations carried on",
@@ -1730,21 +1796,25 @@ func exists(root, key string) bool {
 }
 
 type row struct {
-	Kind      string // session, job, sandbox, workspace or github
-	State     string // waiting, blocked, idle, idle+shell, busy, no-claude, "-" (no session), or a GitHub state
-	Level     string // act, turn, working or quiet
-	Since     time.Time
-	Workspace string // a workspace name, or a directory outside the workspaces
-	Session   string
-	SessionID string
-	JobID     string
-	Sandbox   string // the running sandbox, for open, peek, send and kill
-	Attached  bool   // whether a window shows the sandbox
-	Task      string
-	Next      string
-	Move      string // what the row wants from the user
-	Branches  string
-	Last      time.Time
+	Kind  string // session, job, sandbox, workspace or github
+	State string // waiting, blocked, idle, idle+shell, busy, no-claude, "-" (no session), or a GitHub state
+	Level string // act, turn, yours, working, waiting or quiet
+	// What the session declared of itself and what ws shows for it
+	// (status.go): Eff is "" for a row with no such account.
+	Eff, Declared, Line, NextStep, On, Note string
+	DeclaredAt                              time.Time
+	Since                                   time.Time
+	Workspace                               string // a workspace name, or a directory outside the workspaces
+	Session                                 string
+	SessionID                               string
+	JobID                                   string
+	Sandbox                                 string // the running sandbox, for open, peek, send and kill
+	Attached                                bool   // whether a window shows the sandbox
+	Task                                    string
+	Next                                    string
+	Move                                    string // what the row wants from the user
+	Branches                                string
+	Last                                    time.Time
 
 	URL, Title, Reason, PR string // GitHub rows
 
@@ -1875,7 +1945,29 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		if rl, ok := st.Reloaded[workspaceOf(root, s.Cwd)]; ok && s.Status == "idle" && since < rl.At+reloadGrace.Milliseconds() && rl.Since > 0 {
 			since = rl.Since
 		}
-		add(row{Kind: "session", State: state, Session: s.Name, SessionID: s.SessionID, Since: time.UnixMilli(since)}, s.Cwd, h)
+		r := row{Kind: "session", State: state, Session: s.Name, SessionID: s.SessionID, Since: time.UnixMilli(since)}
+		// Where the session itself says it stands, checked against what
+		// ws sees of it.
+		if ws := workspaceOf(root, s.Cwd); ws != "" {
+			d, ok := loadDeclared(filepath.Join(root, ws))
+			// One file per workspace: with a second session in it, it
+			// speaks for the one the hooks ran for.
+			ok = ok && (d.Session == "" || d.Session == s.SessionID)
+			if d.PR == "" { // a review workspace speaks of its pull request
+				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
+			}
+			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
+			if ok && d.current() {
+				r.Declared, r.DeclaredAt = d.State, time.UnixMilli(d.At)
+				// Its line goes with the state it gave it for. Shown as
+				// something else (a question on screen, a turn running),
+				// the line would say the wrong thing.
+				if r.Eff == d.State || r.Note != "" {
+					r.Line, r.NextStep, r.On = d.Line, d.Next, d.On
+				}
+			}
+		}
+		add(r, s.Cwd, h)
 	}
 	// Sandboxes with only a shell in them, or with a Claude whose status
 	// file another sandbox overwrote (both started before each sandbox had
@@ -1970,7 +2062,7 @@ func classify(rs []row, st state, now time.Time) {
 		rs[i].Level = levelOf(rs[i], now)
 		// A review of a pull request that has merged or closed is over,
 		// unless its session is mid-work or asking something.
-		if rs[i].PRState != "" && rs[i].State != "busy" && rs[i].State != "waiting" && rs[i].State != "blocked" {
+		if rs[i].PRState != "" && rs[i].State != "busy" && rs[i].State != "waiting" && rs[i].State != "blocked" && rs[i].Eff != "asking" && rs[i].Eff != "blocked" {
 			rs[i].Level = quiet
 		}
 		// The control session waiting at its prompt is not something to do.
@@ -2059,7 +2151,7 @@ func classify(rs []row, st state, now time.Time) {
 		if la, lb := levelRank(a.Level), levelRank(b.Level); la != lb {
 			return la < lb
 		}
-		if a.Level == act || a.Level == turn {
+		if needsUser(a.Level) {
 			return a.since().Before(b.since())
 		}
 		return a.Since.After(b.Since)
@@ -2164,6 +2256,13 @@ func (w world) fillMove(r *row) {
 	switch r.Kind {
 	case "session":
 		r.Move, r.LastText = w.sessionMove(r.SessionID, r.State)
+		// Its own words for what the user is to do come first.
+		switch {
+		case r.NextStep != "":
+			r.Move = r.NextStep
+		case r.Line != "":
+			r.Move = r.Line
+		}
 	case "job":
 		r.Move = jobNeeds(w.jobsDir, r.JobID)
 	}

@@ -349,7 +349,7 @@ func projectViews(ps map[string]project, mine []myPR, rs []row, parked map[strin
 				// Without the wave prefix: the wave has its own place here.
 				v.State, v.Waited, v.Next, v.Level = r.State, ago(now.Sub(r.Since)), strings.TrimPrefix(r.Move, wavePrefix(r)), r.Level
 			}
-			if r.Parent != "" && (r.Level == act || r.Level == turn) {
+			if r.Parent != "" && needsUser(r.Level) {
 				v.PullsWaiting++
 			}
 		}
@@ -383,7 +383,7 @@ func projectTable(views []projectView, s screen) []string {
 		}
 		if !s.wide {
 			needs = "" // the list's rows and the preview say it
-		} else if (v.Level == act || v.Level == turn) && v.State != "" && v.Next != "" {
+		} else if needsUser(v.Level) && v.State != "" && v.Next != "" {
 			if needs != "" {
 				needs += "; "
 			}
