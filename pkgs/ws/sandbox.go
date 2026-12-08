@@ -206,6 +206,11 @@ func sandboxArgs(cfg config, home, username string, uid int, dir string, podman 
 		"--setenv", "USER", username,
 		"--setenv", "CDGO_SANDBOX", "1",
 		"--setenv", "CDGO_WORKSPACE", dir,
+		// Claude Code stops a session's background shells when free memory
+		// looks critically low, which on a machine that fills memory with
+		// file cache and compressed swap is all the time. It reads this only
+		// from its own environment at start.
+		"--setenv", "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1",
 		"--", "/run/current-system/sw/bin/bash", "-c", sandboxInit,
 	)
 }

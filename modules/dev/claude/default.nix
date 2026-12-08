@@ -27,6 +27,14 @@ let
     sha256 = "sha256-BBAv/PvR6R3psxY2AFNECtXOCqi1NYQ4oSdbCVDMLeI=";
   };
 
+  # Claude Code stops a session's background shells (a watcher, a build left
+  # running) when it judges the machine critically short of memory. It goes
+  # by free memory, which here is always small: the ZFS cache and compressed
+  # swap fill it by design, with tens of GB of swap unused. So that is off.
+  claudeEnv = {
+    CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1";
+  };
+
   claudeSettings = pkgs.writeText "claude-settings.json" (builtins.toJSON {
     permissions = {
       deny = [
@@ -58,6 +66,7 @@ let
       pr = "";
     };
     effortLevel = "high";
+    env = claudeEnv;
     skipDangerousModePermissionPrompt = true;
     askUserQuestionTimeout = "never";
   });
@@ -79,6 +88,9 @@ in {
     # The settings from here are merged over what is there at every
     # activation: these win, and whatever else Claude Code keeps in the file
     # stays.
+    # For sessions on the host; the sandbox sets its own (pkgs/ws).
+    environment.variables = claudeEnv;
+
     system.activationScripts.claudeSettings = {
       deps = [ "claudeToKeep" ];
       text = ''
