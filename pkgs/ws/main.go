@@ -1993,6 +1993,12 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		if at, ok := st.Parked[jobKey(root, j)]; ok && j.StartedAt < at {
 			continue
 		}
+		// A workspace with a session or sandbox running now speaks for
+		// itself. The record is then of an earlier session there (one ws
+		// restarted, say), which Claude Code keeps as blocked for good.
+		if ws := workspaceOf(root, j.Cwd); ws != "" && seen[ws] {
+			continue
+		}
 		if !seenID[j.SessionID] {
 			add(row{Kind: "job", State: "blocked", Session: j.Name, SessionID: j.SessionID, JobID: j.ID, Since: time.UnixMilli(j.StartedAt)}, j.Cwd, nil)
 		}

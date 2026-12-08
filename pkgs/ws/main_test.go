@@ -2580,3 +2580,24 @@ func TestStatusRowDetails(t *testing.T) {
 		}
 	}
 }
+
+// A blocked background job left by an earlier session of a workspace is not
+// listed while a session runs there now: that one says where things stand.
+func TestStaleJobHiddenByLiveSession(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"w", "other"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	live := session{SessionID: "new", Cwd: filepath.Join(root, "w"), Status: "idle", StatusUpdatedAt: now.UnixMilli()}
+	jobs := []job{
+		{ID: "old", SessionID: "old", Name: "earlier", Cwd: filepath.Join(root, "w"), State: "blocked", StartedAt: now.Add(-16 * time.Hour).UnixMilli()},
+		{ID: "j2", SessionID: "j2", Name: "alone", Cwd: filepath.Join(root, "other"), State: "blocked", StartedAt: now.Add(-time.Hour).UnixMilli()},
+	}
+	rs := rows(root, nil, []session{live}, jobs, nil, ghCache{}, state{}, now)
+	if len(rs) != 2 || slices.ContainsFunc(rs, func(r row) bool { return r.JobID == "old" }) || !slices.ContainsFunc(rs, func(r row) bool { return r.JobID == "j2" }) {
+		t.Fatalf("rows: %+v", rs)
+	}
+}
