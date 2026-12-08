@@ -84,7 +84,9 @@ Read `security.md` and walk its whole list against the change.
 - Flakiness: sleeps in place of waits, real time, real network, fixed
   ports, order dependence, shared global state, a goroutine outliving the
   test.
-- Data races under the race detector, including in the test's own setup.
+- Data races that reading the code shows (shared state written without a
+  guard, a goroutine outliving its test), including in the test's own setup.
+  Do not run the race detector; say whether CI does.
 - Assertions that cannot fail, or that check the mock, not the behaviour.
 - CI gates the repo enforces: lint, import ordering, formatting, generated
   code up to date (protobuf, CRDs, docs, mocks), license headers, DCO

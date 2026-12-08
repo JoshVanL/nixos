@@ -1,6 +1,6 @@
 ---
 name: actionable-pr-review
-description: Review someone else's pull request (GitHub PR URL/number, branch, or diff) in depth and stage the result as a draft review. Finds blocking problems, security issues, should-fix items, cleanups, nits, and relevant bugs that were already there; verifies each one independently against the real code and by running tests; handles re-reviews; never posts to GitHub. Use when asked to review a contribution, review or re-review a PR, or "should this merge".
+description: Review someone else's pull request (GitHub PR URL/number, branch, or diff) in depth and stage the result as a draft review. Finds blocking problems, security issues, should-fix items, cleanups, nits, and relevant bugs that were already there; verifies each one independently by reading the real code and CI's results, without building or running the change; handles re-reviews; never posts to GitHub. Use when asked to review a contribution, review or re-review a PR, or "should this merge".
 ---
 
 # Actionable PR review
@@ -121,27 +121,27 @@ symbol); trace what the changed value flows into; check whether a guard
 upstream makes the path unreachable; for removed code, name the invariant it
 enforced and find where the new code keeps it.
 
-**Run things.** Reading is not proof when running is possible:
+**Do not build the change or run its tests.** CI does that, and its results
+are the record of what passes. Reviewing someone else's pull request is
+reading, not running:
 
-- Build the change and run the tests of every package the diff touches, with
-  the race detector where the language has one (`go test -race`). Run the
-  tests the PR adds, on their own, more than once if they involve timing.
-- Run the lint and format checks CI runs, if they are quick.
-- For a claimed bug, write the smallest failing test or script that shows
-  it. A finding with a failing test is the strongest kind. Keep it in the
-  workspace under `pr<n>-review/repro/` and name it in the comment.
-- Follow the repo's rules for integration tests (in a Dapr repo, pre-built
-  binaries in a unique path; see the workspace `CLAUDE.md`).
-- Never edit the main checkout. A verifier that needs to change code (add a
-  test, revert a line to see whether a test notices) works in its own
-  `git worktree add --detach <dir> <head>` and removes it afterwards. Copy a
-  repro worth keeping into `pr<n>-review/repro/` first.
-- For anything that fails, run the same thing on the base branch too. A
-  failure that is also there is not the PR's; it is at most "Already
-  there".
-- A result you got by running a command is its own proof: record the
-  command and the output. It needs no second verifier, only the base-branch
-  comparison above.
+- No `go build`, `go test`, `make`, lint run, container, or script that
+  executes the PR's code. No worktrees and no edits to the checkout.
+- For "does it compile, do the tests pass, does lint pass", read the check
+  results (`gh pr checks`) and, for a failing one, its log
+  (`gh run view <id> --log-failed`). To tell whether the PR caused a failure,
+  look at the same check on the base branch's recent runs.
+- A claimed bug is confirmed by tracing the code: the exact inputs or state,
+  the path they take, and the wrong outcome, with the `file:line` of each
+  step. That is the evidence that goes in the comment.
+- Something that can only be settled by running it (a race, a timing
+  problem, a suspected flaky test) is UNSETTLED. Put it in the notes with the
+  command the user or the author could run, and what result would confirm
+  it. If the reasoning for it is strong, the comment may ask the author to
+  run that command, saying plainly that it was not run.
+- Note where CI does not cover something the change needs (no race detector,
+  a test that is never registered): that is a finding about the PR's tests,
+  not a reason to run them yourself.
 
 Outcome for each candidate: CONFIRMED goes on to step 5. REFUTED is dropped,
 but if the change *looks* dangerous, one line in the notes ("looked at X,
@@ -161,11 +161,11 @@ of its comment, so the author knows what is required of them.
 | **Nit** | Naming, a typo, a small style point the linter does not enforce. | At most five in a review. The same nit in several places is one comment that lists the places. |
 | **Already there** | A bug this PR did not introduce, in code it touches, calls or relies on. | It is real and relevant to this change. Say plainly that it predates the PR and that a follow-up is fine. If the PR makes it worse or newly reachable, it is **Blocking** instead. |
 
-A failure that CI would not catch (only under the race detector, only when
-the whole package runs, only on another platform) is judged by what breaks,
-not by whether CI is red: in product code it is Blocking; confined to tests
-or tooling it is Should fix. Say in the comment that CI does not run the
-check.
+A problem that CI would not catch (a race CI's settings cannot see, a path
+no test reaches) is judged by what breaks, not by whether CI is red: in
+product code it is Blocking when the code path is traced and certain;
+confined to tests or tooling it is Should fix. Say in the comment that CI
+does not cover it.
 
 Leave out, always: taste with no reason behind it; anything a formatter or
 the repo's linter decides; praise; a comment that restates what the code
@@ -191,8 +191,9 @@ the review on GitHub.
 - One file per inline comment. Its body opens with the label in bold on its
   own line (`**Blocking**`, `**Should fix**`, `**Cleanup**`, `**Nit**`,
   `**Already there** (not from this PR; a follow-up is fine)`), then: what is
-  wrong with its concrete trigger, the evidence (the path you traced, the
-  test you ran and its output in a few lines), and the specific change to
+  wrong with its concrete trigger, the evidence (the path you traced through
+  the code, or the failing check and the line of its log), and the specific
+  change to
   make, as a `suggestion` block when it is short.
 - `body.md`: thank the author, say in one sentence what blocks merge (or
   that nothing does), mention the most useful non-blocking point, and end
@@ -201,7 +202,7 @@ the review on GitHub.
 - A comment whose line is not in the diff moves to the nearest changed line
   with the real location named in its text, or into `body.md`.
 - `NOTES.md` in the same directory, for the user only (it is never posted):
-  the recommended verdict and why; what you ran and the result; failing
+  the recommended verdict and why; what CI shows; failing
   checks and whether the PR caused them; open points others raised that you
   agree with; what looked dangerous and why it is safe; unsettled
   candidates; anything the user should decide.

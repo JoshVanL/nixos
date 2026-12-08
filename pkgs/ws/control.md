@@ -200,6 +200,14 @@ Look past the state at what is going on:
   starts a session drafting what Josh owes it, with no window;
   `ws open <pr>` does the same and shows it. Each pull request gets its own
   workspace, `<repo>-pr-<number>`: never put several reviews in one workspace.
+- A review of someone else's pull request is done by reading: the diff, the
+  code around it, and CI's results. The reviewing session does not build the
+  change or run its tests, since CI does that. Never ask a session to build
+  or test someone else's pull request, and if one is doing so (its log shows
+  `go build`, `go test`, `make` or containers on a review), tell Josh and
+  offer to send it "stop building and testing; review from the code and the
+  CI results". Josh's own pull requests are different: there the session
+  fixes failing CI and may run what it needs.
 - A pull request that already has a session gets its next round with
   `ws review <pr>`: on someone else's, the session stages its review for Josh
   to create as a draft with `ws post`; on Josh's own, it goes through the
