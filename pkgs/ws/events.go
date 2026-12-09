@@ -1,0 +1,493 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// ws reads GitHub every minute. Comparing each read with the one before
+// gives what changed on every pull request a workspace owns or reviews: CI
+// finishing, a review, a reply, new commits, a conflict, a merge. Those are
+// handed to the workspace's session as one short message, so that it does
+// the next round by itself and then says where it stands (ws status), which
+// is what tells the user. Nothing is pushed or posted by any of this.
+
+// prPulse is where one open pull request stands, as one GitHub read saw it.
+type prPulse struct {
+	URL      string `json:"url"`
+	Title    string `json:"title,omitempty"`
+	Mine     bool   `json:"mine,omitempty"` // the user wrote it
+	Author   string `json:"author,omitempty"`
+	HeadRef  string `json:"head_ref,omitempty"`
+	Head     string `json:"head,omitempty"`   // its newest commit
+	Checks   string `json:"checks,omitempty"` // that commit's check rollup
+	Conflict bool   `json:"conflict,omitempty"`
+	// GitHub had not worked out whether it conflicts (it does that again
+	// after every push to the base branch): Conflict is not to be trusted.
+	MergeUnknown bool      `json:"merge_unknown,omitempty"`
+	GoneSince    time.Time `json:"gone_since,omitzero"` // left the open searches, final state not yet known
+	OtherAt      time.Time `json:"other_at,omitzero"`   // newest word from someone else, no bot
+	OtherWho     string    `json:"other_who,omitempty"`
+	OtherOn      string    `json:"other_on,omitempty"` // COMMENTED, APPROVED, CHANGES_REQUESTED, ...
+}
+
+// pulses is where each pull request of the three inbox searches stands.
+func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
+	out := map[string]prPulse{}
+	take := func(res ghResult, own bool) {
+		me := res.Data.Viewer.Login
+		for _, pr := range res.Data.Search.Nodes {
+			key := fmt.Sprintf("%s#%d", pr.Repository.NameWithOwner, pr.Number)
+			if _, ok := out[key]; ok || pr.URL == "" {
+				continue
+			}
+			p := prPulse{URL: pr.URL, Title: pr.Title, Mine: own, Author: pr.Author.Login, HeadRef: pr.HeadRefName,
+				Head: pr.HeadRefOid, Conflict: pr.Mergeable == "CONFLICTING", MergeUnknown: pr.Mergeable == "UNKNOWN"}
+			if n := pr.Commits.Nodes; len(n) > 0 && n[0].Commit.StatusCheckRollup != nil {
+				p.Checks = n[0].Commit.StatusCheckRollup.State
+			}
+			p.OtherAt, p.OtherWho, p.OtherOn = activity(pr, func(a ghActor) bool {
+				return !strings.EqualFold(a.Login, me) && !isBot(a)
+			})
+			out[key] = p
+		}
+	}
+	take(mine, true)
+	take(requested, false)
+	take(reviewed, false)
+	return out
+}
+
+// prEvent is one thing that changed on a pull request.
+type prEvent struct {
+	PR   string    `json:"pr"`
+	What string    `json:"what"`
+	URL  string    `json:"url"`
+	At   time.Time `json:"at"`
+}
+
+func failing(checks string) bool { return checks == "FAILURE" || checks == "ERROR" }
+
+// diffPulses is what changed between two GitHub reads. Only what other
+// people and CI did counts: a session's own push is no news to it. A pull
+// request new to the searches has nothing to compare with, and the inbox
+// shows it already.
+func diffPulses(old, now map[string]prPulse, gh ghCache, at time.Time) []prEvent {
+	var out []prEvent
+	add := func(pr, url, what string) { out = append(out, prEvent{PR: pr, What: what, URL: url, At: at}) }
+	for _, pr := range slices.Sorted(maps.Keys(now)) {
+		n, o := now[pr], old[pr]
+		if _, ok := old[pr]; !ok {
+			continue
+		}
+		if n.Mine {
+			switch {
+			case failing(n.Checks) && (!failing(o.Checks) || o.Head != n.Head):
+				add(pr, n.URL+"/checks", "CI failed")
+			case n.Checks == "SUCCESS" && (o.Checks != "SUCCESS" || o.Head != n.Head):
+				add(pr, n.URL+"/checks", "CI passed")
+			}
+			if n.Conflict && !o.Conflict {
+				add(pr, n.URL, "it now conflicts with its base branch")
+			}
+		} else if o.Head != "" && n.Head != o.Head {
+			add(pr, n.URL+"/files", "@"+n.Author+" pushed new commits")
+		}
+		if n.OtherAt.After(o.OtherAt) && n.OtherWho != "" {
+			add(pr, n.URL, "@"+n.OtherWho+" "+map[string]string{
+				"APPROVED":          "approved it",
+				"CHANGES_REQUESTED": "requested changes",
+				"DISMISSED":         "dismissed a review",
+			}[n.OtherOn]+commented(n.OtherOn))
+		}
+	}
+	// Gone from the open searches: merged or closed, when GitHub says which.
+	for _, pr := range slices.Sorted(maps.Keys(old)) {
+		if _, ok := now[pr]; ok {
+			continue
+		}
+		o := old[pr]
+		switch finalState(pr, gh) {
+		case "MERGED":
+			add(pr, o.URL, "it merged")
+		case "CLOSED":
+			add(pr, o.URL, "it was closed without merging")
+		}
+	}
+	return out
+}
+
+// finalState is MERGED or CLOSED for a pull request GitHub says is over, or
+// "" while that is not known.
+func finalState(pr string, gh ghCache) string {
+	state := gh.Closed[pr]
+	for _, m := range gh.Mine {
+		if strings.EqualFold(m.PR, pr) && m.State != "OPEN" {
+			state = m.State
+		}
+	}
+	return state
+}
+
+// settle is a new read made fit to compare with the one before, and to keep
+// for the next: a conflict GitHub had not worked out yet keeps its last
+// known value, and a pull request that left the searches before GitHub said
+// how it ended is kept, for a day, so that its merge is not missed when the
+// list saying so came late.
+func settle(old, now map[string]prPulse, gh ghCache, at time.Time) map[string]prPulse {
+	out := maps.Clone(now)
+	for pr, n := range out {
+		if o, ok := old[pr]; ok && n.MergeUnknown {
+			n.Conflict = o.Conflict
+			out[pr] = n
+		}
+	}
+	for pr, o := range old {
+		if _, ok := out[pr]; ok || finalState(pr, gh) != "" {
+			continue
+		}
+		if o.GoneSince.IsZero() {
+			o.GoneSince = at
+		}
+		if at.Sub(o.GoneSince) < 24*time.Hour {
+			out[pr] = o
+		}
+	}
+	return out
+}
+
+// stillOpen is a read without the pull requests kept only until it is known
+// how they ended.
+func stillOpen(prs map[string]prPulse) map[string]prPulse {
+	out := map[string]prPulse{}
+	for pr, p := range prs {
+		if p.GoneSince.IsZero() {
+			out[pr] = p
+		}
+	}
+	return out
+}
+
+// standing is what is wrong with the user's own pull requests as they stand,
+// for the first read, which has no earlier one to compare with: failing CI
+// and conflicts. What other people said is in the inbox already, and a
+// session cannot tell from one read whether it has dealt with it.
+func standing(now map[string]prPulse, at time.Time) []prEvent {
+	var out []prEvent
+	for _, pr := range slices.Sorted(maps.Keys(now)) {
+		p := now[pr]
+		if !p.Mine {
+			continue
+		}
+		if failing(p.Checks) {
+			out = append(out, prEvent{PR: pr, What: "CI is failing", URL: p.URL + "/checks", At: at})
+		}
+		if p.Conflict {
+			out = append(out, prEvent{PR: pr, What: "it conflicts with its base branch", URL: p.URL, At: at})
+		}
+	}
+	return out
+}
+
+func commented(on string) string {
+	if on == "APPROVED" || on == "CHANGES_REQUESTED" || on == "DISMISSED" {
+		return ""
+	}
+	return "commented"
+}
+
+// prWatch is what the watcher keeps between reads, beside the state file.
+type prWatch struct {
+	Fetched time.Time            `json:"fetched"` // the GitHub read Pulses are from
+	Pulses  map[string]prPulse   `json:"pulses"`
+	Pending map[string][]prEvent `json:"pending,omitempty"` // by workspace: not handed over yet
+	Log     map[string][]prEvent `json:"log,omitempty"`     // by workspace: the latest, oldest first
+}
+
+func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
+
+func loadPRWatch(root string) prWatch {
+	var p prWatch
+	if b, err := os.ReadFile(prWatchPath(root)); err == nil {
+		_ = json.Unmarshal(b, &p)
+	}
+	return p
+}
+
+func (p prWatch) save(root string) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	path := prWatchPath(root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// wokenFor is a short account of the events, for the list.
+func wokenFor(evs []prEvent) string {
+	var parts []string
+	for _, e := range evs {
+		if s := e.PR + " " + e.What; !slices.Contains(parts, s) {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// wakeText is the message a session is handed.
+func wakeText(evs []prEvent) string {
+	var parts []string
+	for _, e := range evs {
+		parts = append(parts, fmt.Sprintf("%s: %s (%s)", e.PR, e.What, e.URL))
+	}
+	return "[ws] Changes on your pull requests since you last looked: " + strings.Join(parts, "; ") +
+		". Handle them now, without asking first, as your CLAUDE.md says for each kind of change. Push and post nothing. " +
+		"Finish by saying where this stands with ws status."
+}
+
+// wakeGap is the least time between two messages to one session, so that a
+// flurry of comments is one round of work.
+const wakeGap = 3 * time.Minute
+
+// ignoredFor is how long a session may sit at its prompt after being woken
+// without saying where it stands before the list says so.
+const ignoredFor = 15 * time.Minute
+
+// owners maps each pull request to the workspace whose session it belongs
+// to: one that named it (ws status --pr), its project's, or its own review
+// workspace. Only workspaces that exist are named.
+func owners(root string, ps map[string]project, gh ghCache, said map[string]string, prs map[string]prPulse) map[string]string {
+	out := map[string]string{}
+	for pr, p := range prs {
+		ws := said[strings.ToLower(pr)] // as typed by a session, in any case
+		if ws == "" {
+			ws = projectOf(ps, gh.Mine, pr, p.HeadRef)
+		}
+		if ws == "" {
+			ws = prWorkspace(root, ghItem{PR: pr, HeadRef: p.HeadRef}, nil)
+		}
+		if ws != "" && exists(root, ws) {
+			out[pr] = ws
+		}
+	}
+	return out
+}
+
+// wakeDecision is what to do with a workspace's pending events now: send
+// them, hold them (a question is on its screen, which a message would be
+// typed into), or wait (no session running, or one was woken lately).
+func wakeDecision(running bool, in []session, last time.Time, now time.Time) (send, held bool) {
+	switch {
+	case !running || len(in) != 1:
+		return false, false
+	case in[0].Status == "waiting":
+		return false, true
+	case now.Sub(last) < wakeGap:
+		return false, false
+	}
+	return true, false
+}
+
+// pendingLimit and pendingAge bound what waits for a session that is not
+// running: what is older says nothing about now.
+const (
+	pendingLimit = 20
+	pendingAge   = 24 * time.Hour
+)
+
+// trimPending is what is still worth handing a session of evs: not older
+// than a day, the newest twenty, and for a pull request that has since
+// merged or closed only that.
+func trimPending(evs []prEvent, now time.Time) []prEvent {
+	over := map[string]bool{}
+	for _, e := range evs {
+		if strings.HasPrefix(e.What, "it merged") || strings.HasPrefix(e.What, "it was closed") {
+			over[e.PR] = true
+		}
+	}
+	var out []prEvent
+	for _, e := range evs {
+		ends := strings.HasPrefix(e.What, "it merged") || strings.HasPrefix(e.What, "it was closed")
+		if now.Sub(e.At) > pendingAge || over[e.PR] && !ends {
+			continue
+		}
+		out = append(out, e)
+	}
+	if len(out) > pendingLimit {
+		out = out[len(out)-pendingLimit:]
+	}
+	return out
+}
+
+// wakeResult is how a hand-over that ran beside the watch loop went.
+type wakeResult struct {
+	ws    string
+	sent  int       // how many of the workspace's pending events it carried
+	about string    // what they were, for the list
+	at    time.Time // when it began: a turn the message started begins after it
+	err   error
+}
+
+// wakeSessions takes the latest GitHub read, queues what changed for the
+// workspace each change belongs to, and hands one workspace's queue to its
+// session, beside the loop, since that takes a few seconds. It returns what
+// it did, for the watcher's log.
+func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, now time.Time) []string {
+	var log []string
+	if wt.prw == nil {
+		p := loadPRWatch(w.root)
+		wt.prw = &p
+		wt.wakeDone = make(chan wakeResult, 1)
+	}
+	prw := wt.prw
+	if prw.Pending == nil {
+		prw.Pending = map[string][]prEvent{}
+	}
+	if prw.Log == nil {
+		prw.Log = map[string][]prEvent{}
+	}
+
+	// A hand-over that finished since the last round.
+	select {
+	case r := <-wt.wakeDone:
+		wt.waking = false
+		if r.err != nil && !errors.Is(r.err, errStuck) { // stuck: sent, then a menu came up
+			log = append(log, fmt.Sprintf("%s: could not hand over %d changes: %s", r.ws, r.sent, r.err))
+			break
+		}
+		// What arrived while it was sent waits for the next round.
+		if rest := prw.Pending[r.ws]; len(rest) > r.sent {
+			prw.Pending[r.ws] = rest[r.sent:]
+		} else {
+			delete(prw.Pending, r.ws)
+		}
+		_ = prw.save(w.root)
+		markWoken(w.statePath, r.ws, func(k *woken) { *k = woken{At: r.at.UnixMilli(), For: r.about} })
+		log = append(log, fmt.Sprintf("%s: woken for %s", r.ws, r.about))
+	default:
+	}
+
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return log
+	}
+	if gh.Pulses != nil && gh.Fetched.After(prw.Fetched) {
+		fresh := settle(prw.Pulses, gh.Pulses, gh, gh.Fetched)
+		// The first read has nothing to compare with: what is wrong already
+		// is raised once instead.
+		evs := standing(stillOpen(fresh), gh.Fetched)
+		if prw.Pulses != nil {
+			evs = diffPulses(prw.Pulses, stillOpen(fresh), gh, gh.Fetched)
+		}
+		if len(evs) > 0 {
+			said := map[string]string{}
+			for _, h := range hs {
+				if h.Workspace == "" {
+					continue
+				}
+				if d, ok := loadDeclared(filepath.Join(w.root, h.Workspace)); ok && d.PR != "" {
+					said[strings.ToLower(d.PR)] = h.Workspace
+				}
+			}
+			own := owners(w.root, loadProjects(w.root), gh, said, maps2(prw.Pulses, fresh))
+			for _, e := range evs {
+				ws := own[e.PR]
+				if ws == "" || st.NoWake[ws] {
+					continue
+				}
+				prw.Pending[ws] = trimPending(append(prw.Pending[ws], e), now)
+				prw.Log[ws] = append(prw.Log[ws], e)
+				if n := len(prw.Log[ws]); n > 20 {
+					prw.Log[ws] = prw.Log[ws][n-20:]
+				}
+				log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
+			}
+		}
+		prw.Fetched, prw.Pulses = gh.Fetched, fresh
+		_ = prw.save(w.root)
+	}
+
+	if wt.waking {
+		return log // one hand-over at a time
+	}
+	for _, ws := range slices.Sorted(maps.Keys(prw.Pending)) {
+		evs := trimPending(prw.Pending[ws], now)
+		if len(evs) == 0 || st.NoWake[ws] {
+			delete(prw.Pending, ws)
+			_ = prw.save(w.root)
+			if st.Woken[ws].Held > 0 {
+				markWoken(w.statePath, ws, func(k *woken) { k.Held = 0 })
+			}
+			continue
+		}
+		prw.Pending[ws] = evs
+		i := slices.IndexFunc(hs, func(h holder) bool { return h.Workspace == ws })
+		var in []session
+		if i >= 0 {
+			in = sessionsIn(hs[i], w.sessionsDir)
+		}
+		due, held := wakeDecision(i >= 0, in, time.UnixMilli(st.Woken[ws].At), now)
+		if held && st.Woken[ws].Held != len(evs) {
+			markWoken(w.statePath, ws, func(k *woken) { k.Held = len(evs) })
+		}
+		if !due {
+			continue
+		}
+		wt.waking = true
+		name, text, about := hs[i].Name, wakeText(evs), wokenFor(evs)
+		go func() {
+			at := time.Now()
+			wt.wakeDone <- wakeResult{ws: ws, sent: len(evs), about: about, at: at,
+				err: send(w.root, w.sessionsDir, home, name, text)}
+		}()
+		break
+	}
+	return log
+}
+
+// woken is the last time ws handed a session changes on its pull requests.
+type woken struct {
+	At   int64  `json:"at"`             // Unix milliseconds
+	For  string `json:"for"`            // what changed, in short
+	Held int    `json:"held,omitempty"` // changes waiting behind a question on its screen
+}
+
+// markWoken updates a workspace's record in the state file.
+func markWoken(statePath, ws string, change func(*woken)) {
+	st, err := loadState(statePath)
+	if err != nil {
+		return
+	}
+	if st.Woken == nil {
+		st.Woken = map[string]woken{}
+	}
+	k := st.Woken[ws]
+	change(&k)
+	st.Woken[ws] = k
+	_ = st.save(statePath)
+}
+
+func maps2(a, b map[string]prPulse) map[string]prPulse {
+	out := make(map[string]prPulse, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}

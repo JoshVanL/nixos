@@ -2698,3 +2698,248 @@ func TestUsageBackoffAndStale(t *testing.T) {
 		t.Errorf("top line: %q", line)
 	}
 }
+
+// What changed between two GitHub reads: what other people and CI did,
+// and nothing the session did itself.
+func TestDiffPulses(t *testing.T) {
+	t0 := time.Now()
+	mine := prPulse{URL: "u/1", Mine: true, Author: "me", Head: "a", Checks: "PENDING"}
+	theirs := prPulse{URL: "u/2", Author: "amy", Head: "x", Checks: "SUCCESS"}
+	old := map[string]prPulse{"o/r#1": mine, "o/r#2": theirs, "o/r#3": {URL: "u/3", Mine: true}, "o/r#4": {URL: "u/4"}}
+	diff := func(now map[string]prPulse, gh ghCache) []string {
+		var out []string
+		for _, e := range diffPulses(old, now, gh, t0) {
+			out = append(out, e.PR+" "+e.What)
+		}
+		return out
+	}
+	same := maps.Clone(old)
+	if got := diff(same, ghCache{}); len(got) != 0 {
+		t.Errorf("no change: %q", got)
+	}
+	for name, c := range map[string]struct {
+		pr   string
+		p    prPulse
+		want string
+	}{
+		"CI failed":          {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "FAILURE"}, "o/r#1 CI failed"},
+		"CI passed":          {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "SUCCESS"}, "o/r#1 CI passed"},
+		"conflict":           {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "PENDING", Conflict: true}, "o/r#1 it now conflicts with its base branch"},
+		"changes requested":  {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "PENDING", OtherAt: t0, OtherWho: "bob", OtherOn: "CHANGES_REQUESTED"}, "o/r#1 @bob requested changes"},
+		"approved":           {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "PENDING", OtherAt: t0, OtherWho: "bob", OtherOn: "APPROVED"}, "o/r#1 @bob approved it"},
+		"a comment":          {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "PENDING", OtherAt: t0, OtherWho: "bob", OtherOn: "COMMENTED"}, "o/r#1 @bob commented"},
+		"author pushed":      {"o/r#2", prPulse{URL: "u/2", Author: "amy", Head: "y", Checks: "SUCCESS"}, "o/r#2 @amy pushed new commits"},
+		"author replied":     {"o/r#2", prPulse{URL: "u/2", Author: "amy", Head: "x", Checks: "SUCCESS", OtherAt: t0, OtherWho: "amy", OtherOn: "COMMENTED"}, "o/r#2 @amy commented"},
+		"own push, pending":  {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "b", Checks: "PENDING"}, ""},
+		"their CI, not ours": {"o/r#2", prPulse{URL: "u/2", Author: "amy", Head: "x", Checks: "FAILURE"}, ""},
+		"CI still failing":   {"o/r#1", prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "FAILURE"}, "o/r#1 CI failed"},
+	} {
+		now := maps.Clone(old)
+		now[c.pr] = c.p
+		got := diff(now, ghCache{})
+		if c.want == "" && len(got) != 0 || c.want != "" && (len(got) != 1 || got[0] != c.want) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+	// Still failing on the same commit is not news a second time.
+	failed := maps.Clone(old)
+	failed["o/r#1"] = prPulse{URL: "u/1", Mine: true, Head: "a", Checks: "FAILURE"}
+	if got := diffPulses(failed, failed, ghCache{}, t0); len(got) != 0 {
+		t.Errorf("the same failure twice: %+v", got)
+	}
+	// Gone from the open searches: merged or closed when GitHub says so.
+	gone := maps.Clone(old)
+	delete(gone, "o/r#3")
+	delete(gone, "o/r#4")
+	got := diff(gone, ghCache{Mine: []myPR{{PR: "o/r#3", State: "MERGED"}}, Closed: map[string]string{"o/r#4": "CLOSED"}})
+	if strings.Join(got, ",") != "o/r#3 it merged,o/r#4 it was closed without merging" {
+		t.Errorf("merged and closed: %q", got)
+	}
+	if got := diff(gone, ghCache{}); len(got) != 0 {
+		t.Errorf("gone for no known reason: %q", got)
+	}
+	// A pull request new to the searches has nothing to compare with.
+	more := maps.Clone(old)
+	more["o/r#9"] = prPulse{URL: "u/9", Mine: true, Checks: "FAILURE"}
+	if got := diff(more, ghCache{}); len(got) != 0 {
+		t.Errorf("new pull request: %q", got)
+	}
+}
+
+// The first read raises what is wrong already with the user's own pull
+// requests, and nothing about other people's.
+func TestStanding(t *testing.T) {
+	now := map[string]prPulse{
+		"o/r#1": {URL: "u/1", Mine: true, Checks: "FAILURE"},
+		"o/r#2": {URL: "u/2", Mine: true, Checks: "SUCCESS", Conflict: true},
+		"o/r#3": {URL: "u/3", Mine: true, Checks: "PENDING"},
+		"o/r#4": {URL: "u/4", Checks: "FAILURE", Conflict: true}, // someone else's
+	}
+	var got []string
+	for _, e := range standing(now, time.Now()) {
+		got = append(got, e.PR+" "+e.What+" "+e.URL)
+	}
+	if strings.Join(got, ",") != "o/r#1 CI is failing u/1/checks,o/r#2 it conflicts with its base branch u/2" {
+		t.Errorf("standing: %q", got)
+	}
+}
+
+// A conflict GitHub has not worked out yet keeps its last value, so it is
+// raised once, and a pull request whose end is not known yet is kept until
+// it is, so a late merge is still raised.
+func TestSettle(t *testing.T) {
+	t0 := time.Now()
+	old := map[string]prPulse{"o/r#1": {URL: "u/1", Mine: true, Conflict: true}, "o/r#2": {URL: "u/2", Mine: true}}
+	// GitHub recomputing: UNKNOWN, then CONFLICTING again. No second event.
+	unknown := settle(old, map[string]prPulse{"o/r#1": {URL: "u/1", Mine: true, MergeUnknown: true}, "o/r#2": old["o/r#2"]}, ghCache{}, t0)
+	if !unknown["o/r#1"].Conflict {
+		t.Fatalf("an unknown merge state dropped the conflict: %+v", unknown["o/r#1"])
+	}
+	again := settle(unknown, map[string]prPulse{"o/r#1": {URL: "u/1", Mine: true, Conflict: true}, "o/r#2": old["o/r#2"]}, ghCache{}, t0)
+	if evs := diffPulses(unknown, stillOpen(again), ghCache{}, t0); len(evs) != 0 {
+		t.Errorf("the same conflict raised again: %+v", evs)
+	}
+	// #2 leaves the searches before the list saying it merged arrives.
+	gone := settle(old, map[string]prPulse{"o/r#1": old["o/r#1"]}, ghCache{}, t0)
+	if p, ok := gone["o/r#2"]; !ok || p.GoneSince.IsZero() {
+		t.Fatalf("a pull request of unknown end was not kept: %+v", gone)
+	}
+	if evs := diffPulses(old, stillOpen(gone), ghCache{}, t0); len(evs) != 0 {
+		t.Errorf("an end not known yet raised something: %+v", evs)
+	}
+	merged := ghCache{Mine: []myPR{{PR: "o/r#2", State: "MERGED"}}}
+	later := settle(gone, map[string]prPulse{"o/r#1": old["o/r#1"]}, merged, t0.Add(time.Minute))
+	evs := diffPulses(gone, stillOpen(later), merged, t0.Add(time.Minute))
+	if len(evs) != 1 || evs[0].What != "it merged" {
+		t.Errorf("the late merge: %+v", evs)
+	}
+	if _, kept := later["o/r#2"]; kept {
+		t.Error("kept after its end was known")
+	}
+	// Not kept for ever.
+	if _, kept := settle(gone, map[string]prPulse{}, ghCache{}, t0.Add(25*time.Hour))["o/r#2"]; kept {
+		t.Error("kept after a day")
+	}
+}
+
+// What waits for a session is bounded: not older than a day, the newest
+// twenty, and for a pull request that has ended only its end.
+func TestTrimPending(t *testing.T) {
+	now := time.Now()
+	var evs []prEvent
+	evs = append(evs, prEvent{PR: "o/r#1", What: "CI failed", At: now.Add(-48 * time.Hour)})
+	evs = append(evs, prEvent{PR: "o/r#2", What: "CI failed", At: now})
+	evs = append(evs, prEvent{PR: "o/r#2", What: "it merged", At: now})
+	for i := range 30 {
+		evs = append(evs, prEvent{PR: "o/r#3", What: fmt.Sprint("@x commented ", i), At: now})
+	}
+	got := trimPending(evs, now)
+	if len(got) != pendingLimit || got[len(got)-1].What != "@x commented 29" {
+		t.Fatalf("trimmed to %d: last %+v", len(got), got[len(got)-1])
+	}
+	short := trimPending(evs[:3], now)
+	if len(short) != 1 || short[0].What != "it merged" {
+		t.Errorf("old and overtaken events kept: %+v", short)
+	}
+}
+
+// When a workspace's pending changes are handed to its session.
+func TestWakeDecision(t *testing.T) {
+	now := time.Now()
+	idle := []session{{Status: "idle"}}
+	for name, c := range map[string]struct {
+		running    bool
+		in         []session
+		last       time.Time
+		send, held bool
+	}{
+		"idle":                 {true, idle, time.Time{}, true, false},
+		"working: queued":      {true, []session{{Status: "busy"}}, time.Time{}, true, false},
+		"a question on screen": {true, []session{{Status: "waiting"}}, time.Time{}, false, true},
+		"woken lately":         {true, idle, now.Add(-time.Minute), false, false},
+		"woken a while ago":    {true, idle, now.Add(-10 * time.Minute), true, false},
+		"no sandbox":           {false, nil, time.Time{}, false, false},
+		"no session in it":     {true, nil, time.Time{}, false, false},
+	} {
+		send, held := wakeDecision(c.running, c.in, c.last, now)
+		if send != c.send || held != c.held {
+			t.Errorf("%s: send %v held %v, want %v %v", name, send, held, c.send, c.held)
+		}
+	}
+	msg := wakeText([]prEvent{{PR: "o/r#1", What: "CI failed", URL: "u/1/checks"}, {PR: "o/r#1", What: "@bob requested changes", URL: "u/1"}})
+	for _, w := range []string{"o/r#1: CI failed (u/1/checks)", "@bob requested changes", "Push and post nothing", "ws status"} {
+		if !strings.Contains(msg, w) {
+			t.Errorf("message lacks %q: %s", w, msg)
+		}
+	}
+	if strings.Contains(msg, "\n") {
+		t.Errorf("message spans lines: %q", msg)
+	}
+}
+
+// A pull request belongs to the workspace that named it, else its project,
+// else its own review workspace; never to one that does not exist.
+func TestPROwners(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"r-pr-5", "named"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prs := map[string]prPulse{"o/r#5": {HeadRef: "x"}, "o/r#6": {HeadRef: "y"}, "o/r#7": {}}
+	got := owners(root, nil, ghCache{}, map[string]string{"o/r#6": "named", "o/r#7": "gone"}, prs)
+	if got["o/r#5"] != "r-pr-5" || got["o/r#6"] != "named" || got["o/r#7"] != "" {
+		t.Errorf("owners: %v", got)
+	}
+}
+
+// A session woken for changes shows what for until it says where it stands,
+// and is flagged when it sits at its prompt long after without doing so.
+func TestWokenRows(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s := session{SessionID: "s", Cwd: filepath.Join(root, "w"), Status: "idle", StatusUpdatedAt: now.Add(-time.Minute).UnixMilli()}
+	st := state{Woken: map[string]woken{"w": {At: now.Add(-2 * time.Minute).UnixMilli(), For: "o/r#1 CI failed"}}}
+	rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now)
+	if len(rs) != 1 || rs[0].Woken != "o/r#1 CI failed" || rs[0].Eff == "stalled" {
+		t.Fatalf("just woken: %+v", rs)
+	}
+	st.Woken["w"] = woken{At: now.Add(-20 * time.Minute).UnixMilli(), For: "o/r#1 CI failed"}
+	rs = rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now)
+	if rs[0].Eff != "stalled" || !strings.Contains(rs[0].Note, "woken for o/r#1 CI failed") || rs[0].Level != act {
+		t.Fatalf("woken long ago, no answer: %+v", rs[0])
+	}
+	// It answered with a status after the wake-up: nothing to say.
+	dir := filepath.Join(root, "w")
+	statusHook("prompt", dir, strings.NewReader("{}"), now.Add(-19*time.Minute))
+	if err := setStatus(dir, "review", "fixed the test", "", "", "", now.Add(-18*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	rs = rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now)
+	if rs[0].Woken != "" || rs[0].Eff != "review" {
+		t.Fatalf("answered: %+v", rs[0])
+	}
+	// Woken while busy: the turn it was in ends with a status, which is not
+	// the answer; the message is read in the turn after.
+	busyDir := filepath.Join(root, "b")
+	if err := os.Mkdir(busyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statusHook("prompt", busyDir, strings.NewReader("{}"), now.Add(-10*time.Minute))
+	if err := setStatus(busyDir, "review", "earlier work", "", "", "", now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	st.Woken["b"] = woken{At: now.Add(-5 * time.Minute).UnixMilli(), For: "o/r#2 CI failed"}
+	b := session{SessionID: "sb", Cwd: busyDir, Status: "idle", StatusUpdatedAt: now.Add(-time.Minute).UnixMilli()}
+	if rs := rows(root, nil, []session{b}, nil, nil, ghCache{}, st, now); rs[0].Woken != "o/r#2 CI failed" {
+		t.Fatalf("a status from the turn before the message cleared it: %+v", rs[0])
+	}
+	// Held behind a question.
+	st.Woken["w"] = woken{At: now.Add(-20 * time.Minute).UnixMilli(), For: "x", Held: 2}
+	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now); !strings.Contains(rs[0].Woken, "2 changes on its PRs wait behind its question") {
+		t.Fatalf("held: %+v", rs[0])
+	}
+}

@@ -854,6 +854,46 @@ in that workspace.`,
 			ValidArgsFunction: workspaceNames,
 			RunE:              func(_ *cobra.Command, args []string) error { return resume(w, args) },
 		},
+		&cobra.Command{
+			Use:   "watch-prs on|off <workspace>",
+			Short: "Whether a workspace's session is told when its pull requests change",
+			Long: `ws reads GitHub every minute. When something changes on a pull request a
+workspace owns or reviews (CI finishes, a review or reply arrives, the author
+pushes, it conflicts or merges), it tells that workspace's session, which does
+the next round by itself and then says where it stands. "off" stops that for
+one workspace; "on" starts it again.`,
+			Args: cobra.ExactArgs(2),
+			ValidArgsFunction: func(c *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+				switch len(args) {
+				case 0:
+					return []string{"on", "off"}, cobra.ShellCompDirectiveNoFileComp
+				case 1:
+					return workspaceNames(c, nil, toComplete)
+				}
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			},
+			RunE: func(_ *cobra.Command, args []string) error {
+				if args[0] != "on" && args[0] != "off" {
+					return fmt.Errorf("on or off, then the workspace")
+				}
+				if !exists(root, args[1]) {
+					return fmt.Errorf("no workspace named %q", args[1])
+				}
+				st, err := loadState(statePath)
+				if err != nil {
+					return err
+				}
+				if st.NoWake == nil {
+					st.NoWake = map[string]bool{}
+				}
+				if args[0] == "off" {
+					st.NoWake[args[1]] = true
+				} else {
+					delete(st.NoWake, args[1])
+				}
+				return st.save(statePath)
+			},
+		},
 		func() *cobra.Command {
 			c := &cobra.Command{
 				Use:   "status [state] [line]",
@@ -1696,6 +1736,8 @@ type state struct {
 	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
 	Reloaded  map[string]reloaded `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
 	Opened    map[string]int64    `json:"opened,omitempty"`    // by row name: when the user last opened it
+	Woken     map[string]woken    `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
+	NoWake    map[string]bool     `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
 	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
@@ -1808,18 +1850,22 @@ type row struct {
 	// (status.go): Eff is "" for a row with no such account.
 	Eff, Declared, Line, NextStep, On, Note string
 	DeclaredAt                              time.Time
-	Since                                   time.Time
-	Workspace                               string // a workspace name, or a directory outside the workspaces
-	Session                                 string
-	SessionID                               string
-	JobID                                   string
-	Sandbox                                 string // the running sandbox, for open, peek, send and kill
-	Attached                                bool   // whether a window shows the sandbox
-	Task                                    string
-	Next                                    string
-	Move                                    string // what the row wants from the user
-	Branches                                string
-	Last                                    time.Time
+	// Changes on its pull requests ws handed the session that it has not
+	// answered with a status yet (events.go), and when.
+	Woken     string
+	WokenAt   time.Time
+	Since     time.Time
+	Workspace string // a workspace name, or a directory outside the workspaces
+	Session   string
+	SessionID string
+	JobID     string
+	Sandbox   string // the running sandbox, for open, peek, send and kill
+	Attached  bool   // whether a window shows the sandbox
+	Task      string
+	Next      string
+	Move      string // what the row wants from the user
+	Branches  string
+	Last      time.Time
 
 	URL, Title, Reason, PR string // GitHub rows
 
@@ -1962,6 +2008,20 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
+			// Woken for changes on its pull requests and not yet said where
+			// it stands since: the list says what for, and, when it sits at
+			// its prompt long after, that it did not answer.
+			// Answered is a state said in a turn that began after the
+			// message: one woken while busy ends the turn it was in first.
+			if wk, woke := st.Woken[ws]; woke && (wk.Held > 0 || !ok || d.SaidTurn < wk.At) {
+				r.Woken, r.WokenAt = wk.For, time.UnixMilli(wk.At)
+				switch {
+				case wk.Held > 0:
+					r.Woken = fmt.Sprintf("%d changes on its PRs wait behind its question", wk.Held)
+				case (state == "idle" || state == "idle+shell") && now.Sub(r.WokenAt) > ignoredFor:
+					r.Eff, r.Note = "stalled", "woken for "+wk.For+", and has not said where it stands"
+				}
+			}
 			if ok && d.current() {
 				r.Declared, r.DeclaredAt = d.State, time.UnixMilli(d.At)
 				// Its line goes with the state it gave it for. Shown as

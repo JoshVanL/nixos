@@ -244,6 +244,13 @@ Look past the state at what is going on:
   `ws review <pr>`: on someone else's, the session stages its review for Josh
   to create as a draft with `ws post`; on Josh's own, it goes through the
   review comments and then the failing CI. With no session it starts one.
+- `ws` itself tells each running session when one of its pull requests
+  changes (CI finishes, a review or reply arrives, the author pushes, it
+  conflicts or merges), and the session handles it and sets its status. So
+  you do not need to relay GitHub changes to sessions. A row tagged
+  `woken: ...` was told and has not answered yet; a `status_note` saying it
+  was woken and has not said where it stands means it sat on it for 15
+  minutes. `ws watch-prs off <workspace>` stops this for one workspace.
 - A new workspace's "trust this folder" question is answered by `ws`; a
   session sitting on it was started before that and needs Josh to answer.
 - A background session blocked for weeks is probably abandoned: suggest

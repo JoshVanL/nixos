@@ -31,6 +31,7 @@ type declared struct {
 	// turn last ended, and when one was last sent back to say where it
 	// stands. Session is the Claude session the hooks ran for.
 	TurnAt   int64  `json:"turn_at,omitempty"`
+	SaidTurn int64  `json:"said_turn,omitempty"` // the start of the turn the state was said in
 	StopAt   int64  `json:"stop_at,omitempty"`
 	SentBack int64  `json:"sent_back_at,omitempty"`
 	Session  string `json:"session,omitempty"`
@@ -112,6 +113,7 @@ func setStatus(dir, state, line, next, on, pr string, now time.Time) error {
 	}
 	d, _ := loadDeclared(dir)
 	d.State, d.Line, d.Next, d.On, d.PR, d.At = state, line, strings.TrimSpace(next), on, pr, now.UnixMilli()
+	d.SaidTurn = d.TurnAt
 	return d.save(dir)
 }
 
@@ -148,6 +150,7 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 		// ends: it is working, and need not say so.
 		if bg := strings.TrimSpace(string(input.Background)); !d.current() && bg != "" && bg != "null" && bg != "[]" && bg != "{}" {
 			d.State, d.Line, d.Next, d.On, d.At = "working", "waiting on its own background task", "", "", now.UnixMilli()
+			d.SaidTurn = d.TurnAt
 		}
 		// Said where it stands this turn, or already sent back for it once
 		// (as Claude Code reports, or as recorded here): let it stop.

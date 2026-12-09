@@ -6,7 +6,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir;
+    inherit (cfg) groups forkOwner ownerTokens backupDir wakeSessions;
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -62,6 +62,18 @@ in {
       default = "";
       example = "joshvanl";
       description = "GitHub account whose forks get a `fork` remote on each clone. Empty for none.";
+    };
+
+    wakeSessions = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether `ws watch` tells each workspace's session when one of its pull
+        requests changes on GitHub (CI finishes, a review or reply arrives,
+        the author pushes, it conflicts or merges), so that the session does
+        the next round by itself. `ws watch-prs off <workspace>` stops it for
+        one workspace.
+      '';
     };
 
     ownerTokens = mkOption {

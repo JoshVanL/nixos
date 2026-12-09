@@ -17,8 +17,13 @@ type watcher struct {
 	status map[string]string // session ID to last seen status
 	level  map[string]string // row ID to last seen level
 	said   map[string]bool   // sessions that say where they stand, by ID
-	prs    map[string]bool   // GitHub items seen, by URL and state; nil before the first fetch
-	warned map[string]bool   // account limits already warned about, by limit and reset
+	prw    *prWatch          // where each pull request stood at the last GitHub read (events.go)
+	// A hand-over of pull request changes to a session, running beside the
+	// loop, and where it reports how it went.
+	waking   bool
+	wakeDone chan wakeResult
+	prs      map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
+	warned   map[string]bool // account limits already warned about, by limit and reset
 
 	// Workspaces whose session ws has just restarted: its coming back to its
 	// prompt is not news.
@@ -373,6 +378,12 @@ func watch(w world, home string) {
 		}
 
 		notes = append(notes, wt.reminders(rs)...)
+		// Changes on each workspace's pull requests, handed to its session.
+		if cfg.WakeSessions {
+			for _, l := range wt.wakeSessions(w, home, gh, hs, now) {
+				fmt.Fprintln(os.Stderr, "wake:", l)
+			}
+		}
 		focused := focusedWorkspace()
 		// moved first: it says which sessions step is to leave to it.
 		notes = append(notes, wt.moved(rs, focused)...)

@@ -47,6 +47,9 @@ type ghCache struct {
 	// owner/repo#number: MERGED or CLOSED. They are in no open search, so a
 	// workspace reviewing one would otherwise never learn it is over.
 	Closed map[string]string `json:"closed,omitempty"`
+	// Where each open pull request in the searches stands, by
+	// owner/repo#number, for telling sessions what changed (events.go).
+	Pulses map[string]prPulse `json:"pulses,omitempty"`
 }
 
 func ghCachePath() string {
@@ -64,11 +67,11 @@ func loadGitHub() (ghCache, bool) {
 
 // refreshGitHub fetches the inbox and caches it.
 func refreshGitHub() (ghCache, error) {
-	items, mine, err := fetchGitHub(time.Now())
+	items, mine, pulses, err := fetchGitHub(time.Now())
 	if err != nil {
 		return ghCache{}, err
 	}
-	c := ghCache{Fetched: time.Now(), Items: items, Mine: mine}
+	c := ghCache{Fetched: time.Now(), Items: items, Mine: mine, Pulses: pulses}
 	var closed myResult
 	if err := ghSearch("", myQuery, "is:pr is:closed involves:@me -author:@me closed:>="+time.Now().Add(-recent).Format("2006-01-02"), &closed); err != nil {
 		old, _ := loadGitHub() // the inbox must not depend on this search
@@ -103,7 +106,7 @@ const ghQuery = `query($q: String!) {
   viewer { login }
   search(query: $q, type: ISSUE, first: 50) {
     nodes { ... on PullRequest {
-      url number title headRefName updatedAt
+      url number title headRefName headRefOid mergeable updatedAt
       repository { nameWithOwner }
       author { login __typename }
       timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT]) {
@@ -127,6 +130,8 @@ type ghPR struct {
 	Number      int       `json:"number"`
 	Title       string    `json:"title"`
 	HeadRefName string    `json:"headRefName"`
+	HeadRefOid  string    `json:"headRefOid"`
+	Mergeable   string    `json:"mergeable"` // MERGEABLE, CONFLICTING or UNKNOWN
 	UpdatedAt   time.Time `json:"updatedAt"`
 	Repository  struct {
 		NameWithOwner string `json:"nameWithOwner"`
@@ -250,7 +255,7 @@ func (r myResult) prs() []myPR {
 // fetchGitHub runs the three inbox searches and lists the user's own pull
 // requests. It uses the user's own gh login and falls back to the read-only
 // token files, which the sandboxes use.
-func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
+func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 	since := now.Add(-recent).Format("2006-01-02")
 	searches := []string{
 		"is:pr is:open archived:false user-review-requested:@me updated:>=" + since,
@@ -286,15 +291,15 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, error) {
 		if err := ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine); err != nil {
 			// Once more before giving up: this larger search times out now and then.
 			if err = ghSearch(tok, myQuery, "is:pr author:@me updated:>="+now.Add(-180*24*time.Hour).Format("2006-01-02"), &mine); err == nil {
-				return inbox(results[0], results[1], results[2]), mine.prs(), nil
+				return inbox(results[0], results[1], results[2]), mine.prs(), pulses(results[0], results[1], results[2]), nil
 			}
 			fmt.Fprintf(os.Stderr, "ws: own pull requests not updated, projects use the last list: %s\n", err)
 			old, _ := loadGitHub()
-			return inbox(results[0], results[1], results[2]), old.Mine, nil
+			return inbox(results[0], results[1], results[2]), old.Mine, pulses(results[0], results[1], results[2]), nil
 		}
-		return inbox(results[0], results[1], results[2]), mine.prs(), nil
+		return inbox(results[0], results[1], results[2]), mine.prs(), pulses(results[0], results[1], results[2]), nil
 	}
-	return nil, nil, lastErr
+	return nil, nil, nil, lastErr
 }
 
 // ghSearch runs one GraphQL search with gh, as the token's owner ("" for

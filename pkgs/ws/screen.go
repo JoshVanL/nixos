@@ -464,6 +464,9 @@ func tag(r row, kids []row) []seg {
 	if r.Kind == "reminder" {
 		return []seg{{"reminder", red}}
 	}
+	if r.Woken != "" {
+		out = append(out, seg{"woken: " + r.Woken, dim})
+	}
 	if r.PRState != "" {
 		out = append(out, seg{"PR " + r.PRState, green})
 	}

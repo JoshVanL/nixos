@@ -36,6 +36,19 @@ When `CDGO_WORKSPACE` is set, Josh's list of sessions (`ws`) shows what you say 
 
 Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: make it the question, the blocker or the thing to read, in plain words, with no preamble.
 
+# Workspaces: changes on your pull requests
+
+`ws` watches GitHub for you. When something changes on a pull request this workspace owns or reviews, you get a message starting `[ws] Changes on your pull requests`. Handle it at once, without asking Josh first, then say where it stands with `ws status`. Never push, post, comment or merge; prepare the work locally for Josh.
+
+- **CI failed on Josh's pull request:** find the cause from the failing checks and their logs (the `check-pr` skill), fix it locally and commit with `git commit -s`. Status `blocked` with `--next` telling him what to push, or `review` if he should look at the fix first. If the failure is a flake or also fails on the base branch, say so and use `waiting --on ci`.
+- **A review, changes requested or a comment on Josh's pull request:** go through what was said (the `review-pr` skill), make the changes locally, and draft replies in a `replies-*.md` file for `ws post`. Status `review`.
+- **It now conflicts with its base branch:** rebase or merge the base locally and resolve the conflicts. Status `blocked` with the push as his next step.
+- **CI passed, or it was approved, with nothing left to do:** status `blocked` "ready to merge" with his next step, or `waiting --on reviewer` if a review is still missing.
+- **New commits or replies on a pull request Josh reviews:** re-review it with the `actionable-pr-review` skill (reading only: no builds, no tests), which stages the result. Status `review`.
+- **It merged or was closed:** tidy up, tick its wave in `PROJECT.md` if there is one, and either start the next wave's work or set status `done`.
+
+To be left alone, a workspace can be taken out of this with `ws watch-prs off <workspace>`; that is Josh's call, not yours.
+
 When you draft replies to review comments on a pull request, write them to a Markdown file at the top of `$CDGO_WORKSPACE` (for example `replies-dapr-11146.md`) in this form, which Josh's `ws post` reads to post them after he confirms each one. Never post them yourself.
 
 - One reply per thread: a line with only the thread's link (`https://github.com/<owner>/<repo>/pull/<n>#discussion_r<id>`, optionally followed by a short label in parentheses), then the reply text on the following lines.

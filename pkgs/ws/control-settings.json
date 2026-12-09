@@ -36,6 +36,7 @@
       "Bash(ws project new *)",
       "Bash(ws reload)",
       "Bash(ws reload *)",
+      "Bash(ws watch-prs *)",
       "Bash(ws resume)",
       "Bash(ws resume *)",
       "Bash(ws stop)",

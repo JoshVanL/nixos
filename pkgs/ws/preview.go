@@ -178,6 +178,20 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		if r.Note != "" {
 			field("ws sees", r.Note)
 		}
+		if r.Woken != "" {
+			if r.WokenAt.UnixMilli() > 0 {
+				field("Woken", fmt.Sprintf("%s ago for %s", ago(now.Sub(r.WokenAt)), r.Woken))
+			} else { // held before it was ever woken
+				field("Woken", r.Woken)
+			}
+		}
+		if r.Workspace != "" {
+			// What ws last saw change on its pull requests, newest first.
+			evs := loadPRWatch(root).Log[r.Workspace]
+			for i := len(evs) - 1; i >= 0 && i >= len(evs)-3; i-- {
+				field("PR change", fmt.Sprintf("%s ago: %s %s", ago(now.Sub(evs[i].At)), evs[i].PR, evs[i].What))
+			}
+		}
 		if r.Workspace != "" && r.Workspace != r.Name() {
 			field("Workspace", r.Workspace)
 		}
