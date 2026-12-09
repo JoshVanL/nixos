@@ -23,9 +23,16 @@ type config struct {
 	Tokens                map[string]string   `json:"tokens"`                // environment variables for every sandbox, each read from a file
 	OwnerTokens           map[string]string   `json:"ownerTokens"`           // for an owner with private repos: the Tokens variable that reads them
 	BackupDir             string              `json:"backupDir"`             // where `ws backup` copies plans, drafts and state; "" for off
+	BackupKeepDays        int                 `json:"backupKeepDays"`        // days a copy outlives its workspace or clone; 0 for ever
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 	WakeSessions          bool                `json:"wakeSessions"`          // tell sessions when their pull requests change (events.go)
 	Phone                 phoneConfig         `json:"phone"`                 // the list and its notifications on the user's phone (serve.go, notify.go)
+	Dev                   struct {
+		Dir string `json:"dir"` // where the dev window's Claude and shell run; "" for no dev window
+	} `json:"dev"`
+	Progress struct {
+		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
+	} `json:"progress"`
 }
 
 func loadConfig() config {

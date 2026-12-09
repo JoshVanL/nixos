@@ -17,6 +17,8 @@
       "Bash(ws help *)",
       "Bash(ws view *)",
       "Bash(ws diff *)",
+      "Bash(ws progress)",
+      "Bash(ws progress --json)",
       "Bash(ws backup)",
       "Bash(ws backup -q)"
     ],

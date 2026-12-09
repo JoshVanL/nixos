@@ -47,6 +47,11 @@ let
 
   claudeSettings = pkgs.writeText "claude-settings.json" (builtins.toJSON {
     permissions = {
+      # Reading never asks, anywhere. What a session can reach is set by its
+      # sandbox's mounts, not by prompts: every ws session runs in one, the
+      # control Claude and the dev window's included. Only a Claude started
+      # by hand on the host can read whatever its user can.
+      allow = [ "Read" ];
       deny = [
         "Bash(git push*)"
         "Bash(git commit*)"
@@ -112,7 +117,7 @@ in {
       text = ''
         if [ -d /keep/home/.claude ]; then
           f=/keep/home/.claude/settings.json
-          if [ -s "$f" ] && ${pkgs.jq}/bin/jq -s '.[1] as $ours | .[0] * $ours | .hooks = ($ours.hooks // {})' "$f" ${claudeSettings} > "$f.new" 2>/dev/null; then
+          if [ -s "$f" ] && ${pkgs.jq}/bin/jq -s '.[1] as $ours | (.[0].permissions.allow // []) as $allowed | .[0] * $ours | .hooks = ($ours.hooks // {}) | .permissions.allow = ($allowed + $ours.permissions.allow | unique) | del(.permissions.blockReadsOutsideWorkingDirectories)' "$f" ${claudeSettings} > "$f.new" 2>/dev/null; then
             :
           else
             ${pkgs.coreutils}/bin/cp ${claudeSettings} "$f.new"

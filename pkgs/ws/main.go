@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -42,6 +43,14 @@ func main() {
 	}
 	root, sessionsDir, statePath := w.root, w.sessionsDir, w.statePath
 	cfg := loadConfig()
+	// In the control Claude's sandbox ws is only a door to the ws outside
+	// (door.go), but for what a session writes about itself.
+	if sock := os.Getenv("WS_DOOR"); sock != "" {
+		args := os.Args[1:]
+		if len(args) == 0 || !slices.Contains([]string{"status", "note", "completion", "__complete", "__completeNoDesc"}, args[0]) {
+			os.Exit(throughDoor(sock, args, os.Stdout, os.Stderr))
+		}
+	}
 
 	cmd := &cobra.Command{
 		Use:   "ws",
@@ -159,6 +168,7 @@ once.`,
 			if s.view == "" {
 				s.projects = projectTable(s.views, s)
 			}
+			s.progress = progressOf(statePath, now)
 			s.print(os.Stdout, rs, footer)
 			return nil
 		},
@@ -542,6 +552,31 @@ running and remembering the conversation.`,
 		},
 	}
 
+	devCmd := &cobra.Command{
+		Use:   "dev",
+		Short: "Open the dev window: Claude on ws and this machine's configuration, with a shell beside it",
+		Long: `Open the dev window in this terminal, starting it if needed: on the left a
+Claude session in the directory of this machine's configuration, carrying on
+its last conversation there, and on the right a shell in the same directory.
+Its view has a blue DEV bar on top.
+
+Claude runs in a sandbox of its own, without permission prompts: it can
+change that directory and build it, and sees the workspaces read-only. It
+cannot switch the machine to what it built, which needs root: that is for
+the shell beside it, which is yours, on the host. ws stop and ws reload
+leave the window alone; ws kill dev stops it.
+
+F9 moves between the two panes (or click one). Ctrl+\ leaves it running.
+
+To carry on a conversation from before the window existed, type /resume in
+its Claude and pick it.`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(*cobra.Command, []string) error {
+			return openDev(w, cfg.Dev.Dir)
+		},
+	}
+
 	briefCmd := &cobra.Command{
 		Use:   "brief [-- claude options]",
 		Short: "Print the control Claude's short list of what to do next",
@@ -714,19 +749,32 @@ you now after 7.`,
 	}
 	backupCmd := &cobra.Command{
 		Use:   "backup",
-		Short: "Copy each workspace's plans and drafts, and ws's state, to where the machine's backups reach",
+		Short: "Copy what exists nowhere else (plans, drafts, unpushed work, ws's state) to where the machine's backups reach",
 		Long: `Workspaces are not uploaded with the machine's backups. This copies the small
-part of them that exists nowhere else into a directory that is: the Markdown
-files at the top of each workspace (PROJECT.md, HANDOVER.md, drafted replies,
-reports) and ws's own state (done, snoozed, reminders, the resume list). Not
-the repo clones, and not Claude's conversations.
+part of them that exists nowhere else into a directory that is:
 
-The watcher does this every 10 minutes; run it by hand to do it now. Nothing
-is ever removed from the copy, so a workspace deleted by mistake keeps its
-backup; --prune removes the copies of workspaces that no longer exist.
+  - the Markdown files at the top of each workspace (PROJECT.md, HANDOVER.md,
+    drafted replies, reports) and its staged reviews
+  - from each clone, only what no remote has: unpushed commits (a git
+    bundle), uncommitted changes (a patch) and new files that are not ignored
+  - ws's own state (done, snoozed, reminders, the resume list, the phone's
+    keys), and Claude's memory and plans
+
+Not the clones themselves, Claude's conversations or its logins.
+
+The machine runs this every 10 minutes (the ws-backup unit); run it by hand
+to do it now. So that the copy does not grow for ever: a clone's copy goes
+once all of its work is pushed, and the copy of a workspace or clone that was
+deleted goes 10 days later (me.shell.cdgo.backupKeepDays), kept that long in
+case it was deleted by mistake. --prune removes the copies of deleted
+workspaces at once.
 
 --restore <workspace> copies a workspace's files back, creating it if needed.
-A file there that is newer than its copy is kept unless --force.`,
+A file there that is newer than its copy is kept unless --force. For each
+clone that is there, the saved commits come back under refs/ws-backup/ and
+its branch moves forward to them; uncommitted changes are applied only onto a
+clean checkout of the commit they were made on, and are otherwise left beside
+the clone. Nothing existing is overwritten.`,
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -743,10 +791,17 @@ A file there that is newer than its copy is kept unless --force.`,
 				for _, f := range kept {
 					fmt.Printf("kept      %s/%s (newer than its copy; --force to overwrite)\n", name, f)
 				}
-				if err == nil && len(restored)+len(kept) == 0 {
+				if err != nil {
+					return err
+				}
+				notes := restoreClones(w, cfg, name)
+				for _, n := range notes {
+					fmt.Println("clone     " + n)
+				}
+				if len(restored)+len(kept)+len(notes) == 0 {
 					fmt.Printf("%s already matches its backup\n", name)
 				}
-				return err
+				return nil
 			}
 			if prune, _ := c.Flags().GetBool("prune"); prune {
 				removed, err := backupPrune(w, cfg)
@@ -759,12 +814,21 @@ A file there that is newer than its copy is kept unless --force.`,
 				return err
 			}
 			copied, err := backup(w, cfg)
+			if errors.Is(err, errBackupRunning) {
+				if !quiet {
+					fmt.Println(err)
+				}
+				return nil
+			}
 			if !quiet {
 				slices.Sort(copied)
 				for _, f := range copied {
 					fmt.Println("copied  " + f)
 				}
-				fmt.Printf("%d copied to %s\n", len(copied), cfg.BackupDir)
+				fmt.Printf("%d copied to %s, which now holds %.1f MB\n", len(copied), cfg.BackupDir, float64(backupSize(cfg))/(1<<20))
+				if n := unpushedClones(cfg); n > 0 {
+					fmt.Printf("%d clones hold work no remote has (unpushed commits or uncommitted changes); it is saved there\n", n)
+				}
 			}
 			return err
 		},
@@ -792,7 +856,8 @@ A file there that is newer than its copy is kept unless --force.`,
 		&cobra.Command{
 			Use:   "stop",
 			Short: "Stop every sandbox, to start them all again later with ws resume",
-			Long: `Stop every sandbox, and the control session. Unlike ws kill, they stay on
+			Long: `Stop every sandbox, and the control session (not the dev window: ws kill dev
+stops that). Unlike ws kill, they stay on
 the list ws resume works from: ws resume starts them all again with their
 conversations resumed. For before a reboot, or maintenance on Claude Code's
 own files.
@@ -813,6 +878,11 @@ that turn, so let busy ones finish first (ws shows them under WORKING).`,
 					noteRunning(statePath, hs, rs)
 				}
 				for _, h := range hs {
+					// The dev window is not a sandbox, and is likely where
+					// this was typed.
+					if h.Name == devName {
+						continue
+					}
 					if err := tmux("kill-session", "-t", "="+h.Name).Run(); err != nil {
 						fmt.Printf("%-40s FAILED to stop: %s\n", h.Name, err)
 						continue
@@ -918,6 +988,22 @@ notification to the phones that have turned notifications on.`,
 			},
 		}),
 		&cobra.Command{
+			Use:    "__dev-box",
+			Hidden: true, // what the dev window's first pane runs: Claude in its sandbox
+			Args:   cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				return devBox(w, cfg, home, cfg.Dev.Dir)
+			},
+		},
+		&cobra.Command{
+			Use:    "__control-box",
+			Hidden: true, // what the control holder runs: the door, and Claude in its sandbox
+			Args:   cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				return controlBox(w, cfg, home)
+			},
+		},
+		&cobra.Command{
 			Use:    "__control",
 			Hidden: true, // for ws serve: start the control Claude with no window
 			Args:   cobra.NoArgs,
@@ -940,7 +1026,7 @@ notification to the phones that have turned notifications on.`,
 				if err != nil {
 					return err
 				}
-				return tmux("send-keys", "-t", "="+h.Name+":", args[1]).Run()
+				return tmux("send-keys", "-t", pane(h.Name), args[1]).Run()
 			},
 		},
 		&cobra.Command{
@@ -1267,6 +1353,39 @@ without your key press.`,
 		nextCmd,
 		accountCmd,
 		askCmd,
+		devCmd,
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Bool("json", false, "print the counts as JSON, for scripts and the control Claude")
+		}, &cobra.Command{
+			Use:   "progress",
+			Short: "Print what you cleared and merged today and this week, and each project's waves",
+			Long: `Print the scoreboard: what you cleared against what arrived, and what
+merged, today and this week against last week; the last 14 days; each
+project's waves; and the list of what was finished today. The same as the
+Progress view of the list (key 8).
+
+ws watch records it as it happens: a row counts as cleared when it leaves
+NEEDS YOU, REVIEW or YOUR PRS and stays away (a snooze does not count). The
+streak is working days in a row with something merged.`,
+			Args:              cobra.NoArgs,
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE: func(c *cobra.Command, _ []string) error {
+				now := time.Now()
+				t := progressOf(statePath, now)
+				if asJSON, _ := c.Flags().GetBool("json"); asJSON {
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					return enc.Encode(t)
+				}
+				cols, _ := termSize()
+				s := screen{now: now, colour: cols > 0 && os.Getenv("NO_COLOR") == "", width: cols, view: "progress", progress: t}
+				gh, _ := loadGitHub()
+				s.views = w.views(nil, gh, now)
+				lines, _ := s.layout(nil, nil)
+				fmt.Println(strings.Join(lines, "\n"))
+				return nil
+			},
+		}),
 		briefCmd,
 		prepCmd,
 		logCmd,
@@ -1921,6 +2040,13 @@ func jobKey(root string, j job) string {
 		return ws
 	}
 	return resolve(filepath.Clean(j.Cwd))
+}
+
+// withFlags returns a command with its flags set up, for one defined where
+// it is added.
+func withFlags(set func(*cobra.Command), c *cobra.Command) *cobra.Command {
+	set(c)
+	return c
 }
 
 func exists(root, key string) bool {

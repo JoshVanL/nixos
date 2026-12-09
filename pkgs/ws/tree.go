@@ -684,6 +684,36 @@ func reminderTag(r row, now time.Time) []seg {
 	return []seg{{when, colour}, {r.Move, ""}}
 }
 
+// devRows is the Dev view: the dev window's session, or how to start it.
+func (s screen) devRows(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, "The dev window: Claude on ws and this machine's configuration, with your shell beside it")
+	put(-1, "")
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "Not running. Enter starts it and opens it (or: ws dev)."))
+	}
+	for i, r := range rs {
+		segs := tag(r, nil)
+		put(i, s.rowLine(i, r, r.Name(), segs, "", len([]rune(r.Name())), len([]rune(plainTag(segs))), len(ago(s.now.Sub(r.since())))))
+	}
+	if len(rs) > 0 {
+		put(-1, "")
+		put(-1, s.paint(dim, "Enter opens it. F9 moves between Claude and the shell; Ctrl+\\ leaves it running."))
+	}
+	if len(footer) > 0 {
+		put(-1, "")
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
+
 // reminderRows is every reminder, due or not, the one due first at the top.
 func reminderRows(rs []row) []row {
 	var out []row

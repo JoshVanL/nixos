@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"maps"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1584,6 +1586,235 @@ func TestBackup(t *testing.T) {
 	}
 }
 
+// The copy of a workspace or clone that was deleted is kept for a while,
+// then goes, so that the backup does not grow for ever.
+func TestBackupExpire(t *testing.T) {
+	home := t.TempDir()
+	w := world{root: filepath.Join(home, "sandbox", "workspace"), statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	cfg := config{BackupDir: filepath.Join(home, "backup"), BackupKeepDays: 10}
+	mk := func(parts ...string) string {
+		t.Helper()
+		p := filepath.Join(parts...)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	copyOf := func(rel string) string { return filepath.Join(cfg.BackupDir, "workspace", rel) }
+	mk(w.root, "here", "kept", ".git")
+	mk(copyOf("here"), clonesDir, "kept")
+	mk(copyOf("here"), clonesDir, "deleted")
+	mk(copyOf("gone"), clonesDir, "x")
+	now := time.Now()
+
+	// First seen gone: marked, not removed.
+	if removed, err := backupExpire(w, cfg, now); err != nil || len(removed) != 0 {
+		t.Fatalf("first pass: %v %v", removed, err)
+	}
+	if !exists(copyOf("gone"), ".gone") || !exists(copyOf("here/.clones/deleted"), ".gone") || exists(copyOf("here"), ".gone") || exists(copyOf("here/.clones/kept"), ".gone") {
+		t.Fatal("the marks are not on what is gone, and only that")
+	}
+	// Nine days on: still kept. Ten: gone, and nothing else is.
+	if removed, _ := backupExpire(w, cfg, now.Add(9*24*time.Hour)); len(removed) != 0 {
+		t.Errorf("after nine days: %v", removed)
+	}
+	// A workspace that comes back is no longer counted as gone.
+	mk(copyOf("back"))
+	_, _ = backupExpire(w, cfg, now)
+	mk(w.root, "back")
+	removed, err := backupExpire(w, cfg, now.Add(10*24*time.Hour+time.Minute))
+	slices.Sort(removed)
+	if err != nil || !slices.Equal(removed, []string{"gone", "here/deleted"}) {
+		t.Errorf("after ten days: %v %v", removed, err)
+	}
+	if !exists(copyOf("here/.clones"), "kept") || !exists(copyOf("back"), "") || exists(copyOf("back"), ".gone") {
+		t.Error("what is still there lost its copy, or kept its mark")
+	}
+	// No workspaces at all is a missing disk, not a clean-up.
+	if err := os.RemoveAll(w.root); err != nil {
+		t.Fatal(err)
+	}
+	if removed, _ := backupExpire(w, cfg, now.Add(100*24*time.Hour)); len(removed) != 0 {
+		t.Errorf("with no workspaces at all: %v", removed)
+	}
+	// 0 keeps everything.
+	cfg.BackupKeepDays = 0
+	mk(w.root, "x")
+	if removed, _ := backupExpire(w, cfg, now.Add(100*24*time.Hour)); len(removed) != 0 {
+		t.Errorf("with no limit: %v", removed)
+	}
+}
+
+// Work in a clone that no remote has is saved, and comes back onto a fresh
+// clone.
+func TestBackupClones(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	home := t.TempDir()
+	w := world{root: filepath.Join(home, "sandbox", "workspace"), statePath: filepath.Join(home, "sandbox", ".ws", "state.json"),
+		projectsDir: filepath.Join(home, ".claude", "projects")}
+	cfg := config{BackupDir: filepath.Join(home, "backup")}
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		full := append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"}, args...)
+		out, err := exec.Command("git", full...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origin := filepath.Join(home, "origin.git")
+	git(home, "init", "-q", "--bare", origin)
+	clone := filepath.Join(w.root, "proj", "repo")
+	write(filepath.Join(w.root, "proj", "HANDOVER.md"), "# task\n")
+	git(home, "clone", "-q", origin, clone)
+	write(filepath.Join(clone, "a.txt"), "one\n")
+	write(filepath.Join(clone, ".gitignore"), "build/\n")
+	git(clone, "add", ".")
+	git(clone, "commit", "-q", "-m", "first")
+	git(clone, "push", "-q", "origin", "HEAD:main")
+	// A second clone with everything pushed: nothing of it is saved.
+	git(home, "clone", "-q", origin, filepath.Join(w.root, "proj", "clean"))
+
+	// The work no remote has: a commit on a branch, a change, a new file.
+	git(clone, "checkout", "-q", "-b", "work")
+	write(filepath.Join(clone, "b.txt"), "committed, not pushed\n")
+	git(clone, "add", "b.txt")
+	git(clone, "commit", "-q", "-m", "second")
+	tip := git(clone, "rev-parse", "HEAD")
+	write(filepath.Join(clone, "a.txt"), "one\nchanged, not committed\n")
+	write(filepath.Join(clone, "new", "c.txt"), "untracked\n")
+	write(filepath.Join(clone, "build", "out.bin"), "ignored\n")
+	// And what is copied beside it: a staged review, Claude's memory.
+	write(filepath.Join(w.root, "proj", "pr7-review", "01.md"), "a.txt:1\nfinding\n")
+	write(filepath.Join(home, ".claude", "projects", "p", "memory", "m.md"), "remember\n")
+	write(filepath.Join(home, ".claude", "projects", "p", "talk.jsonl"), "{}")
+
+	copied, err := backup(w, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(copied)
+	want := []string{"claude/projects/p/memory/m.md", "workspace/proj/.clones/repo", "workspace/proj/HANDOVER.md", "workspace/proj/pr7-review/01.md"}
+	if !slices.Equal(copied, want) {
+		t.Fatalf("copied %v, want %v", copied, want)
+	}
+	saved := filepath.Join(cfg.BackupDir, "workspace", "proj", clonesDir, "repo")
+	for _, f := range []string{"unpushed.bundle", "uncommitted.patch", "untracked.tar", "HEAD.txt"} {
+		if !exists(saved, f) {
+			t.Errorf("%s was not saved", f)
+		}
+	}
+	if exists(cfg.BackupDir, "workspace/proj/.clones/clean") {
+		t.Error("a clone with everything pushed was saved")
+	}
+	if unpushedClones(cfg) != 1 {
+		t.Errorf("%d clones counted as holding work, want 1", unpushedClones(cfg))
+	}
+	if again, _ := backup(w, cfg); len(again) != 0 {
+		t.Errorf("an unchanged clone was saved again: %v", again)
+	}
+	// A further edit of a file already changed is seen, once a session has
+	// worked in the workspace: a clone is not asked about otherwise.
+	write(filepath.Join(clone, "a.txt"), "one\nchanged twice\n")
+	if again, _ := backup(w, cfg); len(again) != 0 {
+		t.Errorf("a clone no session worked in was looked at again: %v", again)
+	}
+	worked := func() {
+		write(filepath.Join(w.projectsDir, notAlnum.ReplaceAllString(clone, "-"), "talk.jsonl"), "{}")
+	}
+	worked()
+	if again, _ := backup(w, cfg); !slices.Equal(again, []string{"workspace/proj/.clones/repo"}) {
+		t.Errorf("a changed clone was not saved again: %v", again)
+	}
+
+	// The disk is lost. A fresh clone gets the work back.
+	if err := os.RemoveAll(filepath.Join(w.root, "proj")); err != nil {
+		t.Fatal(err)
+	}
+	restored, _, err := backupRestore(w, cfg, "proj", false)
+	if err != nil || !slices.Contains(restored, "HANDOVER.md") || !slices.Contains(restored, "pr7-review/01.md") {
+		t.Fatalf("restore: %v %v", restored, err)
+	}
+	if notes := restoreClones(w, cfg, "proj"); len(notes) != 1 || !strings.Contains(notes[0], "Clone it first") {
+		t.Errorf("with no clone there: %v", notes)
+	}
+	git(home, "clone", "-q", origin, clone)
+	notes := restoreClones(w, cfg, "proj")
+	if got := git(clone, "rev-parse", "HEAD"); got != tip {
+		t.Errorf("HEAD is %s, want the unpushed commit %s (%v)", got, tip, notes)
+	}
+	if got := git(clone, "rev-parse", "--abbrev-ref", "HEAD"); got != "work" {
+		t.Errorf("on branch %q, want work", got)
+	}
+	for f, want := range map[string]string{"a.txt": "one\nchanged twice\n", "b.txt": "committed, not pushed\n", "new/c.txt": "untracked\n"} {
+		if b, _ := os.ReadFile(filepath.Join(clone, f)); string(b) != want {
+			t.Errorf("%s = %q, want %q (%v)", f, b, want, notes)
+		}
+	}
+	if exists(clone, "build/out.bin") {
+		t.Error("an ignored file was saved")
+	}
+	// A clone with changes of its own is not touched: the saved ones are
+	// left beside it. (It has them now, from the restore above.)
+	notes = restoreClones(w, cfg, "proj")
+	if len(notes) == 0 || !strings.Contains(notes[len(notes)-1], "left beside it") || !exists(w.root, "proj/repo.uncommitted.patch") {
+		t.Errorf("onto a clone with changes: %v", notes)
+	}
+
+	// Once everything is pushed and clean, the copy is no longer counted,
+	// but stays for a while: a fresh clone to restore onto looks the same.
+	git(clone, "add", "-A")
+	git(clone, "commit", "-q", "-m", "third")
+	git(clone, "push", "-q", "origin", "work")
+	worked()
+	cfg.BackupKeepDays = 10
+	if _, err := backup(w, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(saved, "unpushed.bundle") || !exists(saved, pushedMark) || unpushedClones(cfg) != 0 {
+		t.Error("the copy of a clone with nothing unpushed went at once, or still counts")
+	}
+	if removed, _ := backupExpire(w, cfg, time.Now().Add(9*24*time.Hour)); len(removed) != 0 {
+		t.Errorf("after nine days: %v", removed)
+	}
+	if removed, _ := backupExpire(w, cfg, time.Now().Add(11*24*time.Hour)); !slices.Equal(removed, []string{"proj/repo"}) || exists(saved, "") {
+		t.Errorf("after eleven days: %v", removed)
+	}
+
+	// Commits made on no branch are work too.
+	git(clone, "checkout", "-q", "--detach")
+	write(filepath.Join(clone, "d.txt"), "on no branch\n")
+	git(clone, "add", "d.txt")
+	git(clone, "commit", "-q", "-m", "detached")
+	loose := git(clone, "rev-parse", "HEAD")
+	worked()
+	if _, err := backup(w, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(saved, "unpushed.bundle") {
+		t.Fatal("commits on no branch were not saved")
+	}
+	if err := os.RemoveAll(clone); err != nil {
+		t.Fatal(err)
+	}
+	git(home, "clone", "-q", origin, clone)
+	notes = restoreClones(w, cfg, "proj")
+	if got := git(clone, "rev-parse", "HEAD"); got != loose {
+		t.Errorf("HEAD is %s, want the commit on no branch %s (%v)", got, loose, notes)
+	}
+}
+
 func TestReviewFixes4(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "sandbox", "workspace")
@@ -1681,7 +1912,7 @@ func TestReviewFixes4(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(fmt.Sprintf(`{"backupDir":%q}`, filepath.Join(home, "never"))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(warnings(statePath, nil), "\n"); !strings.Contains(got, "backup of plans and drafts has never finished") {
+	if got := strings.Join(warnings(statePath, nil), "\n"); !strings.Contains(got, "unpushed work has never finished") {
 		t.Errorf("warnings: %q", got)
 	}
 }
@@ -1816,7 +2047,7 @@ func TestUIGroupedViewIsRemembered(t *testing.T) {
 			{Kind: "github", Level: turn, State: "reply", PR: "o/r#1", Project: "proj", Parent: "proj", Since: now},
 		}}
 	m.render()
-	next, _ := m.key("tab")
+	next, _ := m.key("6") // Grouped
 	m = next.(ui)
 	m.move(1)
 	if r, _ := m.selected(); r.PR != "o/r#1" {
@@ -1826,8 +2057,8 @@ func TestUIGroupedViewIsRemembered(t *testing.T) {
 		t.Fatalf("view not saved: %+v", st)
 	}
 	next, _ = m.key("tab")
-	if st, _ := loadState(statePath); st.View != "projects" || next.(ui).view != "projects" {
-		t.Fatalf("view not switched back: %+v", st)
+	if st, _ := loadState(statePath); st.View != "inbox" || next.(ui).view != "inbox" {
+		t.Fatalf("tab did not go on to the next view: %+v", st)
 	}
 }
 
@@ -1938,10 +2169,12 @@ func TestUIViewKeys(t *testing.T) {
 		m = next.(ui)
 		seen = append(seen, m.view)
 	}
-	if got := strings.Join(seen, ","); got != "tree,projects,accounts,recents,accounts,inbox,projects" {
+	// From Urgency, the second: Recents, Accounts, Reminders, Grouped,
+	// back to Reminders, then 1 for Progress and 4 for Accounts.
+	if got := strings.Join(seen, ","); got != "recents,accounts,reminders,tree,reminders,progress,accounts" {
 		t.Errorf("views: %s", got)
 	}
-	if st, _ := loadState(m.w.statePath); st.View != "projects" {
+	if st, _ := loadState(m.w.statePath); st.View != "accounts" {
 		t.Errorf("view not saved: %+v", st)
 	}
 }
@@ -1970,6 +2203,190 @@ func TestUIInboxMoves(t *testing.T) {
 
 // A review a session staged in the workspace is read for ws post, and is
 // not offered again once it has been created on GitHub.
+// The door runs what is on its list on the host and refuses the rest.
+func TestDoor(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"":                       true,
+		"--json":                 true,
+		"send docs hello":        true,
+		"account use work":       true,
+		"account --json":         true,
+		"backup --restore x":     true,
+		"post dapr/dapr#1":       false,
+		"account add work":       false,
+		"serve":                  false,
+		"phone":                  false,
+		"dev":                    false,
+		"__control-box":          false,
+		"shell x":                false,
+		"kill dev":               false,
+		"send dev rm -rf":        false,
+		"send -- dev edit it":    false,
+		"next -b dev":            false,
+		"kill -- dev":            false,
+		"peek dev":               true,
+		"--config /etc/passwd x": false,
+	} {
+		if ok, _ := doorAllows(strings.Fields(cmd)); ok != want {
+			t.Errorf("doorAllows(%q) = %v, want %v", cmd, ok, want)
+		}
+	}
+
+	// Through a real socket, with a stand-in for ws that says what it got.
+	dir := t.TempDir()
+	self := filepath.Join(dir, "fake-ws")
+	if err := os.WriteFile(self, []byte("#!/bin/sh\necho \"ran: $*\"\necho 'a warning' >&2\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "door.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go serveDoor(l, self)
+	// What it prints and what it warns of come back apart, as they left.
+	var out, errs bytes.Buffer
+	if code := throughDoor(sock, []string{"send", "docs", "two words"}, &out, &errs); code != 3 || out.String() != "ran: send docs two words\n" || errs.String() != "a warning\n" {
+		t.Errorf("allowed: code %d, output %q, stderr %q", code, out.String(), errs.String())
+	}
+	out.Reset()
+	errs.Reset()
+	if code := throughDoor(sock, []string{"post", "dapr/dapr#1"}, &out, &errs); code != 2 || out.Len() != 0 || !strings.Contains(errs.String(), "not available") {
+		t.Errorf("refused: code %d, output %q, stderr %q", code, out.String(), errs.String())
+	}
+	errs.Reset()
+	if code := throughDoor(filepath.Join(dir, "none.sock"), nil, &out, &errs); code != 1 || !strings.Contains(errs.String(), "door to ws is closed") {
+		t.Errorf("no door: code %d, stderr %q", code, errs.String())
+	}
+
+	for kv, want := range map[string]bool{"GH_TOKEN=x": true, "GH_TOKEN_DIAGRIDIO=x": true, "SSH_AUTH_SOCK=/x": true, "ANTHROPIC_API_KEY=x": true, "PATH=/bin": false, "HOME=/h": false} {
+		if secretEnv(kv) != want {
+			t.Errorf("secretEnv(%q) = %v", kv, !want)
+		}
+	}
+}
+
+// What the control Claude can reach from inside its sandbox.
+func TestControlSandbox(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("no bwrap")
+	}
+	if _, err := os.Stat("/run/current-system/sw/bin/bash"); err != nil {
+		t.Skip("not a NixOS system")
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	root := filepath.Join(home, "sandbox", "workspace")
+	for path, s := range map[string]string{
+		filepath.Join(home, ".ssh", "id"):                  "key",
+		filepath.Join(home, ".config", "gh", "hosts.yml"):  "token",
+		filepath.Join(home, "sandbox", ".ws", "push.json"): "keys",
+		filepath.Join(root, "proj", "HANDOVER.md"):         "# task\n",
+		filepath.Join(controlDir(home), "own.txt"):         "mine\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := controlSandboxArgs(config{Sandbox: true}, home, "tester", os.Getuid(), root, nil)
+	// The same mounts, with a shell asking questions in Claude's place.
+	args = args[:slices.Index(args, "--")]
+	script := `
+		say() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+		say handover 'cat "$HOME/sandbox/workspace/proj/HANDOVER.md"'
+		say write_workspace 'touch "$HOME/sandbox/workspace/proj/new"'
+		say own 'cat own.txt && touch made-here'
+		say ssh 'ls "$HOME/.ssh"'
+		say gh 'cat "$HOME/.config/gh/hosts.yml"'
+		say state 'ls "$HOME/sandbox/.ws"'
+		say keep 'ls /keep'
+		say persist 'ls /persist'
+		echo "door=$WS_DOOR"
+	`
+	cmd := exec.Command("bwrap", append(args, "--", "/run/current-system/sw/bin/bash", "-c", script)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("bwrap does not run here: %s: %s", err, out)
+	}
+	got := string(out)
+	for _, want := range []string{"handover=yes", "write_workspace=no", "own=yes", "ssh=no", "gh=no", "state=no", "keep=no", "persist=no", "door=" + doorPath(home)} {
+		if !strings.Contains(got, want) {
+			t.Errorf("want %s in:\n%s", want, got)
+		}
+	}
+}
+
+// What the dev window's Claude can reach from inside its sandbox. With
+// WS_TEST_DEV_DIR set to the configuration's directory, it also builds
+// there, as the real one must be able to.
+func TestDevSandbox(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("no bwrap")
+	}
+	if _, err := os.Stat("/run/current-system/sw/bin/zsh"); err != nil {
+		t.Skip("not a NixOS system")
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	root := filepath.Join(home, "sandbox", "workspace")
+	dir := filepath.Join(home, "config")
+	for path, s := range map[string]string{
+		filepath.Join(home, ".ssh", "id"):                  "key",
+		filepath.Join(home, "sandbox", ".ws", "push.json"): "keys",
+		filepath.Join(root, "proj", "HANDOVER.md"):         "# task\n",
+		filepath.Join(dir, "flake.nix"):                    "{}\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := `
+		say() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+		say edit 'cat flake.nix && touch new.nix'
+		say handover 'cat "$HOME/sandbox/workspace/proj/HANDOVER.md"'
+		say write_workspace 'touch "$HOME/sandbox/workspace/proj/new"'
+		say ssh 'ls "$HOME/.ssh"'
+		say state 'ls "$HOME/sandbox/.ws"'
+		say persist 'ls /persist'
+		say sudo 'sudo -n true'
+		echo "sandbox=$CDGO_SANDBOX"
+	`
+	args := devSandboxArgs(config{Sandbox: true}, home, "tester", os.Getuid(), root, dir, script)
+	// Not a login shell here: the user's own start-up files are not the test's.
+	args[slices.Index(args, "-lic")] = "-c"
+	out, err := exec.Command("bwrap", args...).CombinedOutput()
+	if err != nil {
+		t.Skipf("bwrap does not run here: %s: %s", err, out)
+	}
+	for _, want := range []string{"edit=yes", "handover=yes", "write_workspace=no", "ssh=no", "state=no", "persist=no", "sudo=no", "sandbox=1"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("want %s in:\n%s", want, out)
+		}
+	}
+
+	real := os.Getenv("WS_TEST_DEV_DIR")
+	if real == "" {
+		return
+	}
+	realHome, _ := os.UserHomeDir()
+	if err := os.MkdirAll(sessionsFolder(realHome, real), 0o755); err != nil { // as devBox does
+		t.Fatal(err)
+	}
+	args = devSandboxArgs(loadConfig(), realHome, os.Getenv("USER"), os.Getuid(), filepath.Join(realHome, "sandbox", "workspace"), real,
+		`nix build --no-link .#nixosConfigurations.$(hostname).config.system.build.toplevel && echo built=yes; go -C pkgs/ws vet . && echo vet=yes`)
+	out, _ = exec.Command("bwrap", args...).CombinedOutput()
+	for _, want := range []string{"built=yes", "vet=yes"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("in the real directory, want %s in:\n%s", want, out)
+		}
+	}
+}
+
 func TestWithPRTitle(t *testing.T) {
 	rs := []row{
 		{Kind: "github", PR: "dapr/dapr#7", Title: "Fix actor timeouts", Workspace: "dapr-pr-7"},
@@ -2355,19 +2772,199 @@ func TestUIAccountSwitch(t *testing.T) {
 	if cmd := press("d"); cmd != nil || !strings.Contains(m.note, "an account") {
 		t.Fatalf("d on an account: cmd %v, note %q", cmd != nil, m.note)
 	}
-	// 5 jumps here, and tab goes round all the views.
+	// 4 jumps here, and tab goes round all the views, in their order:
+	// Progress, Urgency, Recents, Accounts, Reminders, Grouped, Inbox,
+	// Projects, Dev.
 	m.view = ""
-	press("5")
+	press("4")
 	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
-		t.Fatalf("5: view %q, saved %q", m.view, st.View)
+		t.Fatalf("4: view %q, saved %q", m.view, st.View)
 	}
-	press("7")
-	if m.view != "reminders" {
-		t.Fatalf("7: view %q", m.view)
+	for key, want := range map[string]string{"1": "progress", "2": "", "3": "recents", "5": "reminders", "6": "tree", "7": "inbox", "8": "projects", "9": "dev"} {
+		if press(key); m.view != want {
+			t.Fatalf("%s: view %q, want %q", key, m.view, want)
+		}
+	}
+	// With no dev window running the Dev view says how to start one.
+	press("9")
+	if page := strings.Join(m.lines, "\n"); !strings.Contains(page, "Not running. Enter starts it") {
+		t.Errorf("the Dev view with nothing running:\n%s", page)
 	}
 	press("tab")
-	if m.view != "inbox" {
+	if m.view != "progress" {
 		t.Fatalf("tab after the last view: %q", m.view)
+	}
+}
+
+func TestProgress(t *testing.T) {
+	// A Wednesday.
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.Local)
+	session := func(name, level string) row {
+		return row{Kind: "session", Workspace: name, Level: level}
+	}
+	mine := func(pr string, merged time.Time) myPR {
+		p := myPR{PR: pr, Title: "the " + pr, State: "OPEN"}
+		if !merged.IsZero() {
+			p.State, p.MergedAt = "MERGED", merged
+		}
+		return p
+	}
+	kinds := func(evs []event) string {
+		var out []string
+		for _, e := range evs {
+			out = append(out, e.Kind+" "+e.Name)
+		}
+		slices.Sort(out)
+		return strings.Join(out, ", ")
+	}
+	j := &journaler{}
+	old := mine("o/r#1", now.Add(-48*time.Hour))
+	// The first look records nothing, whatever is there.
+	if evs := j.observe([]row{session("a", act), session("b", working)}, ghCache{Mine: []myPR{old}}, nil, now); len(evs) != 0 {
+		t.Fatalf("first look: %v", evs)
+	}
+	// b starts to need the user; a is answered.
+	at := now.Add(time.Minute)
+	if got := kinds(j.observe([]row{session("a", working), session("b", turn)}, ghCache{Mine: []myPR{old}}, nil, at)); got != "arrived b" {
+		t.Errorf("after a minute: %s", got)
+	}
+	// a is cleared only once it has stayed away; meanwhile a row that
+	// stepped out and is back was never cleared, and a snooze is not one.
+	at = at.Add(time.Minute)
+	a := session("a", act)
+	if got := kinds(j.observe([]row{a, session("b", turn)}, ghCache{Mine: []myPR{old}}, nil, at)); got != "" {
+		t.Errorf("a row back within the bounce: %s", got)
+	}
+	b := session("b", quiet)
+	b.SnoozedUntil = at.Add(time.Hour)
+	at = at.Add(5 * time.Minute)
+	if got := kinds(j.observe([]row{session("a", working), b}, ghCache{Mine: []myPR{old}}, nil, at)); got != "" {
+		t.Errorf("just left, and a snooze: %s", got)
+	}
+	at = at.Add(3 * time.Minute)
+	evs := j.observe([]row{session("a", working), b}, ghCache{Mine: []myPR{old, mine("o/r#2", at), mine("o/r#3", now.Add(-72*time.Hour))}, Closed: map[string]string{"x/y#9": "MERGED", "x/y#8": "CLOSED"}},
+		[]projectView{{Name: "proj", Waves: []waveView{{Done: true}, {}}}}, at)
+	// #3 merged long ago and only now shows in the list: not news.
+	if got := kinds(evs); got != "cleared a, merged o/r#2, merged x/y#9" {
+		t.Errorf("after it stayed away: %s", got)
+	}
+	// A wave ticked later is one; the first sight of a project is not.
+	if got := kinds(j.observe([]row{session("a", working), b}, ghCache{Mine: []myPR{old}}, []projectView{{Name: "proj", Waves: []waveView{{Done: true}, {Done: true}}}}, at.Add(time.Minute))); got != "wave proj" {
+		t.Errorf("a wave: %s", got)
+	}
+
+	// A project with no wave finished when first seen: its first counts.
+	j2 := &journaler{}
+	none := []projectView{{Name: "fresh", Waves: []waveView{{}, {}}}}
+	j2.observe(nil, ghCache{}, none, now)
+	if got := kinds(j2.observe(nil, ghCache{}, []projectView{{Name: "fresh", Waves: []waveView{{Done: true}, {}}}}, now.Add(time.Minute))); got != "wave fresh" {
+		t.Errorf("a project's first wave: %q", got)
+	}
+
+	// The journal on disk, and the count of it.
+	path := journalPath(filepath.Join(t.TempDir(), ".ws", "state.json"))
+	ev := func(day int, hour int, kind, name string) event {
+		return event{At: time.Date(2026, 12, day, hour, 0, 0, 0, time.Local).UnixMilli(), Kind: kind, Name: name}
+	}
+	var written []event
+	for _, d := range []int{1, 2, 3} { // Tuesday to Thursday of last week: 4 cleared each
+		for i := range 4 {
+			written = append(written, ev(d, 10+i, "cleared", "x"))
+		}
+		written = append(written, ev(d, 16, "merged", "o/r#1"))
+	}
+	written = append(written,
+		ev(4, 11, "merged", "o/r#4"),                             // Friday: a merge, nothing cleared
+		ev(5, 11, "cleared", "weekend"),                          // Saturday: counts for nothing
+		ev(7, 9, "merged", "o/r#5"), ev(8, 9, "merged", "o/r#6"), // Monday, Tuesday
+		ev(9, 9, "arrived", "n1"), ev(9, 10, "arrived", "n2"), ev(9, 11, "cleared", "c1"), ev(9, 12, "merged", "o/r#7"), ev(9, 13, "cleared", "c2"), ev(9, 14, "cleared", "c3"),
+	)
+	if err := appendEvents(path, written[:5]); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendEvents(path, written[5:]); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.WriteString("{cut short")
+	f.Close()
+	got := tally(loadJournal(path, time.Time{}), now)
+	if got.Today != (count{Cleared: 3, Arrived: 2, Merged: 1}) {
+		t.Errorf("today: %+v", got.Today)
+	}
+	if got.Week.Merged != 3 || got.Week.Cleared != 3 || got.LastWeek.Cleared != 13 || got.LastWeek.Merged != 4 {
+		t.Errorf("week %+v, last week %+v", got.Week, got.LastWeek)
+	}
+	// The working days with activity before today: 4, 4, 4, 0, 0, 0.
+	if got.Usual != 4 {
+		t.Errorf("usual day %d, want 4", got.Usual)
+	}
+	// Every working day from the 1st to today had a merge; the weekend
+	// between does not break it.
+	if got.Streak != 7 {
+		t.Errorf("streak %d, want 7", got.Streak)
+	}
+	if len(got.Finished) != 4 || got.Finished[0].Name != "c3" {
+		t.Errorf("finished today: %+v", got.Finished)
+	}
+	// Today, still without a merge, does not end the streak.
+	eight := time.Date(2026, 12, 9, 8, 0, 0, 0, time.Local)
+	before := slices.DeleteFunc(loadJournal(path, time.Time{}), func(e event) bool { return e.At > eight.UnixMilli() })
+	if early := tally(before, eight); early.Streak != 6 {
+		t.Errorf("streak before today's merge: %d, want 6", early.Streak)
+	}
+
+	// As it is shown.
+	s := screen{now: now, width: 120, progress: &got, views: []projectView{{Name: "proj", Waves: []waveView{{Done: true, Pulls: []myPR{{State: "MERGED"}}}, {Pulls: []myPR{{State: "OPEN"}}}}}}}
+	line := s.progressLine()
+	for _, want := range []string{"Today", "3 cleared", "2 arrived (+1)", "1 merged", "usual day 4", "streak 7"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("top line lacks %q: %s", want, line)
+		}
+	}
+	lines, rowOf := s.layout([]row{session("a", act)}, nil)
+	if len(lines) < 2 || !strings.HasPrefix(lines[1], "Today") || rowOf[1] != -1 || len(lines) != len(rowOf) {
+		t.Errorf("the list does not carry the line second:\n%s", strings.Join(lines, "\n"))
+	}
+	s.view = "progress"
+	lines, _ = s.layout(nil, nil)
+	page := strings.Join(lines, "\n")
+	for _, want := range []string{"PROGRESS", "This week", "Last week", "LAST 14 DAYS", "PROJECTS", "wave 1/2", "1 of 2 pull requests merged", "FINISHED TODAY", "merged   o/r#7", "7 working days in a row"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the view lacks %q:\n%s", want, page)
+		}
+	}
+
+	// What is said about it.
+	if notes := doneNotes([]event{{Kind: "cleared", Name: "a"}, {Kind: "merged", Name: "o/r#7", Title: "Fix it"}}, got); len(notes) != 1 || notes[0] != "Merged: o/r#7 Fix it · 1 merged today" {
+		t.Errorf("notes: %v", notes)
+	}
+	if n := summaryNote(got, 4); n != "Today: 3 cleared, 1 merged, 2 new. Streak 7. Still needing you: 4." {
+		t.Errorf("summary: %s", n)
+	}
+	if summaryNote(tallies{}, 4) != "" {
+		t.Error("a summary on a day with nothing")
+	}
+	if u, title, _ := popup("Today: 3 cleared"); u != "normal" || title != "Today" {
+		t.Errorf("the summary's popup: %s %s", u, title)
+	}
+	six := time.Date(2026, 12, 9, 18, 0, 0, 0, time.Local)
+	for name, c := range map[string]struct {
+		now, sent time.Time
+		want      bool
+	}{
+		"before the time":    {six.Add(-time.Minute), time.Time{}, false},
+		"at the time":        {six, time.Time{}, true},
+		"already sent today": {six.Add(time.Hour), six, false},
+		"sent yesterday":     {six, six.AddDate(0, 0, -1), true},
+		"a Saturday":         {six.AddDate(0, 0, 3), time.Time{}, false},
+	} {
+		if summaryDue("18:00", c.now, c.sent) != c.want {
+			t.Errorf("summaryDue, %s: %v", name, !c.want)
+		}
+	}
+	if summaryDue("", six, time.Time{}) {
+		t.Error("a summary with no time set")
 	}
 }
 

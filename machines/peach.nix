@@ -31,6 +31,8 @@
       enable = true;
       agents.enable = true;
     };
+    # `ws dev`: Claude and a shell on this configuration, on the host.
+    shell.cdgo.dev.dir = "/keep/etc/nixos";
     # The ws list and its notifications on the phone, over Tailscale.
     shell.cdgo.phone = {
       enable = true;

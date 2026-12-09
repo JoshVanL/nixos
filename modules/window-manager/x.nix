@@ -276,7 +276,7 @@ in {
         # works from, and the copies of plans and drafts for the backup.
         ws-watch = mkSystemd {
           type = "simple";
-          desc = "ws: bar, notifications, the list's snapshot and backups";
+          desc = "ws: bar, notifications and the list's snapshot";
           exec = "${pkgs.ws}/bin/ws watch";
           after = afterXrandr;
           restart = true;

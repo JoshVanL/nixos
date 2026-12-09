@@ -334,6 +334,9 @@ func (m *ui) render() {
 	if m.view == "reminders" {
 		m.shown = reminderRows(m.shown)
 	}
+	if m.view == "dev" {
+		m.shown = slices.DeleteFunc(slices.Clone(m.shown), func(r row) bool { return r.Sandbox != devName })
+	}
 	listW, listH, _, _ := m.split()
 	s := screen{recent: recent, now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1, accounts: accs}
 	if m.view == "accounts" {
@@ -348,7 +351,9 @@ func (m *ui) render() {
 	}
 	listed := func(r row) bool {
 		switch m.view {
-		case "projects", "accounts", "recents", "reminders":
+		case "progress": // a scoreboard: nothing in it is a row
+			return false
+		case "projects", "accounts", "recents", "reminders", "dev":
 			return true
 		case "inbox":
 			return (r.Parent == "" || !leads[r.Parent]) && needsUser(r.Level)
@@ -357,6 +362,7 @@ func (m *ui) render() {
 		return (r.Parent == "" || !leads[r.Parent] || (m.view == "tree" && r.Kind == "github")) && (r.Level != quiet || m.all)
 	}
 	s.view, s.views = m.view, m.views
+	s.progress = progressOf(m.w.statePath, m.now)
 	if m.view == "tree" {
 		s.views = nil
 		// Without the rows a filter hid, a project's header says nothing.
@@ -562,6 +568,10 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	confirming := m.confirm
 	m.confirm = ""
 	var cmd tea.Cmd
+	// In the Dev view, Enter opens the dev window, started if need be.
+	if k == "enter" && m.view == "dev" {
+		k = "D"
+	}
 	switch k {
 	case "q", "ctrl+c":
 		return m, tea.Quit
@@ -585,7 +595,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
-	case "tab", "shift+tab", "1", "2", "3", "4", "5", "6", "7":
+	case "tab", "shift+tab", "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		at := max(0, slices.IndexFunc(uiViews, func(v [2]string) bool { return v[0] == m.view }))
 		switch k {
 		case "tab":
@@ -635,6 +645,8 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		cmd = tea.ExecProcess(c, func(error) tea.Msg { return noteMsg("") })
 	case "c":
 		cmd = m.ws("control")
+	case "D":
+		cmd = m.ws("dev")
 	case "H":
 		cmd = m.ws("gh")
 	case "r":
@@ -717,9 +729,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 }
 
 // uiViews are the lists tab cycles through, as screen.view and its title.
-var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}, {"accounts", "Accounts"}, {"recents", "Recents"}, {"reminders", "Reminders"}}
+var uiViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"recents", "Recents"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"inbox", "Inbox"}, {"projects", "Projects"}, {"dev", "Dev"}}
 
-const uiKeys = "tab, 1-7 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab, 1-9 view space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -741,17 +753,22 @@ const uiHelp = `
   d, u           done: hide the row (a pull request until new activity); undo
   z              snooze the row for an hour
   c              the control Claude
+  D              the dev window: Claude on ws and this machine, with a shell
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
-  tab, 1-7       the view, which ws remembers: Inbox (a to-do list in order,
-                 with why each waits on you), Urgency, Grouped (by project),
-                 Projects (a row per project, where d marks one done) and
-                 Accounts (each Claude account's usage; enter twice switches
-                 every session to it, r reads the usage again), Recents
+  tab, 1-9       the view, which ws remembers, in this order: Progress (what
+                 you cleared and merged today and this week, each project's
+                 waves, and what was finished today), Urgency, Recents
                  (everything, newest first: what last changed or you last
-                 opened) and Reminders (every reminder, the next due first;
-                 d when done, z for an hour later; ws remind adds one)
+                 opened), Accounts (each Claude account's usage; enter twice
+                 switches every session to it, r reads the usage again),
+                 Reminders (every reminder, the next due first; d when done,
+                 z for an hour later; ws remind adds one), Grouped (by
+                 project), Inbox (a to-do list in order, with why each waits
+                 on you), Projects (a row per project, where d marks one
+                 done) and Dev (the dev window: enter opens it, started if
+                 need be)
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now

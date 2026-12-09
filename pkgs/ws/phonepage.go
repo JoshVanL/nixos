@@ -201,7 +201,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json">
 <title>{{.Title}}</title><style>{{.CSS}}</style></head><body>
-<nav><a href="/row?k={{.Control}}"{{if eq .Title .Control}} class="on"{{end}}>Control</a>{{range .Tabs}}<a href="/?v={{.ID}}"{{if .On}} class="on"{{end}}>{{.Name}}</a>{{end}}</nav>
+<nav><a href="/row?k={{.Control}}"{{if eq .Title .Control}} class="on"{{end}}>Control</a>{{if .Dev}}<a href="/row?k={{.Dev}}"{{if eq .Title .Dev}} class="on"{{end}}>Dev</a>{{end}}{{range .Tabs}}<a href="/?v={{.ID}}"{{if .On}} class="on"{{end}}>{{.Name}}</a>{{end}}</nav>
 <script>
 // Before anything is drawn: the tab bar is put where the tab in use is in
 // sight, and the page takes the side it slides in from. Done later, both

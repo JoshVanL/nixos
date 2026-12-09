@@ -63,6 +63,7 @@ func holders(root string) []holder {
 		return nil // no server: no holders
 	}
 	var hs []holder
+	ownNS, _ := os.Readlink("/proc/self/ns/pid")
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		// Not tabs: without a UTF-8 locale tmux replaces them. The path is
 		// last because it is the one field that may contain the separator.
@@ -70,14 +71,33 @@ func holders(root string) []holder {
 		if len(f) != 5 {
 			continue
 		}
+		// One holder per session, by its first pane: the dev window has a
+		// second, a shell, which is not a holder of its own.
+		if slices.ContainsFunc(hs, func(h holder) bool { return h.Name == f[0] }) {
+			continue
+		}
 		h := holder{Name: f[0], Attached: f[1] != "0", Instructions: f[3], Dir: f[4], Workspace: workspaceOf(root, f[4])}
 		h.PanePID, _ = strconv.Atoi(f[2])
 		// The pane process is bwrap; its child is the first process inside
-		// the sandbox's namespace.
-		if b, err := os.ReadFile(fmt.Sprintf("/proc/%s/task/%s/children", f[2], f[2])); err == nil {
-			if kids := strings.Fields(string(b)); len(kids) > 0 {
-				h.NS, _ = os.Readlink("/proc/" + kids[0] + "/ns/pid")
+		// the sandbox's namespace. The control session's bwrap is one
+		// further down, under the process that keeps its door (door.go).
+		for pid, depth := f[2], 0; depth < 3; depth++ {
+			// Of every thread: a child is listed under the thread that
+			// started it, and for a Go program (ws keeping the control
+			// session's door) that need not be the first.
+			var kids []string
+			tasks, _ := filepath.Glob("/proc/" + pid + "/task/*/children")
+			for _, t := range tasks {
+				b, _ := os.ReadFile(t)
+				kids = append(kids, strings.Fields(string(b))...)
 			}
+			if len(kids) == 0 {
+				break
+			}
+			if h.NS, _ = os.Readlink("/proc/" + kids[0] + "/ns/pid"); h.NS != ownNS {
+				break
+			}
+			pid = kids[0]
 		}
 		hs = append(hs, h)
 	}
@@ -137,7 +157,7 @@ func trust(name, dir string) {
 			}
 		}
 	}
-	target := "=" + name + ":"
+	target := pane(name)
 	began := time.Now()
 	// Claude can take a while to start on a busy machine.
 	for end := began.Add(90 * time.Second); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
@@ -301,8 +321,8 @@ func start(root, dir, command string) (string, error) {
 	}
 	// tmux reserves "." and ":" in session names.
 	name := strings.NewReplacer(".", "_", ":", "_").Replace(filepath.Base(dir))
-	if name == controlName { // `ws control` finds its session by that name
-		return "", fmt.Errorf("a workspace cannot be named %q", controlName)
+	if hostHolder(name) { // `ws control` and `ws dev` find their sessions by name
+		return "", fmt.Errorf("a workspace cannot be named %q", name)
 	}
 	for _, h := range hs {
 		if h.Name == name {
@@ -377,6 +397,18 @@ func attach(h holder) error {
 			"set-titles-string":  "ws: CONTROL",
 		} {
 			_ = tmux("set-option", "-t", "="+controlName+":", opt, v).Run()
+		}
+	}
+	// And the dev window: it changes the machine itself, not a workspace.
+	if h.Name == devName {
+		for opt, v := range map[string]string{
+			"status-style":       "bg=colour67,fg=colour232",
+			"status-left":        " #[bold]DEV#[nobold]  ws and this machine's configuration: Claude in its sandbox, your shell beside it",
+			"status-left-length": "90",
+			"status-right":       "F9 other pane  F7 copy  F8 paste | ws dev | Ctrl+\\ leaves it running ",
+			"set-titles-string":  "ws: DEV",
+		} {
+			_ = tmux("set-option", "-t", "="+devName+":", opt, v).Run()
 		}
 	}
 	cmd := tmux("attach-session", "-t", "="+h.Name)
@@ -455,7 +487,7 @@ func run(root, sessionsDir, home string, h holder, command, prompt string, optio
 	if !atShell(h) {
 		return fmt.Errorf("%s is already running and busy with something other than Claude: ws open %s", h.Name, h.Name)
 	}
-	target := "=" + h.Name + ":"
+	target := pane(h.Name)
 	for _, step := range [][]string{{"send-keys", "-l", "-t", target, command}, {"send-keys", "-t", target, "Enter"}} {
 		if out, err := tmux(step...).CombinedOutput(); err != nil {
 			return fmt.Errorf("tmux %s: %s", step[0], strings.TrimSpace(string(out)))
@@ -521,9 +553,16 @@ func peek(name string) error {
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	c := tmux("capture-pane", "-p", "-t", target)
+	c := tmux("capture-pane", "-p", "-t", pane(name))
 	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	return c.Run()
+}
+
+// pane is the tmux target of a holder's Claude: its first pane. A workspace's
+// sandbox has only that one; the dev window has a shell beside it, which
+// must never be typed into or read in Claude's place.
+func pane(name string) string {
+	return "=" + name + ":.0"
 }
 
 // send types text into the Claude Code session running in a holder and
@@ -555,7 +594,7 @@ func send(root, sessionsDir, home, name, text string) error {
 		return fmt.Errorf("%s is %s, not at its prompt; see `ws peek %s`", name, in[0].Status, name)
 	}
 
-	target := "=" + name + ":"
+	target := pane(name)
 	// Named per process: two sends at once must not paste each other's text.
 	buf := fmt.Sprintf("ws-send-%d", os.Getpid())
 	steps := [][]string{

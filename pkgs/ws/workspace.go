@@ -72,7 +72,7 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 	if strings.HasPrefix(name, "-") {
 		return "", fmt.Errorf("unknown option: %s", name)
 	}
-	if name == controlName || name == "." || name == ".." || strings.ContainsAny(name, "/") {
+	if hostHolder(name) || name == "." || name == ".." || strings.ContainsAny(name, "/") {
 		return "", fmt.Errorf("a workspace cannot be named %q", name)
 	}
 	dir := filepath.Join(root, name)

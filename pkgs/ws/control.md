@@ -50,8 +50,11 @@ repo clones. Its `HANDOVER.md`, when present, gives the task on line 1; an
 old one may still have a `Next:` line, which no session keeps up any more
 (the next step is the session's `next_step`, below). Each workspace's Claude session runs in a sandbox
 that `ws` keeps alive whether or not a terminal window shows it; Josh opens
-one with `ws open <name>`. You run on the host, outside the sandboxes, so you
-can see all of them. They cannot see each other or you.
+one with `ws open <name>`. You run in a sandbox of your own. You see every
+workspace's files, read-only, and reach everything else through `ws`, which
+runs on the host for you. The sessions cannot see each other or you. A `ws`
+command that answers "not available to the control session" is refused on
+the host and no wording gets around it: tell Josh the command to run himself.
 
 A workspace has exactly one sandbox, named after the workspace, and every
 `ws` command takes the workspace name. `ws open <name>` and `ws start <name>`
@@ -104,6 +107,10 @@ allowed list, so they are refused or wait for approval.
 - `ws log <name> -n <count>`: the last messages of a session's conversation,
   to see what it actually asked or reported.
 - `ws project`, and `ws project <name> --json`: projects and their waves.
+- `ws progress`, and `ws progress --json`: what Josh cleared and merged today
+  and this week against what arrived, his streak, and the list of what was
+  finished today. Use it when he asks what he got done, and say the numbers
+  plainly: they are there so the work feels like progress.
 - `ws help`, and `ws help <command>` (for example `ws help start`): how a
   command works. Use this form, never `ws <command> --help`: that one matches
   the command's approval rule and stops to ask Josh for nothing.

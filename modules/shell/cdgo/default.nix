@@ -2,11 +2,14 @@
 with lib;
 let
   cfg = config.me.shell.cdgo;
+  catalyst = config.me.data.catalyst.enable;
 
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir wakeSessions;
+    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions;
+    dev.dir = cfg.dev.dir;
+    progress.summaryAt = cfg.progress.summaryAt;
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -64,10 +67,21 @@ in {
       default = "";
       example = "/persist/home/.local/share/ws";
       description = ''
-        Where `ws` copies each workspace's plans and drafts (its top-level
-        Markdown) and its own state, every 10 minutes. Workspaces are kept
-        where they are not backed up; this should be somewhere that is.
-        Empty for off.
+        Where `ws` copies, every 10 minutes, what exists nowhere else: each
+        workspace's plans and drafts (its top-level Markdown) and staged
+        reviews, each clone's unpushed commits and uncommitted changes, and
+        its own state. Workspaces are kept where they are not backed up;
+        this should be somewhere that is. Empty for off.
+      '';
+    };
+
+    backupKeepDays = mkOption {
+      type = types.ints.unsigned;
+      default = 10;
+      description = ''
+        How many days the copy of a workspace, or of a clone in one, is kept
+        after it was deleted, in case that was a mistake. 0 keeps it for
+        ever.
       '';
     };
 
@@ -87,6 +101,30 @@ in {
         the author pushes, it conflicts or merges), so that the session does
         the next round by itself. `ws watch-prs off <workspace>` stops it for
         one workspace.
+      '';
+    };
+
+    dev.dir = mkOption {
+      type = types.str;
+      default = "";
+      example = "/keep/etc/nixos";
+      description = ''
+        Where `ws dev` opens its window, for work on `ws` and on this
+        machine's configuration: on the left a Claude session in a sandbox
+        that can change and build this directory, on the right the user's
+        own shell on the host, where the build is switched to. Empty for no
+        dev window.
+      '';
+    };
+
+    progress.summaryAt = mkOption {
+      type = types.str;
+      default = "18:00";
+      example = "17:30";
+      description = ''
+        When `ws watch` sends the day's summary on working days (what was
+        cleared and merged, what arrived, what still needs you), as a
+        notification on the desktop and the phone. Empty for never.
       '';
     };
 
@@ -182,8 +220,41 @@ in {
 
     environment.etc."ws/config.json".text = builtins.toJSON wsConfig;
 
+    # The backup of what exists nowhere else (`ws backup`), every 10 minutes:
+    # by Catalyst where the machine schedules its jobs with it, so that a
+    # failure is seen and explained like any other job's, else by a timer.
+    me.data.catalyst.jobs.ws-backup = mkIf (cfg.backupDir != "" && catalyst) {
+      cron = "*/10 * * * *";
+      unit = "ws-backup.service";
+      user = config.me.username;
+    };
+
     home-manager.users.${config.me.username} = {
       home.packages = [ pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ claudeDSH ]);
+
+      systemd.user.services.ws-backup = mkIf (cfg.backupDir != "") {
+        Unit = {
+          Description = "ws: copy plans, drafts and unpushed work to where backups reach";
+          # A pass under way when the configuration is switched is left to
+          # finish: started again, the switch would wait for all of it.
+          X-SwitchMethod = "keep-old";
+        };
+        Service = {
+          Type = "oneshot";
+          # It reads every clone: never in the way of the work itself.
+          Nice = 15;
+          IOSchedulingClass = "idle";
+          ExecStart = "${pkgs.ws}/bin/ws backup --quiet";
+        };
+      };
+      systemd.user.timers.ws-backup = mkIf (cfg.backupDir != "" && !catalyst) {
+        Unit.Description = "ws: periodic backup";
+        Timer = {
+          OnCalendar = "*:0/10";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
 
       programs.zsh.initContent = ''
         cdgo() { cd "$(command ws workspace "$@")" || return; }

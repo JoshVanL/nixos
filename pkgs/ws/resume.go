@@ -51,7 +51,7 @@ func noteRunning(statePath string, hs []holder, rs []row) {
 		return os.IsNotExist(err)
 	})
 	for _, h := range hs {
-		if h.Name == controlName {
+		if hostHolder(h.Name) {
 			continue
 		}
 		dir, session := filepath.Clean(h.Dir), ""
@@ -124,9 +124,9 @@ func warnings(statePath string, hs []holder) []string {
 	if cfg := loadConfig(); cfg.BackupDir != "" {
 		switch age, ok := backupAge(cfg, time.Now()); {
 		case !ok:
-			warn = append(warn, "! The backup of plans and drafts has never finished: ws backup")
+			warn = append(warn, "! The backup of plans, drafts and unpushed work has never finished: ws backup")
 		case age > time.Hour:
-			warn = append(warn, fmt.Sprintf("! The backup of plans and drafts last finished %s: ws backup", agoText(age)))
+			warn = append(warn, fmt.Sprintf("! The backup of plans, drafts and unpushed work last finished %s: ws backup", agoText(age)))
 		}
 	}
 	return warn

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -146,6 +147,10 @@ type screen struct {
 	// and whether that was the user opening it.
 	recent []recency
 
+	// The scoreboard (progress.go): a line above every list, and the whole
+	// of view "progress". nil for none.
+	progress *tallies
+
 	selected bool // the interactive list: the row at sel is highlighted
 	sel      int
 }
@@ -184,6 +189,20 @@ func (s screen) print(out io.Writer, rs []row, footer []string) {
 // layout is the screen as lines, and for each line the index in rs of the
 // row it shows, or -1.
 func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) {
+	if s.view == "progress" && !s.wide {
+		return s.progressLines(footer)
+	}
+	lines, rowOf = s.layoutRows(rs, footer)
+	// Today's progress, under the first line of every list. Not of the
+	// accounts: their first line is the first account's.
+	if l := s.progressLine(); l != "" && len(lines) > 0 && !s.wide && s.view != "accounts" {
+		lines = slices.Insert(lines, 1, l)
+		rowOf = slices.Insert(rowOf, 1, -1)
+	}
+	return lines, rowOf
+}
+
+func (s screen) layoutRows(rs []row, footer []string) (lines []string, rowOf []int) {
 	switch {
 	case s.wide:
 	case s.view == "tree":
@@ -198,6 +217,8 @@ func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) 
 		return s.recentRows(rs, footer)
 	case s.view == "reminders":
 		return s.reminderList(rs, footer)
+	case s.view == "dev":
+		return s.devRows(rs, footer)
 	}
 	if !s.wide {
 		return s.compact(rs, footer)

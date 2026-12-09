@@ -75,7 +75,7 @@ func ansiHTML(line string) template.HTML {
 }
 
 // phoneViews are the views the page offers, as screen.view and its title.
-var phoneViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}, {"recents", "Recents"}, {"reminders", "Reminders"}, {"accounts", "Accounts"}}
+var phoneViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"recents", "Recents"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"inbox", "Inbox"}, {"projects", "Projects"}}
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.
@@ -157,6 +157,7 @@ type phoneData struct {
 	IsList             bool
 	JS                 template.JS
 	Control            string // the control Claude's row, for its link
+	Dev                string // the dev window's row, when this machine has one
 	PushKey            string // on the list: the key a browser subscribes to notifications with
 	Bad                bool   // the note says something did not work
 	At                 string // when the page was made
@@ -169,6 +170,9 @@ type phoneData struct {
 
 func (s *server) data(title, view string) phoneData {
 	d := phoneData{Title: title, Token: s.token, Control: controlName, CSS: template.CSS(phoneCSS), JS: template.JS(phoneJS), At: time.Now().Format("15:04:05")}
+	if loadConfig().Dev.Dir != "" {
+		d.Dev = devName
+	}
 	for _, v := range phoneViews {
 		d.Tabs = append(d.Tabs, phoneTab{ID: v[0], Name: v[1], On: v[0] == view && title == "ws"})
 	}
@@ -191,7 +195,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	rs, views, warn := s.rows(now)
 	// As wide as a phone held upright shows in the list's type.
-	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all")}
+	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now)}
 	switch view {
 	case "projects":
 		rs = projectRowsOf(views, rs, sc.all)
@@ -220,7 +224,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 		j := rowOf[i]
 		plain := ansiStrip.ReplaceAllString(l, "")
 		switch {
-		case view == "accounts": // a table of bars: as the terminal shows it
+		case view == "accounts", view == "progress": // tables of bars: as the terminal shows them
 			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(l), Mono: true})
 		case j >= 0 && j < len(rs):
 			if drawn[j] {
@@ -297,6 +301,11 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 		d.Note, d.StartControl = req.URL.Query().Get("note"), true
 		d.Bad = strings.HasPrefix(d.Note, "Did not work")
 		_ = phonePage.Execute(rw, d)
+		return
+	}
+	if !ok && req.URL.Query().Get("k") == devName {
+		// Started at the desk only: it works on the machine itself.
+		http.Redirect(rw, req, "/?note="+url.QueryEscape("The dev window is not running. Start it at the desk: ws dev"), http.StatusSeeOther)
 		return
 	}
 	if !ok {

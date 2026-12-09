@@ -184,6 +184,10 @@ func popup(note string) (urgency, title, body string) {
 	switch {
 	case strings.HasPrefix(note, "Reminder: "): // first: its text may end like the others
 		return "critical", "Reminder", strings.TrimPrefix(note, "Reminder: ")
+	case strings.HasPrefix(note, "Today: "): // the day's summary (progress.go)
+		return "normal", "Today", strings.TrimPrefix(note, "Today: ")
+	case strings.HasPrefix(note, "Merged: "):
+		return "low", "Merged", strings.TrimPrefix(note, "Merged: ")
 	// By their start first: a session's own line ends them, and may end
 	// like one of the notes told by their ending below.
 	case strings.HasPrefix(note, "Needs you: "):
@@ -251,7 +255,14 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt, backupAt, reloadAt time.Time
+	var jobsAt, ghAt, briefAt, reloadAt time.Time
+	// The scoreboard: what happened, and when the day's summary last went.
+	jr := &journaler{}
+	summaryStamp := filepath.Join(filepath.Dir(w.statePath), "summary-sent")
+	var summarySent time.Time
+	if fi, err := os.Stat(summaryStamp); err == nil {
+		summarySent = fi.ModTime()
+	}
 	// Sandboxes on older instructions (reload.go): one is restarted at a
 	// time, beside the loop, and what is left is said in the list.
 	var reloading atomic.Bool
@@ -311,15 +322,6 @@ func watch(w world, home string) {
 				}
 			}()
 		}
-		// Plans, drafts and state, to where the machine's backups reach.
-		if cfg.BackupDir != "" && now.Sub(backupAt) > 10*time.Minute {
-			backupAt = now
-			go func() {
-				if _, err := backup(w, cfg); err != nil {
-					fmt.Fprintf(os.Stderr, "backup: %s\n", err)
-				}
-			}()
-		}
 		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {
 			reloadAt = now
 			reloading.Store(true)
@@ -372,7 +374,31 @@ func watch(w world, home string) {
 		} else {
 			wt.toldStopped = false
 		}
-		writeSnapshot(snapshot{At: now, Rows: rs, Views: projectViews(ps, gh.Mine, rs, st.Parked, now), Warn: warn})
+		views := projectViews(ps, gh.Mine, rs, st.Parked, now)
+		writeSnapshot(snapshot{At: now, Rows: rs, Views: views, Warn: warn})
+
+		// What happened since the last look, for the scoreboard
+		// (progress.go). Not without GitHub's list: its rows missing would
+		// read as all of them cleared.
+		if ok {
+			evs := jr.observe(rs, gh, views, now)
+			if err := appendEvents(journalPath(w.statePath), evs); err != nil {
+				fmt.Fprintf(os.Stderr, "journal: %s\n", err)
+			}
+			if len(evs) > 0 {
+				tallied.forget(w.statePath)
+				notes = append(notes, doneNotes(evs, *progressOf(w.statePath, now))...)
+			}
+		}
+		if summaryDue(cfg.Progress.SummaryAt, now, summarySent) {
+			summarySent = now
+			_ = os.WriteFile(summaryStamp, nil, 0o644)
+			c := counts(rs)
+			if note := summaryNote(*progressOf(w.statePath, now), c[act]+c[turn]+c[yours]); note != "" {
+				notes = append(notes, note)
+			}
+			trimJournal(journalPath(w.statePath), now)
+		}
 
 		// Keep the control Claude's suggestion current: when what needs the
 		// user changes, at most every 15 minutes, on the cheaper model.

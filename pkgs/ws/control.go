@@ -8,10 +8,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -45,11 +48,13 @@ func controlArgs(home string) ([]string, error) {
 	// The global CLAUDE.md is for the sessions doing the work.
 	global := filepath.Join(home, ".claude", "CLAUDE.md")
 	settings["claudeMdExcludes"] = []string{global, resolve(global)}
-	path := filepath.Join(runDir(), "control-settings.json")
+	// In the control directory: the one place both the host and the
+	// control Claude's sandbox see.
+	path := filepath.Join(controlDir(home), ".ws-settings.json")
 	if b, err = json.Marshal(settings); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
@@ -77,7 +82,7 @@ func cleanEnv() []string {
 	return env
 }
 
-// startControl starts the control session in a holder, on the host.
+// startControl starts the control session in a holder.
 func startControl(home string) error {
 	dir := controlDir(home)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -87,11 +92,153 @@ func startControl(home string) error {
 	if err != nil {
 		return err
 	}
-	out, err := tmux(append([]string{"new-session", "-d", "-s", controlName, "-c", dir, "claude"}, args...)...).CombinedOutput()
+	words := append([]string{"claude"}, args...)
+	// In a sandbox where the machine has them, with a door to ws (door.go).
+	if loadConfig().Sandbox {
+		self, err := exec.LookPath("ws")
+		if err != nil {
+			if self, err = os.Executable(); err != nil {
+				return err
+			}
+		}
+		words = []string{self, "__control-box"}
+	}
+	out, err := tmux(append([]string{"new-session", "-d", "-s", controlName, "-c", dir}, words...)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to start the control session: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// The dev window: the Claude session that works on ws and the machine's own
+// configuration, with a shell beside it. Claude runs in a sandbox, as every
+// session does, so it can work without permission prompts: it can change
+// the configuration's directory and build it, and nothing else. The shell
+// beside it is the user's own, on the host: switching the machine to what
+// was built needs root, which no sandbox has.
+const devName = "dev"
+
+// devSandboxArgs are the bwrap arguments for the dev window's Claude: a
+// sandbox as a workspace gets (sandboxArgs) on the configuration's
+// directory, with the workspaces and ws's settings added read-only, since
+// ws is what it works on.
+func devSandboxArgs(cfg config, home, username string, uid int, root, dir, command string) []string {
+	cfg.ContainersStorageConf = "" // no container store in the repository
+	args := sandboxArgs(cfg, home, username, uid, dir, false)
+	args = args[:slices.Index(args, "--chdir")]
+	for _, p := range []string{root, "/etc/ws"} {
+		if exists("", p) {
+			args = append(args, "--ro-bind", p, p)
+		}
+	}
+	return append(args,
+		"--chdir", dir,
+		"--setenv", "HOME", home,
+		"--setenv", "USER", username,
+		"--setenv", "CDGO_SANDBOX", "1",
+		"--setenv", "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1",
+		"--", "/run/current-system/sw/bin/zsh", "-lic", command,
+	)
+}
+
+// devBox replaces this process with the dev window's sandbox. It is what
+// the dev holder's first pane runs.
+func devBox(w world, cfg config, home, dir string) error {
+	if !cfg.Sandbox {
+		return fmt.Errorf("cdgo sandbox is not enabled on this machine")
+	}
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return err
+	}
+	// Not in the directory: it is a repository, and the lock is not its.
+	if err := os.MkdirAll(runDir(), 0o700); err != nil {
+		return err
+	}
+	if ok, err := lockFile(filepath.Join(runDir(), "dev.lock")); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("the dev window is already running: ws dev")
+	}
+	for _, d := range []string{sessionsFolder(home, dir), filepath.Join(home, ".claude", "sessions")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	command := sandboxClaude
+	if id, _ := lastConversation(w.projectsDir, dir); id != "" {
+		command += " --resume " + shellQuote(id)
+	}
+	// As for a workspace: through the environment, never bwrap's argv.
+	env := os.Environ()
+	for name, file := range cfg.Tokens {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		env = append(env, name+"="+strings.TrimSpace(string(b)))
+	}
+	username := os.Getenv("USER")
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	args := append([]string{"bwrap"}, devSandboxArgs(cfg, home, username, os.Getuid(), w.root, dir, command)...)
+	return syscall.Exec(bwrap, args, env)
+}
+
+// hostHolder reports whether a holder is one of ws's own windows on the
+// host, not a workspace's sandbox.
+func hostHolder(name string) bool {
+	return name == controlName || name == devName
+}
+
+// startDev starts the dev window in a holder: Claude on the left, in its
+// sandbox and carrying on its last conversation there, and the user's shell
+// on the right.
+func startDev(w world, dir string) error {
+	if dir == "" {
+		return fmt.Errorf("no directory is set for the dev window (me.shell.cdgo.dev.dir)")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return err
+	}
+	self, err := exec.LookPath("ws")
+	if err != nil {
+		if self, err = os.Executable(); err != nil {
+			return err
+		}
+	}
+	// When Claude ends, so does the window: left open, its shell would
+	// become the first pane, the one ws reads and types into as Claude's.
+	// A sandbox that could not start says why first.
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		return err
+	}
+	const pane0 = `"$1" __dev-box || { echo; echo "The dev window's Claude did not start, or ended with an error. Press Enter to close."; read -r _; }; "$2" -L ws kill-session -t "=$3"`
+	out, err := tmux("new-session", "-d", "-s", devName, "-x", "220", "-y", "50", "-c", dir, "/bin/sh", "-c", pane0, "sh", self, tmuxBin, devName).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to start the dev window: %s", strings.TrimSpace(string(out)))
+	}
+	// -d: Claude's pane stays the one typed into.
+	if out, err := tmux("split-window", "-h", "-d", "-l", "35%", "-t", "="+devName+":", "-c", dir).CombinedOutput(); err != nil {
+		return fmt.Errorf("the dev window has no shell beside it: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// openDev opens the dev window in this terminal, starting it if needed.
+func openDev(w world, dir string) error {
+	h, err := findHolder(w.root, devName)
+	if err != nil {
+		if err := startDev(w, dir); err != nil {
+			return err
+		}
+		if h, err = findHolder(w.root, devName); err != nil {
+			return err
+		}
+	}
+	return attach(h)
 }
 
 // ask opens the control session, starting it if needed, with the question
@@ -130,7 +277,7 @@ func ask(w world, home, question string) error {
 func waitForSession(w world, h holder, limit time.Duration) (ready bool) {
 	ownNS, _ := os.Readlink("/proc/self/ns/pid")
 	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
-		if screen, _ := tmux("capture-pane", "-p", "-t", "="+h.Name+":").Output(); strings.Contains(string(screen), "trust this folder") {
+		if screen, _ := tmux("capture-pane", "-p", "-t", pane(h.Name)).Output(); strings.Contains(string(screen), "trust this folder") {
 			return false
 		}
 		for _, s := range liveSessions(w.sessionsDir) {
