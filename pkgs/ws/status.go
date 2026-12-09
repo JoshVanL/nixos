@@ -121,8 +121,9 @@ func setStatus(dir, state, line, next, on, pr string, now time.Time) error {
 // never be what a session is stuck on.
 func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sendBack bool) {
 	var input struct {
-		StopHookActive bool   `json:"stop_hook_active"`
-		SessionID      string `json:"session_id"`
+		StopHookActive bool            `json:"stop_hook_active"`
+		SessionID      string          `json:"session_id"`
+		Background     json.RawMessage `json:"background_tasks"`
 	}
 	if b, err := io.ReadAll(io.LimitReader(in, 1<<20)); err == nil {
 		_ = json.Unmarshal(b, &input)
@@ -142,6 +143,12 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 		if input.SessionID != "" {
 			d.Session = input.SessionID
 		}
+		// It only pauses for something of its own still running in the
+		// background (a test run, a build) and will carry on when that
+		// ends: it is working, and need not say so.
+		if bg := strings.TrimSpace(string(input.Background)); !d.current() && bg != "" && bg != "null" && bg != "[]" && bg != "{}" {
+			d.State, d.Line, d.Next, d.On, d.At = "working", "waiting on its own background task", "", "", now.UnixMilli()
+		}
 		// Said where it stands this turn, or already sent back for it once
 		// (as Claude Code reports, or as recorded here): let it stop.
 		if d.current() || input.StopHookActive || d.SentBack >= d.TurnAt {
@@ -153,7 +160,7 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 		if d.save(dir) != nil {
 			return "", false // cannot record it: never risk sending back twice
 		}
-		var list []string
+		list := []string{"  working  you are not finished: something of yours is still running and you will carry on when it ends"}
 		for _, s := range statusStates[1:] {
 			list = append(list, fmt.Sprintf("  %-8s %s", s[0], s[1]))
 		}
@@ -189,7 +196,9 @@ func effective(observed string, since time.Time, d declared, ok bool, gh ghCache
 	}
 	switch d.State {
 	case "working":
-		if now.Sub(since) > stalledAfter {
+		// With something of its own running in the background it is at
+		// its prompt and working all the same.
+		if observed != "idle+shell" && now.Sub(since) > stalledAfter {
 			return "stalled", "says it is working, but is at its prompt"
 		}
 	case "waiting":

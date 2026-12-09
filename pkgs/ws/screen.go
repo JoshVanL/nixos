@@ -142,6 +142,9 @@ type screen struct {
 	views []projectView // the projects, for the views that list them
 	// The Claude accounts, for view "accounts": one per row given to layout.
 	accounts []account
+	// For view "recents": per row given to layout, when it was last active
+	// and whether that was the user opening it.
+	recent []recency
 
 	selected bool // the interactive list: the row at sel is highlighted
 	sel      int
@@ -191,6 +194,8 @@ func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) 
 		return s.projectRows(rs, footer)
 	case s.view == "accounts":
 		return s.accountRows(rs, footer)
+	case s.view == "recents":
+		return s.recentRows(rs, footer)
 	}
 	if !s.wide {
 		return s.compact(rs, footer)

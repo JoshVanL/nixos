@@ -1887,7 +1887,7 @@ func TestUIViewKeys(t *testing.T) {
 		m = next.(ui)
 		seen = append(seen, m.view)
 	}
-	if got := strings.Join(seen, ","); got != "tree,projects,accounts,inbox,accounts,inbox,projects" {
+	if got := strings.Join(seen, ","); got != "tree,projects,accounts,recents,accounts,inbox,projects" {
 		t.Errorf("views: %s", got)
 	}
 	if st, _ := loadState(m.w.statePath); st.View != "projects" {
@@ -2278,6 +2278,7 @@ func TestUIAccountSwitch(t *testing.T) {
 	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
 		t.Fatalf("5: view %q, saved %q", m.view, st.View)
 	}
+	press("6")
 	press("tab")
 	if m.view != "inbox" {
 		t.Fatalf("tab after the last view: %q", m.view)
@@ -2599,5 +2600,59 @@ func TestStaleJobHiddenByLiveSession(t *testing.T) {
 	rs := rows(root, nil, []session{live}, jobs, nil, ghCache{}, state{}, now)
 	if len(rs) != 2 || slices.ContainsFunc(rs, func(r row) bool { return r.JobID == "old" }) || !slices.ContainsFunc(rs, func(r row) bool { return r.JobID == "j2" }) {
 		t.Fatalf("rows: %+v", rs)
+	}
+}
+
+// A session that pauses only for its own background work is working: it is
+// not sent back to say so, and not called stalled while that work runs.
+func TestBackgroundWorkIsWorking(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Now()
+	statusHook("prompt", dir, strings.NewReader("{}"), t0)
+	if _, back := statusHook("stop", dir, strings.NewReader(`{"background_tasks":[{"id":"b1"}]}`), t0.Add(10*time.Second)); back {
+		t.Fatal("sent back while its own background task runs")
+	}
+	d, _ := loadDeclared(dir)
+	if d.State != "working" || !d.current() {
+		t.Fatalf("not marked working: %+v", d)
+	}
+	later := t0.Add(time.Hour)
+	if state, _ := effective("idle+shell", t0, d, true, ghCache{}, later); state != "working" {
+		t.Errorf("with its background task running: %q, want working", state)
+	}
+	if state, _ := effective("idle", t0, d, true, ghCache{}, later); state != "stalled" {
+		t.Errorf("with nothing running any more: %q, want stalled", state)
+	}
+	// No background work: an empty list changes nothing.
+	statusHook("prompt", dir, strings.NewReader("{}"), t0.Add(20*time.Second))
+	if _, back := statusHook("stop", dir, strings.NewReader(`{"background_tasks":[]}`), t0.Add(30*time.Second)); !back {
+		t.Error("an empty list of background tasks let a silent turn stop")
+	}
+}
+
+// The recents are every row that stands alone, newest first, by when it last
+// changed or was last opened.
+func TestRecents(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", SessionID: "a", Level: turn, State: "idle", Workspace: "old-idle", Since: now.Add(-5 * time.Hour)},
+		{Kind: "session", SessionID: "b", Level: working, State: "busy", Workspace: "busy", Since: now.Add(-time.Minute)},
+		{Kind: "session", SessionID: "c", Level: quiet, State: "idle", Eff: "done", Workspace: "opened", Since: now.Add(-9 * time.Hour)},
+		{Kind: "session", SessionID: "p", Level: turn, State: "idle", Workspace: "proj", Project: "proj", Lead: true, Since: now.Add(-2 * time.Hour)},
+		{Kind: "github", Level: yours, State: "reply", PR: "o/r#1", Project: "proj", Parent: "proj", Since: now},
+		{Kind: "reminder", Level: quiet, State: "reminder", Workspace: "later", Since: now.Add(time.Hour)},
+	}
+	got, when := recentRows(rs, map[string]int64{"opened": now.Add(-10 * time.Minute).UnixMilli()})
+	var names []string
+	for _, r := range got {
+		names = append(names, r.Name())
+	}
+	if strings.Join(names, ",") != "busy,opened,proj,old-idle" || !when[1].Opened || when[0].Opened {
+		t.Fatalf("recents: %v %+v", names, when)
+	}
+	lines, rowOf := screen{now: now, view: "recents", recent: when}.layout(got, nil)
+	out := strings.Join(lines, "\n")
+	if !strings.Contains(out, "you opened it") || !regexp.MustCompile(`● opened .* 10m`).MatchString(out) || len(rowOf) != len(lines) {
+		t.Errorf("layout:\n%s", out)
 	}
 }

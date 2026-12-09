@@ -2,8 +2,11 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // treeItem is a line of a group in the grouped view: a row of rs (i), or a
@@ -525,6 +528,122 @@ func (s screen) accountRows(rs []row, footer []string) (lines []string, rowOf []
 				put(-1, s.paint(bold, fmt.Sprintf("Most room for %s: %s (%.0f%%). Enter on it, twice, to switch.", top.Label, alt.Name, l.Percent)))
 			}
 		}
+	}
+	if len(footer) > 0 {
+		put(-1, "")
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
+
+// noteOpened records that the user opened a sandbox now, for the recents.
+func noteOpened(h holder) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	path := filepath.Join(home, "sandbox", ".ws", "state.json")
+	st, err := loadState(path)
+	if err != nil {
+		return
+	}
+	if st.Opened == nil {
+		st.Opened = map[string]int64{}
+	}
+	name := h.Workspace
+	if name == "" {
+		name = h.Name
+	}
+	st.Opened[name] = time.Now().UnixMilli()
+	_ = st.save(path)
+}
+
+// recency is when a row was last active, and whether that was the user
+// opening it and not something it did.
+type recency struct {
+	At     time.Time
+	Opened bool
+}
+
+// recentRows is the rows to list as recents, newest first, with each one's
+// recency: every row that stands alone (not one folded under another), by
+// the later of when its state last changed and when the user last opened
+// it. Reminders not yet due are left out: their time is in the future.
+func recentRows(rs []row, opened map[string]int64) ([]row, []recency) {
+	leads := map[string]bool{}
+	for _, r := range rs {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
+	type item struct {
+		r row
+		c recency
+	}
+	var items []item
+	for _, r := range rs {
+		if (r.Parent != "" && leads[r.Parent]) || r.Kind == "reminder" {
+			continue
+		}
+		c := recency{At: r.Since}
+		if r.DeclaredAt.After(c.At) {
+			c.At = r.DeclaredAt
+		}
+		if at := time.UnixMilli(opened[r.Name()]); opened[r.Name()] > 0 && at.After(c.At) {
+			c = recency{At: at, Opened: true}
+		}
+		items = append(items, item{r, c})
+	}
+	slices.SortStableFunc(items, func(a, b item) int { return b.c.At.Compare(a.c.At) })
+	out, when := make([]row, len(items)), make([]recency, len(items))
+	for i, it := range items {
+		out[i], when[i] = it.r, it.c
+	}
+	return out, when
+}
+
+// recentRows lists the rows of recentRows: each with where it stands, and
+// how long ago it last changed or was opened.
+func (s screen) recentRows(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, s.summary(counts(rs)))
+	if s.account != "" {
+		put(-1, s.account)
+	}
+	put(-1, "")
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "Nothing yet."))
+	}
+	tags := make([][]seg, len(rs))
+	shown := make([]row, len(rs))
+	nameW, tagW, ageW := 0, 0, 0
+	for i, r := range rs {
+		tags[i] = tag(r, kidsOf(rs, r))
+		shown[i] = r
+		if i < len(s.recent) {
+			// The age column is how long ago it was last active.
+			shown[i].Since, shown[i].Raised = s.recent[i].At, false
+			if s.recent[i].Opened {
+				tags[i] = append(tags[i], seg{"you opened it", dim})
+			}
+		}
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
+		ageW = max(ageW, len(ago(s.now.Sub(shown[i].since()))))
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	for i := range rs {
+		put(i, s.rowLine(i, shown[i], rs[i].Name(), tags[i], "", nameW, tagW, ageW))
 	}
 	if len(footer) > 0 {
 		put(-1, "")

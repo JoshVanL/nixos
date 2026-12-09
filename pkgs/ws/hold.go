@@ -349,6 +349,7 @@ func start(root, dir, command string) (string, error) {
 // show the same sandbox. The watcher drops files whose process is gone:
 // closing the window kills this process before its defer can run.
 func attach(h holder) error {
+	noteOpened(h)
 	if id := os.Getenv("WINDOWID"); id != "" {
 		pid := os.Getpid()
 		file := filepath.Join(runDir(), strconv.Itoa(pid)+".window")
@@ -546,11 +547,11 @@ func send(root, sessionsDir, home, name, text string) error {
 		return fmt.Errorf("%s has no Claude session running", name)
 	case len(in) > 1:
 		return fmt.Errorf("%s has %d Claude sessions; cannot tell which one the terminal shows", name, len(in))
-	case in[0].Status == "busy":
-		return fmt.Errorf("%s is working; send when it has finished, or type it in with `ws open %s`", name, name)
 	case in[0].Status == "waiting":
 		return fmt.Errorf("%s is showing a question or permission prompt; answer it with `ws open %s`", name, name)
-	case in[0].Status != "idle" && in[0].Status != "shell": // shell: at its prompt, with a background shell running
+	// busy: Claude Code takes what is typed while it works and reads it at
+	// its next pause. shell: at its prompt, with a background shell running.
+	case in[0].Status != "idle" && in[0].Status != "shell" && in[0].Status != "busy":
 		return fmt.Errorf("%s is %s, not at its prompt; see `ws peek %s`", name, in[0].Status, name)
 	}
 
@@ -562,9 +563,11 @@ func send(root, sessionsDir, home, name, text string) error {
 		{"paste-buffer", "-p", "-d", "-b", buf, "-t", target},
 		{"send-keys", "-t", target, "Enter"},
 	}
-	if vimMode(home) {
+	busy := in[0].Status == "busy"
+	if vimMode(home) && !busy {
 		// Escape then A leaves the prompt in insert mode at the end of the
-		// line, whichever mode it was in.
+		// line, whichever mode it was in. Not while it works: there Escape
+		// would interrupt the turn, and its prompt is in insert mode.
 		steps = append([][]string{{"send-keys", "-t", target, "Escape", "A"}}, steps...)
 	}
 	for _, step := range steps {
@@ -581,6 +584,9 @@ func send(root, sessionsDir, home, name, text string) error {
 		if s.Status == "waiting" {
 			return fmt.Errorf("sent, but %s is now showing a menu or question and is stuck until it is answered: ws open %s%.0w", name, name, errStuck)
 		}
+	}
+	if busy {
+		fmt.Fprintf(os.Stderr, "%s is working: the message is queued, and it reads it at its next pause\n", name)
 	}
 	return nil
 }

@@ -149,6 +149,10 @@ once.`,
 			if s.view == "projects" {
 				rs = projectRowsOf(s.views, rs, s.all)
 			}
+			if s.view == "recents" {
+				st, _ := loadState(statePath)
+				rs, s.recent = recentRows(rs, st.Opened)
+			}
 			if s.view == "" {
 				s.projects = projectTable(s.views, s)
 			}
@@ -1691,6 +1695,7 @@ type state struct {
 	Snoozed   map[string]int64    `json:"snoozed"`
 	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
 	Reloaded  map[string]reloaded `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
+	Opened    map[string]int64    `json:"opened,omitempty"`    // by row name: when the user last opened it
 	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
