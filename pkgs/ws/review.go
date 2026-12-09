@@ -97,7 +97,11 @@ func (rv stagedReview) create(repo, num string) error {
 	if err := ghJSON(&pr, "repos/"+repo+"/pulls/"+num); err != nil {
 		return err
 	}
-	req := map[string]any{"commit_id": pr.Head.SHA, "comments": rv.Comments}
+	// A review may be its summary alone; GitHub refuses a null list.
+	req := map[string]any{"commit_id": pr.Head.SHA}
+	if len(rv.Comments) > 0 {
+		req["comments"] = rv.Comments
+	}
 	if rv.Body != "" {
 		req["body"] = rv.Body
 	}
@@ -107,7 +111,7 @@ func (rv stagedReview) create(repo, num string) error {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
-		if strings.Contains(msg, "422") || strings.Contains(msg, "Unprocessable") {
+		if len(rv.Comments) > 0 && (strings.Contains(msg, "422") || strings.Contains(msg, "Unprocessable")) {
 			msg += "\nGitHub takes inline comments only on lines the pull request changes, at its newest commit. Have the session check the lines again (new commits may have moved them)."
 		}
 		return fmt.Errorf("%s", msg)

@@ -1236,7 +1236,7 @@ you, from your own GitHub login:
   - replies to review threads and comments on the pull request, which its
     session wrote in a Markdown file in the workspace. Each is shown with the
     comment it answers; y posts it, n skips it, e opens it in $EDITOR first.
-    A thread where you already have the last word is skipped.
+    A reply that is already posted in its thread is skipped.
   - a review its session staged in the workspace (ws review): shown in full,
     then created on GitHub as a draft only you see and opened in the browser,
     where you read it and submit it.

@@ -183,8 +183,17 @@ func annotate(ds []draft, comments []reviewComment, me string) {
 			where += ":" + strconv.Itoa(c.Line)
 		}
 		d.Context = fmt.Sprintf("%s  @%s wrote:\n%s", where, c.User.Login, quote(c.Body, 8))
+		// Skipped only when this very reply is already there. A new reply
+		// under the user's own comment is a follow-up (a re-review saying
+		// a point is still open), and is offered with a note.
 		if l := last[d.Thread]; strings.EqualFold(l.User.Login, me) {
-			d.Skip = "you already have the last word in this thread: " + oneLine(short(l.Body, 80))
+			if strings.TrimSpace(l.Body) == strings.TrimSpace(d.Body) {
+				d.Skip = "this reply is already posted in the thread"
+			} else if l.ID != c.ID {
+				d.Context += "\n(You wrote the last reply in this thread: " + oneLine(short(l.Body, 80)) + ")"
+			} else {
+				d.Context += "\n(Nobody has answered yet; this adds to your own comment.)"
+			}
 		}
 	}
 }

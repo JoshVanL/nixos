@@ -1227,13 +1227,16 @@ https://github.com/dapr/dapr/pull/11146#discussion_r5
 		r.User.Login = who
 		return r
 	}
-	got := []draft{{Thread: 1}, {Thread: 2}, {Thread: 3}, {Thread: 9}, {}}
+	got := []draft{{Thread: 1}, {Thread: 2, Body: "why?"}, {Thread: 3}, {Thread: 9}, {}, {Thread: 2, Body: "Still open."}}
 	annotate(got, []reviewComment{c(1, 0, "bob"), c(2, 0, "bob"), c(20, 2, "Josh"), c(30, 0, "bob"), c(3, 30, "amy")}, "josh")
 	if got[0].Skip != "" || !strings.Contains(got[0].Context, "a.go:7  @bob wrote:") {
 		t.Errorf("open thread: %+v", got[0])
 	}
 	if got[1].Skip == "" {
-		t.Errorf("a thread the user already answered is offered again")
+		t.Errorf("a reply that is already posted is offered again")
+	}
+	if got[5].Skip != "" || !strings.Contains(got[5].Context, "You wrote the last reply") {
+		t.Errorf("a follow-up under the user's own reply must be offered, with a note: %+v", got[5])
 	}
 	if got[2].Thread != 30 || got[2].Skip != "" {
 		t.Errorf("a link to a reply must attach to the thread's first comment: %+v", got[2])
