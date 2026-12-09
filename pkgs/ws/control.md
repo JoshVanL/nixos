@@ -168,9 +168,15 @@ it. When drafts are ready, give him that command.
 
 A pull request reviewed in its own workspace (`<repo>-pr-<number>`) has a
 `review_stage`: `not started`, `Claude is working on it`, `Claude has a
-question`, `draft ready` (the session finished: Josh reads the draft with
-`ws open <pr>` and posts it himself), or `draft saved, session stopped`
-(`ws open <pr>` resumes it). The session reviewing it is listed under it with
+question`, `draft ready` (a review or replies are staged on disk: Josh posts
+them with `ws post <pr>`), `nothing staged` (the session finished but left
+nothing for `ws post`, so its findings are only in its conversation), or
+`draft saved, session stopped` (`ws open <pr>` resumes it).
+
+Tell Josh to run `ws post <pr>` only for a stage of `draft ready`. A session
+saying in its status that something is drafted is not enough: `ws post` reads
+files, and finds nothing otherwise. For `nothing staged`, the step is
+`ws review <pr>`, which has the session stage what it found; say that instead. The session reviewing it is listed under it with
 `grouped_under`. Never start a second review of a pull request that has a
 stage past `not started`.
 

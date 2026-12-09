@@ -1971,6 +1971,7 @@ type row struct {
 	LastText                     string    // a session: what Claude last said, for the preview
 	Stage                        string    // a pull request reviewed in its own workspace: how far that is
 	Drafted                      bool      // its review workspace holds a conversation, running or not
+	Staged                       bool      // its review workspace holds a staged review or replies for `ws post`
 	Raised                       bool      // its level was raised by one of its GitHub rows
 	RaisedSince                  time.Time // how long the rows that raised it have waited
 }
@@ -2181,6 +2182,14 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				id, _ := lastConversation(filepath.Join(home, ".claude", "projects"), dir)
 				return id != ""
 			})
+			r.Staged = staged.get(dir+" "+r.PR, 10*time.Second, func() bool {
+				if m := prRE.FindStringSubmatch(r.PR); m != nil {
+					if _, ok := findStagedReview(dir, m[3]); ok {
+						return true
+					}
+				}
+				return len(findDrafts(dir, r.PR)) > 0
+			})
 		}
 		out = append(out, r)
 	}
@@ -2289,7 +2298,13 @@ func classify(rs []row, st state, now time.Time) {
 					g.Level = act
 				}
 			case "idle", "idle+shell":
-				g.Stage = "draft ready"
+				// Ready only when there is something on disk for `ws post`:
+				// a session that kept its findings in its conversation has
+				// nothing to post yet.
+				g.Stage = "nothing staged"
+				if g.Staged {
+					g.Stage = "draft ready"
+				}
 			case "untracked":
 				g.Stage = "Claude is on it (state unknown)"
 			case "no-claude":
@@ -2644,6 +2659,7 @@ func lastTouched(dir string) time.Time {
 var (
 	touched memo[time.Time]
 	drafted memo[bool]
+	staged  memo[bool]
 )
 
 // memo keeps a value per key for a while. The watcher and the interactive

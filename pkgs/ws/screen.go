@@ -453,7 +453,7 @@ func tag(r row, kids []row) []seg {
 			out = append(out, seg{"question", red})
 		case "draft saved, session stopped":
 			out = append(out, seg{"stopped", yellow})
-		case "not started":
+		case "not started", "nothing staged":
 			out = append(out, seg{r.Stage, yellow})
 		default:
 			out = append(out, seg{"untracked", yellow})

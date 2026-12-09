@@ -1097,9 +1097,11 @@ func TestReviewsAndResume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, ws := range []string{"dapr-pr-1", "dapr-pr-2", "dapr-pr-3"} {
+	for _, ws := range []string{"dapr-pr-1", "dapr-pr-2", "dapr-pr-3", "dapr-pr-5"} {
 		write(filepath.Join(root, ws, "CLAUDE.md"), "x")
 	}
+	// dapr-pr-5's session left replies on disk; dapr-pr-1's left nothing.
+	write(filepath.Join(root, "dapr-pr-5", "replies-dapr-5.md"), "https://github.com/dapr/dapr/pull/5\nLooks good.\n")
 	// dapr-pr-2 was reviewed earlier by claude-d and has no session now.
 	dir2 := filepath.Join(root, "dapr-pr-2")
 	write(filepath.Join(projectsDir, notAlnum.ReplaceAllString(dir2, "-"), "old.jsonl"), `{"permissionMode":"default"}`)
@@ -1118,7 +1120,9 @@ func TestReviewsAndResume(t *testing.T) {
 
 	now := time.Now()
 	idle := session{SessionID: "s1", Cwd: filepath.Join(root, "dapr-pr-1"), Status: "idle", StatusUpdatedAt: now.Add(-10 * time.Minute).UnixMilli()}
-	rs := rows(root, nil, []session{idle}, nil, nil, ghCache{Items: []ghItem{
+	idle5 := session{SessionID: "s5", Cwd: filepath.Join(root, "dapr-pr-5"), Status: "idle", StatusUpdatedAt: now.Add(-10 * time.Minute).UnixMilli()}
+	rs := rows(root, nil, []session{idle, idle5}, nil, nil, ghCache{Items: []ghItem{
+		{PR: "dapr/dapr#5", State: "review", Reason: "Review requested by @e", Since: now.Add(-5 * time.Hour)},
 		{PR: "dapr/dapr#1", State: "review", Reason: "Review requested by @a", Since: now.Add(-time.Hour)},
 		{PR: "dapr/dapr#2", State: "review", Reason: "Review requested by @b", Since: now.Add(-2 * time.Hour)},
 		{PR: "dapr/dapr#3", State: "review", Reason: "Review requested by @c", Since: now.Add(-3 * time.Hour)},
@@ -1134,11 +1138,12 @@ func TestReviewsAndResume(t *testing.T) {
 			t.Errorf("the review session is not under its pull request: %+v after %+v", r, rs[i-1])
 		}
 	}
-	want := map[string]string{"dapr/dapr#1": "draft ready", "dapr/dapr#2": "draft saved, session stopped", "dapr/dapr#3": "not started", "dapr/dapr#4": ""}
+	// Ready only with something on disk for `ws post`.
+	want := map[string]string{"dapr/dapr#5": "draft ready", "dapr/dapr#1": "nothing staged", "dapr/dapr#2": "draft saved, session stopped", "dapr/dapr#3": "not started", "dapr/dapr#4": ""}
 	if !maps.Equal(stage, want) {
 		t.Errorf("stages = %v, want %v", stage, want)
 	}
-	if c := counts(rs); c[turn] != 4 {
+	if c := counts(rs); c[turn] != 5 {
 		t.Errorf("counts = %v: a review and its session are one thing to do", c)
 	}
 
