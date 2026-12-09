@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -305,6 +306,13 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 // ghSearch runs one GraphQL search with gh, as the token's owner ("" for
 // gh's own login), into out.
 func ghSearch(tok, query, q string, out any) error {
+	// GitHub said to slow down: nothing is asked until the pause is over.
+	// Asking on regardless keeps the limit in place, for ws and for every
+	// session that shares the login.
+	pause := filepath.Join(runDir(), "github-pause")
+	if st, err := os.Stat(pause); err == nil && time.Since(st.ModTime()) < ghPause {
+		return fmt.Errorf("github search %q: GitHub is rate limiting this login; next try %s", q, st.ModTime().Add(ghPause).Local().Format("15:04"))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gh", "api", "graphql", "-f", "query="+query, "-f", "q="+q)
@@ -312,14 +320,30 @@ func ghSearch(tok, query, q string, out any) error {
 		// The environment, not argv: argv is world-readable in /proc.
 		cmd.Env = append(os.Environ(), "GH_TOKEN="+tok)
 	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	b, err := cmd.Output()
 	if err == nil {
 		err = json.Unmarshal(b, out)
 	}
 	if err != nil {
-		return fmt.Errorf("github search %q: %w", q, err)
+		said := strings.TrimSpace(stderr.String())
+		if rateLimited(said) {
+			_ = os.MkdirAll(filepath.Dir(pause), 0o700)
+			_ = os.WriteFile(pause, nil, 0o600)
+		}
+		return fmt.Errorf("github search %q: %w: %s", q, err, oneLine(short(said, 200)))
 	}
 	return nil
+}
+
+// ghPause is how long ws leaves GitHub alone after being told to slow down.
+const ghPause = 10 * time.Minute
+
+// rateLimited reports whether gh's error is GitHub asking for fewer requests.
+func rateLimited(said string) bool {
+	s := strings.ToLower(said)
+	return strings.Contains(s, "rate limit") || strings.Contains(s, "abuse detection")
 }
 
 // isBot reports whether an account is automation, whose comments never make

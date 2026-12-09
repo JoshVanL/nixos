@@ -1970,6 +1970,19 @@ func TestUIInboxMoves(t *testing.T) {
 
 // A review a session staged in the workspace is read for ws post, and is
 // not offered again once it has been created on GitHub.
+func TestRateLimited(t *testing.T) {
+	for said, want := range map[string]bool{
+		"gh: You have exceeded a secondary rate limit. Please wait a few minutes": true,
+		"gh: API rate limit exceeded for user ID 1":                               true,
+		"gh: Could not resolve to a PullRequest":                                  false,
+		"":                                                                        false,
+	} {
+		if rateLimited(said) != want {
+			t.Errorf("rateLimited(%q) = %v", said, !want)
+		}
+	}
+}
+
 func TestFindStagedReview(t *testing.T) {
 	ws := t.TempDir()
 	dir := filepath.Join(ws, "pr4723-review")

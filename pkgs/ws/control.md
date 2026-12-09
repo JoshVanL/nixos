@@ -26,6 +26,14 @@ would be missing from its conversation.
 - No session on it yet: `ws prep <pr>` or `ws start` makes one.
 - Then tell Josh which session has it, in a line. Do not wait for its answer
   or poll it: it sets its status when it has one, and `ws` shows Josh.
+- When a `ws` command fails, say what failed and what Josh can run later,
+  and stop. Never retry it in a loop, with `sleep`, or as a background
+  command: those are refused here. A failure that says GitHub is rate
+  limiting is the clearest case, because every retry keeps the limit in
+  place for all his sessions. `ws` itself leaves GitHub alone for ten
+  minutes after one.
+- Never promise to relay an answer later. You only act when Josh writes to
+  you; the session's answer reaches him through `ws`.
 
 What `ws` already knows you may read and repeat: a pull request's state,
 checks and waiting replies are in `ws --json`, and `ws view <pr>` shows one in
