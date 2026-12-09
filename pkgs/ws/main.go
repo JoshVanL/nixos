@@ -6,7 +6,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -126,7 +125,7 @@ once.`,
 			var footer []string
 			if cols > 0 {
 				s.next = nextLine(rs, now)
-				s.account = accountLine(accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s)
+				s.account = accountLine(accounts{home: home, whois: tokenOwner}.list(usageEvery), s)
 				footer = append(footer, "Control Claude: ws control    GitHub: ws gh    Open a session: ws open <name>    Only workspaces: ws -s    Quiet rows: ws -a")
 				if snap, ok := w.latest(now); ok {
 					footer = append(snap.Warn, footer...)
@@ -144,7 +143,7 @@ once.`,
 				s.view = st.View
 			}
 			if s.view == "accounts" { // as ws account prints them
-				printAccounts(os.Stdout, accounts{home: home, whois: tokenOwner}.list(10*time.Minute), s, now)
+				printAccounts(os.Stdout, accounts{home: home, whois: tokenOwner}.list(usageEvery), s, now)
 				return nil
 			}
 			if s.view == "projects" {
@@ -583,7 +582,9 @@ usage, as /usage shows them, and which one is live. Every sandbox shares the
 live login; "ws account use" switches it.`,
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			list := accs.list(time.Minute)
+			// Asked for by hand: a fresher reading than the list keeps, but
+			// not a new one at every call.
+			list := accs.list(5 * time.Minute)
 			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
@@ -875,18 +876,29 @@ accounts stay at the terminal.`,
 				return serve(w, home, addr)
 			},
 		},
-		&cobra.Command{
+		withFlag("test", "send a test notification to the phones that have turned them on", &cobra.Command{
 			Use:   "phone",
-			Short: "How to set the phone up: the link that signs it in to the pages, and the ntfy login",
+			Short: "How to set the phone up: the link that signs it in to the pages",
 			Long: `Show what the phone needs, once: a link (and its QR code) that signs its
-browser in to the ws pages, and the server, user and password for the ntfy
-app, which shows the notifications. Both are secrets: anyone on your tailnet
-who has them can read your list and message your sessions.`,
+browser in to the ws pages. It is a secret: anyone on your tailnet who has it
+can read your list and message your sessions. With --test, send a test
+notification to the phones that have turned notifications on.`,
 			Args: cobra.NoArgs,
-			RunE: func(*cobra.Command, []string) error {
+			RunE: func(c *cobra.Command, _ []string) error {
 				cfg := loadConfig().Phone
 				if !cfg.Enable || cfg.URL == "" {
 					return fmt.Errorf("the phone pages are not set up on this machine (me.shell.cdgo.phone)")
+				}
+				if test, _ := c.Flags().GetBool("test"); test {
+					n, err := pushAll(statePath, cfg.URL, "critical", pushNote{Title: "ws", Body: "A test notification from ws.", URL: "/"})
+					if err != nil {
+						return err
+					}
+					if n == 0 {
+						return fmt.Errorf("no phone has turned notifications on yet: open the ws app on it and tap \"Turn on notifications\"")
+					}
+					fmt.Printf("sent to %d device(s)\n", n)
+					return nil
 				}
 				tok, err := phoneToken(statePath)
 				if err != nil {
@@ -900,14 +912,20 @@ who has them can read your list and message your sessions.`,
 				if qr.Run() != nil {
 					fmt.Println("   (no QR code: qrencode is not installed)")
 				}
-				sec := loadPhoneSecrets(cfg)
-				fmt.Printf("\n2. The notifications. In the ntfy app:\n")
-				fmt.Printf("   Settings > Default server:  %s:8443\n", base)
-				if sec.User != "" {
-					fmt.Printf("   Settings > Users > Add:     server as above, user %s, password %s\n", sec.User, sec.Password)
-				}
-				fmt.Printf("   Then subscribe to the topic: %s\n", cmp.Or(cfg.Topic, "ws"))
+				fmt.Println("\n2. In Safari: Share > Add to Home Screen. Open ws from the home screen.")
+				fmt.Println("3. In the ws app: tap \"Turn on notifications\" and allow them. Try it with: ws phone --test")
 				return nil
+			},
+		}),
+		&cobra.Command{
+			Use:    "__control",
+			Hidden: true, // for ws serve: start the control Claude with no window
+			Args:   cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				if _, err := findHolder(root, controlName); err == nil {
+					return nil
+				}
+				return startControl(home)
 			},
 		},
 		&cobra.Command{

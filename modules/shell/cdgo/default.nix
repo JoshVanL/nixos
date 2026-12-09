@@ -25,10 +25,7 @@ let
     # ports are those modules/networking/ws-phone.nix publishes.
     phone = {
       inherit (cfg.phone) enable idleMinutes;
-      ntfy = "http://127.0.0.1:2586";
-      topic = "ws";
-      secrets = "/persist/etc/ws/phone.json";
-      url = optionalString (cfg.phone.host != "") "https://${cfg.phone.host}";
+      url =optionalString (cfg.phone.host != "") "https://${cfg.phone.host}";
     } // (if cfg.phone.acme.credentialsFile != "" then {
       # With a name and certificate of its own, ws serves HTTPS itself.
       listen = ":443";
@@ -95,9 +92,9 @@ in {
 
     phone = {
       enable = mkEnableOption ''
-        the `ws` list as web pages for a phone, with its notifications sent
-        there through an ntfy server on this machine. Both are published to
-        your own devices only, by Tailscale (modules/networking/ws-phone.nix)
+        the `ws` list as web pages for a phone, published to your own
+        devices only, over Tailscale (modules/networking/ws-phone.nix), with
+        its notifications sent to the phone as Web Push
       '';
       host = mkOption {
         type = types.str;
@@ -107,8 +104,7 @@ in {
           The name the phone reaches this machine by: its name on your
           tailnet (`tailscale status --self`), or a name of your own whose
           DNS record points at its tailnet address (then set `acme` too).
-          Until it is set, notifications carry no link to the page and the
-          ntfy server has no address for the phone to use.
+          Until it is set, no notifications go to the phone.
         '';
       };
       acme = {

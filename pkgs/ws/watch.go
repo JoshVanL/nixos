@@ -265,13 +265,13 @@ func watch(w world, home string) {
 		default:
 		}
 		var notes []string
-		// The live account's usage, every 5 minutes: shown in the bar from
-		// 75% of any limit.
+		// The live account's usage, shown in the bar from 75% of any limit.
+		// Looked at every 5 minutes, but read anew only every usageEvery.
 		if now.Sub(usageAt) > 5*time.Minute {
 			usageAt = now
 			go func() {
 				select {
-				case usageDone <- accs.list(5 * time.Minute):
+				case usageDone <- accs.list(usageEvery):
 				default:
 				}
 			}()
@@ -395,8 +395,7 @@ func watch(w world, home string) {
 			// And to the phone, beside the loop: the network may be slow.
 			if idle, known := desktopIdle(); toPhone(cfg.Phone, urgency, idle, known) {
 				go func() {
-					tok, _ := phoneToken(w.statePath)
-					if err := publish(cfg.Phone, phoneMessage(cfg.Phone, tok, urgency, title, body)); err != nil {
+					if _, err := pushAll(w.statePath, cfg.Phone.URL, urgency, phoneNote(title, body, rs)); err != nil {
 						fmt.Fprintf(os.Stderr, "phone: %s\n", err)
 					}
 				}()

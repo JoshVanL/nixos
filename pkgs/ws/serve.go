@@ -101,81 +101,74 @@ func (s *server) rows(now time.Time) ([]row, []projectView, []string) {
 	return rs, s.w.views(rs, gh, now), nil
 }
 
-const phoneCSS = `
-body{font:15px -apple-system,system-ui,sans-serif;margin:0;background:#1d2021;color:#ebdbb2}
-a{color:inherit;text-decoration:none}
-nav{display:flex;overflow-x:auto;background:#282828;position:sticky;top:0}
-nav a{padding:.7em .8em;white-space:nowrap;color:#a89984}
-nav a.on{color:#1d2021;background:#ebdbb2;font-weight:600}
-pre{font:12px ui-monospace,Menlo,monospace;margin:0;white-space:pre-wrap;word-break:break-word}
-.list a,.list div{display:block;padding:.28em .6em;min-height:1.2em}
-.list a{border-bottom:1px solid #282828}
-.r{color:#fb4934}.y{color:#fabd2f}.g{color:#b8bb26}.b{color:#83a598}.m{color:#d3869b}.d{color:#928374}.B{font-weight:700}
-main{padding:.7em}
-h1{font-size:1.1em;margin:.2em 0}
-dl{margin:.6em 0}dt{color:#928374;font-size:.85em}dd{margin:0 0 .5em}
-.box{background:#282828;border-radius:6px;padding:.6em;margin:.6em 0;overflow-x:auto}
-textarea{width:100%;box-sizing:border-box;min-height:5em;font:inherit;background:#32302f;color:inherit;border:1px solid #504945;border-radius:6px;padding:.5em}
-button{font:inherit;padding:.6em .9em;margin:.3em .3em 0 0;border:0;border-radius:6px;background:#504945;color:#ebdbb2}
-button.go{background:#b8bb26;color:#1d2021;font-weight:600}
-.note{background:#3c3836;padding:.6em;border-left:3px solid #fabd2f;margin:.6em 0}
-form{display:inline}
-`
-
-var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#1d2021"><meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="manifest" href="/manifest.json">
-{{if .Refresh}}<meta http-equiv="refresh" content="{{.Refresh}}">{{end}}
-<title>{{.Title}}</title><style>{{.CSS}}</style></head><body>
-<nav>{{range .Tabs}}<a href="/?v={{.ID}}"{{if .On}} class="on"{{end}}>{{.Name}}</a>{{end}}</nav>
-{{if .Note}}<div class="note">{{.Note}}</div>{{end}}
-{{if .Lines}}<pre class="list">{{range .Lines}}{{if .Href}}<a href="{{.Href}}">{{.HTML}}</a>{{else}}<div>{{.HTML}}</div>{{end}}{{end}}</pre>{{end}}
-{{with .Row}}<main>
-<h1>{{.Name}}</h1><pre>{{.Tag}}</pre>
-<dl>{{range .Fields}}<dt>{{.K}}</dt><dd>{{.V}}</dd>{{end}}</dl>
-{{if .Link}}<p><a class="b" href="{{.Link}}">Open on GitHub</a></p>{{end}}
-{{if .CanSend}}<form method="post" action="/do" style="display:block">
-<input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.Key}}"><input type="hidden" name="a" value="send">
-<textarea name="text" placeholder="Message to this session"></textarea><button class="go">Send</button></form>{{end}}
-{{range .Actions}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Row.Key}}"><input type="hidden" name="a" value="{{.A}}"><input type="hidden" name="key" value="{{.Key}}"><button>{{.Label}}</button></form>{{end}}
-{{if .Last}}<dl><dt>Claude's last message</dt></dl><div class="box"><pre>{{.Last}}</pre></div>{{end}}
-{{if .Screen}}<dl><dt>Its screen now</dt></dl><div class="box"><pre>{{.Screen}}</pre></div>{{end}}
-</main>{{end}}
-</body></html>`))
-
 type phoneTab struct {
 	ID, Name string
 	On       bool
 }
 
+// phonePill is a piece of a row's tag, with its colour's class.
+type phonePill struct{ Text, Class string }
+
+// phoneLine is a line of the list: a row as a card, a heading, or a line
+// of text (Mono for the views that are tables, such as the accounts).
 type phoneLine struct {
-	HTML template.HTML
-	Href string
+	HTML             template.HTML
+	Card, Head, Mono bool
+	// A card:
+	Href, Name, Age, Why, Level string
+	Indent                      bool // a row under its project
+	Segs                        []phonePill
 }
 
-type phoneField struct{ K, V string }
+type phoneField struct {
+	K string
+	V template.HTML // with its links made tappable
+}
 
 type phoneAction struct{ A, Key, Label string }
 
 type phoneRow struct {
-	Name, Key, Tag, Link, Last, Screen string
-	Fields                             []phoneField
-	Actions                            []phoneAction
-	CanSend                            bool
+	Name, Key, Link, Last string
+	Screen                template.HTML
+	LastHTML              template.HTML
+	Segs                  []phonePill
+	Fields                []phoneField
+	Actions               []phoneAction
+	Keys                  []string // to press, when it shows a question
+	CanSend               bool
 }
+
+// pills is a row's tag as coloured pills.
+func pills(segs []seg) []phonePill {
+	class := map[string]string{red: "r", yellow: "y", green: "g", blue: "b", magenta: "m", dim: "d"}
+	var out []phonePill
+	for _, sg := range segs {
+		if sg.text != "" {
+			out = append(out, phonePill{sg.text, class[sg.colour]})
+		}
+	}
+	return out
+}
+
+var ansiStrip = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
 type phoneData struct {
 	Title, Token, Note string
+	IsList             bool
+	JS                 template.JS
+	Control            string // the control Claude's row, for its link
+	PushKey            string // on the list: the key a browser subscribes to notifications with
+	Bad                bool   // the note says something did not work
+	At                 string // when the page was made
 	CSS                template.CSS
-	Refresh            int
+	StartControl       bool // the control Claude is not running: offer to start it
 	Tabs               []phoneTab
 	Lines              []phoneLine
 	Row                *phoneRow
 }
 
 func (s *server) data(title, view string) phoneData {
-	d := phoneData{Title: title, Token: s.token, CSS: template.CSS(phoneCSS)}
+	d := phoneData{Title: title, Token: s.token, Control: controlName, CSS: template.CSS(phoneCSS), JS: template.JS(phoneJS), At: time.Now().Format("15:04:05")}
 	for _, v := range phoneViews {
 		d.Tabs = append(d.Tabs, phoneTab{ID: v[0], Name: v[1], On: v[0] == view && title == "ws"})
 	}
@@ -208,21 +201,65 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	case "reminders":
 		rs = reminderRows(rs)
 	case "accounts":
-		sc.accounts = accounts{home: s.home, whois: tokenOwner}.list(10 * time.Minute)
+		sc.accounts = accounts{home: s.home, whois: tokenOwner}.list(usageEvery)
 		rs = accountRowsOf(sc.accounts)
 	case "":
 		sc.projects = projectTable(views, sc)
 	}
 	lines, rowOf := sc.layout(rs, warn)
 	d := s.data("ws", view)
-	d.Refresh = 10
+	if _, priv, err := loadPush(s.w.statePath); err == nil {
+		d.PushKey = vapidPublic(priv)
+	}
 	d.Note = req.URL.Query().Get("note")
+	d.IsList = true
+	// The terminal's layout gives the order and the headings; each row is
+	// drawn as a card, once, however many lines it took there.
+	drawn := map[int]bool{}
 	for i, l := range lines {
-		pl := phoneLine{HTML: ansiHTML(l)}
-		if j := rowOf[i]; j >= 0 && j < len(rs) && rs[j].Kind != "account" {
-			pl.Href = "/row?k=" + url.QueryEscape(rowKey(rs[j]))
+		j := rowOf[i]
+		plain := ansiStrip.ReplaceAllString(l, "")
+		switch {
+		case view == "accounts": // a table of bars: as the terminal shows it
+			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(l), Mono: true})
+		case j >= 0 && j < len(rs):
+			if drawn[j] {
+				continue
+			}
+			drawn[j] = true
+			r := rs[j]
+			kids := kidsOf(rs, r)
+			indent := strings.HasPrefix(plain, "  ")
+			// What each view says of a row, as the terminal's does.
+			name, segs, since := r.Name(), tag(r, kids), r.since()
+			switch {
+			case view == "projects":
+				segs = projectTag(r, views)
+			case view == "reminders":
+				segs = reminderTag(r, now)
+			case view == "recents" && j < len(sc.recent):
+				since = sc.recent[j].At
+				if sc.recent[j].Opened {
+					segs = append(segs, seg{"you opened it", dim})
+				}
+			case view == "tree" && indent && r.Project != "" && r.Kind != "github":
+				name = "session" // under its project's heading, which names it
+				own := r
+				own.WavesTotal = 0
+				segs = tag(own, nil)
+			}
+			age := ago(now.Sub(since))
+			if left := since.Sub(now); r.Kind == "reminder" && left > 0 {
+				age = until(left)
+			}
+			d.Lines = append(d.Lines, phoneLine{Card: true, Href: "/row?k=" + url.QueryEscape(rowKey(r)),
+				Name: name, Age: age, Why: why(r, kids), Level: r.Level, Segs: pills(segs), Indent: indent})
+		case strings.TrimSpace(plain) == "":
+		case plain == strings.ToUpper(plain) && !strings.ContainsAny(plain, "·%"): // NEEDS YOU, REVIEWS, ...
+			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(strings.TrimSpace(l)), Head: true})
+		default:
+			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(strings.TrimSpace(l))})
 		}
-		d.Lines = append(d.Lines, pl)
 	}
 	_ = phonePage.Execute(rw, d)
 }
@@ -253,16 +290,25 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	rs, _, _ := s.rows(now)
 	r, ok := find(rs, req.URL.Query().Get("k"))
+	if !ok && req.URL.Query().Get("k") == controlName {
+		// Not running: a button starts it. Never the opening of the page,
+		// which any link from elsewhere could cause.
+		d := s.data(controlName, "")
+		d.Note, d.StartControl = req.URL.Query().Get("note"), true
+		d.Bad = strings.HasPrefix(d.Note, "Did not work")
+		_ = phonePage.Execute(rw, d)
+		return
+	}
 	if !ok {
 		http.Redirect(rw, req, "/?note="+url.QueryEscape("That row is no longer on the list."), http.StatusSeeOther)
 		return
 	}
 	d := s.data(r.Name(), "")
 	d.Note = req.URL.Query().Get("note")
-	p := &phoneRow{Name: r.Name(), Key: rowKey(r), Tag: plainTag(tag(r, kidsOf(rs, r))), Link: r.URL, Last: r.LastText}
+	p := &phoneRow{Name: r.Name(), Key: rowKey(r), Segs: pills(tag(r, kidsOf(rs, r))), Link: r.URL, Last: r.LastText, LastHTML: mdLite(r.LastText)}
 	add := func(k, v string) {
 		if v != "" {
-			p.Fields = append(p.Fields, phoneField{k, v})
+			p.Fields = append(p.Fields, phoneField{k, linked(v)})
 		}
 	}
 	add("Waiting", ago(now.Sub(r.since())))
@@ -286,13 +332,11 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	}
 	if r.Sandbox != "" {
 		if out, err := s.run("peek", r.Sandbox); err == nil {
-			p.Screen = strings.TrimRight(out, "\n ")
+			p.Screen = linked(strings.TrimRight(out, "\n "))
 		}
 		switch r.State {
 		case "waiting": // a question or menu: keys, not a message
-			for _, k := range phoneKeys {
-				p.Actions = append(p.Actions, phoneAction{"key", k, k})
-			}
+			p.Keys = phoneKeys
 		default:
 			p.CanSend = true
 		}
@@ -306,6 +350,7 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	if r.Sandbox != "" && r.State != "waiting" {
 		p.Actions = append(p.Actions, phoneAction{"next", "", "Ask for my next steps"})
 	}
+	d.Bad = strings.HasPrefix(d.Note, "Did not work")
 	d.Row = p
 	_ = phonePage.Execute(rw, d)
 }
@@ -322,8 +367,23 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 	}
 	rs, _, _ := s.rows(time.Now())
 	r, ok := find(rs, req.FormValue("k"))
+	if !ok && req.FormValue("a") == "control" {
+		// The control Claude has no row until it runs: start it, and have
+		// the page look again once it has had time to come up.
+		res := map[string]any{"note": "Starting the control Claude…", "bad": false, "reload": 5}
+		if out, err := s.run("__control"); err != nil {
+			res = map[string]any{"note": "Did not work: " + lastLine(out), "bad": true}
+		}
+		if req.Header.Get("X-WS") != "" {
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(res)
+			return
+		}
+		http.Redirect(rw, req, "/row?k="+controlName+"&note="+url.QueryEscape(res["note"].(string)), http.StatusSeeOther)
+		return
+	}
 	if !ok {
-		http.Error(rw, "no such row", http.StatusNotFound)
+		http.Error(rw, "That row is no longer on the list.", http.StatusNotFound)
 		return
 	}
 	pr := r.PR
@@ -343,7 +403,7 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		}
 		// As one line: a line break would submit the message early.
 		out, err = s.run("send", r.Sandbox, strings.Join(strings.Fields(text), " "))
-		note = "Sent to " + r.Sandbox + "."
+		note = "Sent to " + r.Sandbox + ". Its answer shows here when it has written it."
 	case a == "key" && r.Sandbox != "" && slices.Contains(phoneKeys, req.FormValue("key")):
 		out, err = s.run("__key", r.Sandbox, req.FormValue("key"))
 		note = "Pressed " + req.FormValue("key") + "."
@@ -358,7 +418,7 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		note = lastLine(out)
 	case a == "next" && r.Sandbox != "":
 		out, err = s.run("next", "--background", r.Sandbox)
-		note = "Asked " + r.Sandbox + " for your next steps."
+		note = "Asked " + r.Sandbox + " for your next steps. Its answer shows here when it has written it."
 	default:
 		http.Error(rw, "not something the page can do", http.StatusBadRequest)
 		return
@@ -369,6 +429,17 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 	sep := "?"
 	if strings.Contains(back, "?") {
 		sep = "&"
+	}
+	// The page's own buttons ask in the background, and stay where they
+	// are: they get the result to show. Anything else is sent to the page.
+	if req.Header.Get("X-WS") != "" {
+		rw.Header().Set("Content-Type", "application/json")
+		res := map[string]any{"note": note, "bad": err != nil}
+		if back == "/" { // the row left the list: nothing more to show of it
+			res["back"] = back + sep + "note=" + url.QueryEscape(note)
+		}
+		_ = json.NewEncoder(rw).Encode(res)
+		return
 	}
 	http.Redirect(rw, req, back+sep+"note="+url.QueryEscape(note), http.StatusSeeOther)
 }
@@ -406,6 +477,31 @@ func (s *server) handler() http.Handler {
 	// starts at the login link and signs itself in each time. The manifest
 	// carries the token, and like every page is only given to a browser
 	// that already holds it.
+	// Notifications: the script that receives them, and where a browser
+	// hands in its subscription once the user has allowed them.
+	mux.HandleFunc("/sw.js", func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "text/javascript")
+		_, _ = rw.Write([]byte(pushWorker))
+	})
+	mux.HandleFunc("/subscribe", func(rw http.ResponseWriter, req *http.Request) {
+		var sub pushSub
+		if req.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(rw, req.Body, 1<<16)).Decode(&sub) != nil {
+			http.Error(rw, "a subscription, by POST", http.StatusBadRequest)
+			return
+		}
+		added, err := subscribe(s.w.statePath, sub)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// To the device that just turned them on, so its user sees that it
+		// works; not for one only handing its subscription in again.
+		if _, priv, err := loadPush(s.w.statePath); added && err == nil {
+			go pushTo(s.w.statePath, priv, []pushSub{sub}, loadConfig().Phone.URL, "critical",
+				pushNote{Title: "ws", Body: "Notifications are on for this device.", URL: "/"})
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/manifest.json", func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header().Set("Content-Type", "application/manifest+json")
 		_ = json.NewEncoder(rw).Encode(map[string]string{
@@ -478,6 +574,16 @@ func serve(w world, home, addr string) error {
 		}
 	}
 	s := &server{w: w, home: home, token: tok, run: func(args ...string) (string, error) {
+		// Starting the control Claude may start the tmux server that holds
+		// every sandbox. That must not be born as part of this service,
+		// or a restart of the service would take all of them with it: it
+		// is handed to the user's own service manager instead.
+		if len(args) > 0 && args[0] == "__control" {
+			scoped := append([]string{"--user", "--scope", "--collect", "--quiet", self}, args...)
+			if out, err := exec.Command("systemd-run", scoped...).CombinedOutput(); err == nil {
+				return string(out), nil
+			}
+		}
 		out, err := exec.Command(self, args...).CombinedOutput()
 		return string(out), err
 	}}

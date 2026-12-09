@@ -359,11 +359,26 @@ func (a accounts) failure(name string) (why string, at, until time.Time) {
 	return why, fi.ModTime(), until
 }
 
+// usageEvery is how often an account's usage is asked for when nobody asks
+// by hand. Anthropic allows few reads an hour for one login, and every
+// Claude session on the machine draws on the same allowance with its own;
+// asking more often gets all of them refused for an hour.
+const usageEvery = 30 * time.Minute
+
 // stale reports whether a reading of the live account is too old to show as
-// what it uses now: the live account is being used, so an old figure, or a
-// window that has since reset, says nothing.
+// what it uses now: the live account is being used, so a figure from hours
+// ago says nothing. A younger one is shown with its age (aged).
 func (acc account) stale(now time.Time) bool {
-	return acc.Live && acc.Usage != nil && !acc.Usage.Fetched.IsZero() && now.Sub(acc.Usage.Fetched) > time.Hour
+	return acc.Live && acc.Usage != nil && !acc.Usage.Fetched.IsZero() && now.Sub(acc.Usage.Fetched) > 6*time.Hour
+}
+
+// aged is " (as of 1h ago)" for a reading old enough that it matters, and
+// "" for a current one.
+func (acc account) aged(now time.Time) string {
+	if acc.Usage == nil || acc.Usage.Fetched.IsZero() || now.Sub(acc.Usage.Fetched) < usageEvery+10*time.Minute {
+		return ""
+	}
+	return " (as of " + agoText(now.Sub(acc.Usage.Fetched)) + ")"
 }
 
 // list returns every account with its usage, fetched when the cached reading
@@ -580,7 +595,7 @@ func accountLine(accs []account, s screen) string {
 		if acc.stale(time.Now()) {
 			return s.paint(yellow, fmt.Sprintf("Account %s: usage not read since %s: %s", name, agoText(time.Since(acc.Usage.Fetched)), acc.Unsure))
 		}
-		line := "Account " + name + ": " + strings.Join(parts, " · ")
+		line := "Account " + name + ": " + strings.Join(parts, " · ") + s.paint(dim, acc.aged(time.Now()))
 		if top, ok := acc.Usage.highest(); ok && top.Percent >= 75 {
 			if alt, l, ok := alternative(accs, top.Label); ok {
 				line += fmt.Sprintf("    switch: ws account use %s (%s %.0f%%)", alt.Name, l.Label, l.Percent)

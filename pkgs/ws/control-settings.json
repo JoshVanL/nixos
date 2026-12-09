@@ -8,7 +8,6 @@
       "Bash(ws --json *)",
       "Bash(ws log *)",
       "Bash(ws peek *)",
-      "Bash(gh pr view *)",
       "Read(~/sandbox/workspace/**)",
       "Bash(ws account)",
       "Bash(ws account --json)",
@@ -45,6 +44,13 @@
       "Bash(ws backup --prune *)"
     ],
     "deny": [
+      "Bash(gh *)",
+      "Bash(git *)",
+      "Bash(curl *)",
+      "Bash(wget *)",
+      "Bash(go *)",
+      "Bash(make *)",
+      "WebFetch",
       "Edit(~/sandbox/workspace/**)",
       "Bash(ws account add *)",
       "Bash(ws post *)",

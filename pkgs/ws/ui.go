@@ -124,7 +124,7 @@ func (m ui) load() tea.Cmd {
 func (m ui) loadJobs() tea.Cmd {
 	return tea.Batch(
 		func() tea.Msg { return jobsMsg(blockedJobs()) },
-		m.loadAccounts(10*time.Minute),
+		m.loadAccounts(usageEvery),
 	)
 }
 

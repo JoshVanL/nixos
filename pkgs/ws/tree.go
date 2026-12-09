@@ -373,29 +373,7 @@ func (s screen) projectRows(rs []row, footer []string) (lines []string, rowOf []
 	tags := make([][]seg, len(rs))
 	nameW, tagW, ageW := 0, 0, 0
 	for i, r := range rs {
-		var v projectView
-		if j := slices.IndexFunc(s.views, func(v projectView) bool { return v.Name == r.Project }); j >= 0 {
-			v = s.views[j]
-		}
-		wave := "no waves"
-		switch {
-		case v.Current > 0:
-			wave = fmt.Sprintf("wave %d/%d", v.Current, len(v.Waves))
-		case len(v.Waves) > 0:
-			wave = "waves done"
-		}
-		own := r
-		own.WavesTotal = 0
-		tags[i] = append([]seg{{wave, dim}, {fmt.Sprintf("%d open", v.Open), dim}}, tag(own, nil)...)
-		switch {
-		case v.PullsWaiting == 1:
-			tags[i] = append(tags[i], seg{"1 PR needs you", yellow})
-		case v.PullsWaiting > 1:
-			tags[i] = append(tags[i], seg{fmt.Sprintf("%d PRs need you", v.PullsWaiting), yellow})
-		}
-		if v.Done {
-			tags[i] = append(tags[i], seg{"done", dim})
-		}
+		tags[i] = projectTag(r, s.views)
 		nameW = max(nameW, len([]rune(r.Name())))
 		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
@@ -491,6 +469,8 @@ func (s screen) accountRows(rs []row, footer []string) (lines []string, rowOf []
 			put(i, s.paint(dim, "    usage not read yet"))
 		case len(a.Usage.Limits) == 0:
 			put(i, s.paint(dim, "    no limit applies now"))
+		case a.Live && !a.stale(s.now) && a.aged(s.now) != "":
+			put(i, s.paint(yellow, "   "+a.aged(s.now)+": Anthropic allows few reads an hour"))
 		}
 		if a.Usage != nil {
 			for _, l := range a.Usage.Limits {
@@ -661,6 +641,49 @@ func (s screen) recentRows(rs []row, footer []string) (lines []string, rowOf []i
 	return lines, rowOf
 }
 
+// projectTag is a project's row in the projects view: where it is in its
+// waves, its open pull requests, its session, and what needs the user.
+func projectTag(r row, views []projectView) []seg {
+	var v projectView
+	if j := slices.IndexFunc(views, func(v projectView) bool { return v.Name == r.Project }); j >= 0 {
+		v = views[j]
+	}
+	wave := "no waves"
+	switch {
+	case v.Current > 0:
+		wave = fmt.Sprintf("wave %d/%d", v.Current, len(v.Waves))
+	case len(v.Waves) > 0:
+		wave = "waves done"
+	}
+	own := r
+	own.WavesTotal = 0
+	out := append([]seg{{wave, dim}, {fmt.Sprintf("%d open", v.Open), dim}}, tag(own, nil)...)
+	switch {
+	case v.PullsWaiting == 1:
+		out = append(out, seg{"1 PR needs you", yellow})
+	case v.PullsWaiting > 1:
+		out = append(out, seg{fmt.Sprintf("%d PRs need you", v.PullsWaiting), yellow})
+	}
+	if v.Done {
+		out = append(out, seg{"done", dim})
+	}
+	return out
+}
+
+// reminderTag is a reminder's row in the reminders view: when it is due,
+// and what it says.
+func reminderTag(r row, now time.Time) []seg {
+	when := "due"
+	if r.Since.After(now) {
+		when = r.Since.Local().Format("Mon 02/01 15:04")
+	}
+	colour := red
+	if r.Level != act {
+		colour = dim
+	}
+	return []seg{{when, colour}, {r.Move, ""}}
+}
+
 // reminderRows is every reminder, due or not, the one due first at the top.
 func reminderRows(rs []row) []row {
 	var out []row
@@ -693,15 +716,7 @@ func (s screen) reminderList(rs []row, footer []string) (lines []string, rowOf [
 	nameW, tagW, ageW := 0, 0, 0
 	tags := make([][]seg, len(rs))
 	for i, r := range rs {
-		when := "due"
-		if r.Since.After(s.now) {
-			when = r.Since.Local().Format("Mon 02/01 15:04")
-		}
-		colour := red
-		if r.Level != act {
-			colour = dim
-		}
-		tags[i] = []seg{{when, colour}, {r.Move, ""}}
+		tags[i] = reminderTag(r, s.now)
 		nameW = max(nameW, len([]rune(r.Name())))
 		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))), 6)

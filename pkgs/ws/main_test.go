@@ -1,10 +1,14 @@
 package main
 
 import (
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -3105,6 +3109,26 @@ func TestServe(t *testing.T) {
 	if !slices.EqualFunc(ran, want, slices.Equal[[]string]) {
 		t.Errorf("actions ran %v, want %v", ran, want)
 	}
+	// Asked in the background by the page's own buttons, the result comes
+	// back as data, so the page need not be loaded again.
+	bg := func(form url.Values) map[string]any {
+		req := httptest.NewRequest("POST", "/do", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-WS", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var res map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &res) != nil {
+			t.Fatalf("background action: %d %s", rec.Code, rec.Body.String())
+		}
+		return res
+	}
+	if res := bg(url.Values{"token": {"tok"}, "a": {"key"}, "k": {"s:q"}, "key": {"1"}}); res["note"] != "Pressed 1." || res["bad"] != false || res["back"] != nil {
+		t.Errorf("key in the background: %v", res)
+	}
+	if res := bg(url.Values{"token": {"tok"}, "a": {"done"}, "k": {"s:a"}}); res["back"] == nil || !strings.HasPrefix(res["back"].(string), "/?note=") {
+		t.Errorf("done in the background: %v", res)
+	}
 	// What the page must never do.
 	ran = nil
 	for _, a := range []string{"post", "kill", "stop", "account", "start", "key"} {
@@ -3120,9 +3144,33 @@ func TestServe(t *testing.T) {
 	}
 }
 
+// Addresses and pull request references in what a session says are links
+// on the phone, and nothing in the text can become markup.
+func TestLinkify(t *testing.T) {
+	const a = `<a class="b" target="_blank" rel="noopener" href="`
+	for in, want := range map[string]string{
+		"see https://github.com/o/r/pull/9.":      "see " + a + `https://github.com/o/r/pull/9">https://github.com/o/r/pull/9</a>.`,
+		"[the PR](https://github.com/o/r/pull/9)": a + `https://github.com/o/r/pull/9">the PR</a>`,
+		"fix dapr/dapr#11290 (and o/r.x#2)":       "fix " + a + `https://github.com/dapr/dapr/issues/11290">dapr/dapr#11290</a> (and ` + a + `https://github.com/o/r.x/issues/2">o/r.x#2</a>)`,
+		"<script>alert(1)</script> a/b":           "&lt;script&gt;alert(1)&lt;/script&gt; a/b",
+		`x" onclick="y https://e.com/"><b>`:       `x&#34; onclick=&#34;y ` + a + `https://e.com/&#34;&gt;&lt;b&gt">https://e.com/&#34;&gt;&lt;b&gt</a>;`,
+		"wave 2/5 and #7 alone":                   "wave 2/5 and #7 alone",
+		// A link's own text is not linked a second time.
+		"[dapr/dapr#123](https://github.com/dapr/dapr/pull/123)": a + `https://github.com/dapr/dapr/pull/123">dapr/dapr#123</a>`,
+		"[https://a.example](https://b.example/x)":               a + `https://b.example/x">https://a.example</a>`,
+	} {
+		if got := string(linked(in)); got != want {
+			t.Errorf("linked(%q)\n got %s\nwant %s", in, got, want)
+		}
+	}
+	if got := string(mdLite("**Next:** run `ws post o/r#1`")); !strings.Contains(got, "<b>Next:</b>") || !strings.Contains(got, "<code>ws post "+a) {
+		t.Errorf("mdLite: %s", got)
+	}
+}
+
 // What goes to the phone, and how it is addressed.
 func TestPhoneNotifications(t *testing.T) {
-	cfg := phoneConfig{Enable: true, Ntfy: "http://127.0.0.1:1", IdleMinutes: 2, URL: "https://peach.example.ts.net/"}
+	cfg := phoneConfig{Enable: true, IdleMinutes: 2, URL: "https://ws.example.dev"}
 	for name, c := range map[string]struct {
 		cfg     phoneConfig
 		urgency string
@@ -3134,20 +3182,132 @@ func TestPhoneNotifications(t *testing.T) {
 		"normal, at the desk": {cfg, "normal", 30 * time.Second, true, false},
 		"normal, away":        {cfg, "normal", 5 * time.Minute, true, true},
 		"normal, no X to ask": {cfg, "normal", 0, false, true},
-		"always":              {phoneConfig{Enable: true, Ntfy: "x"}, "low", 0, true, true},
-		"off":                 {phoneConfig{Ntfy: "x"}, "critical", 0, true, false},
-		"nowhere to publish":  {phoneConfig{Enable: true}, "critical", 0, true, false},
+		"always":              {phoneConfig{Enable: true, URL: "x"}, "low", 0, true, true},
+		"off":                 {phoneConfig{URL: "x"}, "critical", 0, true, false},
+		"no address yet":      {phoneConfig{Enable: true}, "critical", 0, true, false},
 	} {
 		if got := toPhone(c.cfg, c.urgency, c.idle, c.known); got != c.want {
 			t.Errorf("%s: %v", name, got)
 		}
 	}
-	m := phoneMessage(cfg, "tok", "critical", "wf-retention", "blocked: cannot push")
-	if m.Topic != "ws" || m.Priority != 5 || m.Click != "https://peach.example.ts.net/row?k=wf-retention" || len(m.Actions) != 2 ||
-		m.Actions[1].URL != "https://peach.example.ts.net/do" || !strings.Contains(m.Actions[1].Body, "token=tok") || !strings.Contains(m.Actions[1].Body, "a=snooze") {
-		t.Errorf("message: %+v", m)
+	// A tap opens the row the note is about, or the list when it is about
+	// none.
+	rs := []row{
+		{Kind: "session", SessionID: "s1", Workspace: "wf retention"},
+		{Kind: "reminder", Reminder: "renew-cert", Move: "renew the cert"},
 	}
-	if m := phoneMessage(phoneConfig{Enable: true, Ntfy: "x"}, "tok", "normal", "a", "b"); m.Click != "" || m.Actions != nil || m.Priority != 3 {
-		t.Errorf("without the page's address: %+v", m)
+	for name, c := range map[string][3]string{
+		"a row by name":    {"wf retention", "blocked: cannot push", "/row?k=s%3As1"},
+		"a reminder":       {"Reminder", "renew the cert", "/row?k=reminder%3Arenew-cert"},
+		"about no row":     {"3 sandboxes have stopped", "ws resume", "/"},
+		"another reminder": {"Reminder", "something else", "/"},
+	} {
+		if n := phoneNote(c[0], c[1], rs); n.URL != c[2] || n.Title != c[0] {
+			t.Errorf("%s: %+v", name, n)
+		}
+	}
+}
+
+// The message encryption, against the worked example of RFC 8291
+// (appendix A), and the sender's proof as a push service checks it.
+func TestWebPush(t *testing.T) {
+	dec := func(s string) []byte {
+		b, err := b64.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	var sub pushSub
+	sub.Keys.P256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+	sub.Keys.Auth = "BTBZMqHH6r4Tts7J_aSIgg"
+	sender, err := ecdh.P256().NewPrivateKey(dec("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := encryptPush([]byte("When I grow up, I want to be a watermelon"), sub, sender, dec("DGv6ra1nlYgDCS1FRnbzlw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The body of the RFC's section 5, as published.
+	want := "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml" +
+		"mlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPT" +
+		"pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+	if got := b64.EncodeToString(body); got != want {
+		t.Errorf("encrypted body:\n got %s\nwant %s", got, want)
+	}
+
+	// The key is made once and kept, and the token verifies with it.
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	_, priv, err := loadPush(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, again, _ := loadPush(statePath); again.D.Cmp(priv.D) != 0 || vapidPublic(again) != vapidPublic(priv) {
+		t.Fatal("the key changed between two loads")
+	}
+	if pub := dec(vapidPublic(priv)); len(pub) != 65 || pub[0] != 4 {
+		t.Fatalf("public key: %d bytes", len(pub))
+	}
+	now := time.Now()
+	h, err := vapidHeader(priv, "https://web.push.apple.com/abc/def", "https://ws.example.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, key, ok := strings.Cut(strings.TrimPrefix(h, "vapid t="), ", k=")
+	parts := strings.Split(tok, ".")
+	if !ok || key != vapidPublic(priv) || len(parts) != 3 {
+		t.Fatalf("header: %s", h)
+	}
+	var claims struct {
+		Aud, Sub string
+		Exp      int64
+	}
+	if err := json.Unmarshal(dec(parts[1]), &claims); err != nil || claims.Aud != "https://web.push.apple.com" || claims.Sub != "https://ws.example.dev" || claims.Exp <= now.Unix() || claims.Exp > now.Add(24*time.Hour).Unix() {
+		t.Errorf("claims: %+v %v", claims, err)
+	}
+	sig, sum := dec(parts[2]), sha256.Sum256([]byte(parts[0]+"."+parts[1]))
+	if len(sig) != 64 || !ecdsa.Verify(&priv.PublicKey, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		t.Error("the token's signature does not verify")
+	}
+
+	// A subscription is kept once, and something that is none is refused.
+	sub.Endpoint = "https://web.push.apple.com/abc"
+	if added, err := subscribe(statePath, sub); err != nil || !added {
+		t.Fatal(added, err)
+	}
+	if added, _ := subscribe(statePath, sub); added {
+		t.Error("handed in again, it counted as new")
+	}
+	if k, _, _ := loadPush(statePath); len(k.Subs) != 1 {
+		t.Errorf("%d subscriptions, want 1", len(k.Subs))
+	}
+	if _, err := subscribe(statePath, pushSub{Endpoint: "http://plain.example/x"}); err == nil {
+		t.Error("accepted a subscription that is none")
+	}
+	// A file that cannot be understood is an error. It is never replaced
+	// with a new key, which would cut every phone off.
+	before, _ := os.ReadFile(pushPath(statePath))
+	if err := os.WriteFile(pushPath(statePath), []byte("{half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadPush(statePath); err == nil {
+		t.Error("a broken file was read as a first run")
+	}
+	if now, _ := os.ReadFile(pushPath(statePath)); string(now) != "{half" {
+		t.Errorf("a broken file was written over: %q", now)
+	}
+	_ = os.WriteFile(pushPath(statePath), before, 0o600)
+	// A subscription the push service says is gone is dropped from the
+	// file as it then stands: one handed in meanwhile is kept.
+	other := sub
+	other.Endpoint = "https://web.push.apple.com/new"
+	_, _ = subscribe(statePath, other)
+	_ = pushLocked(statePath, func(k *pushKeys, _ *ecdsa.PrivateKey) (bool, error) {
+		k.Subs = slices.DeleteFunc(k.Subs, func(o pushSub) bool { return o.Endpoint == sub.Endpoint })
+		return true, nil
+	})
+	if k, _, _ := loadPush(statePath); len(k.Subs) != 1 || k.Subs[0].Endpoint != other.Endpoint {
+		t.Errorf("after dropping one: %+v", k.Subs)
 	}
 }
