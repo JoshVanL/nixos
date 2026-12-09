@@ -1970,6 +1970,25 @@ func TestUIInboxMoves(t *testing.T) {
 
 // A review a session staged in the workspace is read for ws post, and is
 // not offered again once it has been created on GitHub.
+func TestWithPRTitle(t *testing.T) {
+	rs := []row{
+		{Kind: "github", PR: "dapr/dapr#7", Title: "Fix actor timeouts", Workspace: "dapr-pr-7"},
+		{Kind: "session", Workspace: "dapr-pr-7"},
+	}
+	for title, want := range map[string]string{
+		"dapr/dapr#7": "Fix actor timeouts\nCI failing", // the pull request itself
+		"dapr-pr-7":   "Fix actor timeouts\nCI failing", // the session reviewing it
+		"other":       "CI failing",
+	} {
+		if got := withPRTitle(title, "CI failing", rs); got != want {
+			t.Errorf("%s: %q", title, got)
+		}
+	}
+	if got := withPRTitle("dapr/dapr#7", "Review requested: Fix actor timeouts", rs); strings.Count(got, "Fix actor") != 1 {
+		t.Errorf("title said twice: %q", got)
+	}
+}
+
 func TestRateLimited(t *testing.T) {
 	for said, want := range map[string]bool{
 		"gh: You have exceeded a secondary rate limit. Please wait a few minutes": true,

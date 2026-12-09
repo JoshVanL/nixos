@@ -209,6 +209,21 @@ func popup(note string) (urgency, title, body string) {
 	return "normal", "ws", note
 }
 
+// withPRTitle puts a pull request's title first in a notification about it
+// or about the session reviewing it: "dapr/dapr#10152" or "dapr-pr-10152"
+// alone does not say what the change is.
+func withPRTitle(title, body string, rs []row) string {
+	for _, r := range rs {
+		if r.Kind == "github" && r.Title != "" && (r.Name() == title || (r.Workspace == title && reviewWorkspace(r.Workspace, r.PR))) {
+			if strings.Contains(body, r.Title) {
+				return body
+			}
+			return short(r.Title, 70) + "\n" + body
+		}
+	}
+	return body
+}
+
 // bar is the text for the dwm bar: what needs the user, then the time.
 func bar(c map[string]int, now time.Time) string {
 	var parts []string
@@ -391,6 +406,7 @@ func watch(w world, home string) {
 		for _, note := range notes {
 			// Best effort: a missing notification daemon must not stop the bar.
 			urgency, title, body := popup(note)
+			body = withPRTitle(title, body, rs)
 			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()
 			// And to the phone, beside the loop: the network may be slow.
 			if idle, known := desktopIdle(); toPhone(cfg.Phone, urgency, idle, known) {

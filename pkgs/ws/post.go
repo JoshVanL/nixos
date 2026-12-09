@@ -198,6 +198,18 @@ func annotate(ds []draft, comments []reviewComment, me string) {
 	}
 }
 
+// reviewSize says what a staged review holds.
+func reviewSize(rv stagedReview) string {
+	switch n := len(rv.Comments); {
+	case n == 0:
+		return "a summary only, no inline comments"
+	case n == 1:
+		return "1 inline comment"
+	default:
+		return fmt.Sprintf("%d inline comments", n)
+	}
+}
+
 // quote indents text as a quotation, cut to n lines.
 func quote(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
@@ -247,6 +259,17 @@ func post(w world, name string) error {
 			staged, hasStaged = findStagedReview(filepath.Join(w.root, ws), num)
 		}
 	}
+	// First, what the answers ahead will do: which are public at once, and
+	// which only make a draft.
+	if len(ds) > 0 || hasStaged {
+		fmt.Printf("%sFor %s:%s\n", bold, pr, reset)
+		if len(ds) > 0 {
+			fmt.Printf("  %d replies or comments. Each is asked for by itself, and y posts it publicly at once.\n", len(ds))
+		}
+		if hasStaged {
+			fmt.Printf("  Then a review (%s). y makes it a private draft on GitHub; you submit it in the browser.\n", reviewSize(staged))
+		}
+	}
 	if len(ds) > 0 {
 		var comments []reviewComment
 		// --slurp gives one array of pages.
@@ -271,7 +294,7 @@ func post(w world, name string) error {
 		}
 	answer:
 		for {
-			switch ask("Post this as @" + me.Login + "? [y]es  [n]o  [e]dit  [q]uit: ") {
+			switch ask("Post this publicly now as @" + me.Login + "? [y]es  [n]o  [e]dit  [q]uit: ") {
 			case "y", "yes":
 				var err error
 				if d.Thread != 0 {
@@ -326,7 +349,7 @@ func post(w world, name string) error {
 	case hasStaged && pending:
 		fmt.Printf("\n%sA review is staged in %s, but you already have a draft review on %s and GitHub allows one.%s\nSubmit or discard that one first (below, or in the browser).\n", yellow, filepath.Base(staged.Dir), pr, reset)
 	case hasStaged:
-		fmt.Printf("\n%sReview staged for %s%s (%s): %d inline comments\n", bold, pr, reset, filepath.Base(staged.Dir), len(staged.Comments))
+		fmt.Printf("\n%sReview staged for %s%s (%s): %s\n", bold, pr, reset, filepath.Base(staged.Dir), reviewSize(staged))
 		if staged.Body != "" {
 			fmt.Printf("%s\n", indent(staged.Body))
 		}
@@ -343,6 +366,9 @@ func post(w world, name string) error {
 			} else {
 				url := "https://github.com/" + repo + "/pull/" + num + "/files"
 				fmt.Printf("%sDraft created.%s Nobody else sees it yet.\nRead and edit it at %s, then press \"Finish your review\" there (or run ws post again to submit it from here).\n", green, reset, url)
+				if len(staged.Comments) == 0 {
+					fmt.Println("It holds the summary only, so no comments show on the files: the summary is in the \"Finish your review\" box.")
+				}
 				_ = exec.Command("xdg-open", url).Start()
 				return nil
 			}
