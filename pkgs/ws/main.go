@@ -6,6 +6,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -856,6 +857,73 @@ With workspace names, only those: each starts with the last conversation held
 in that workspace.`,
 			ValidArgsFunction: workspaceNames,
 			RunE:              func(_ *cobra.Command, args []string) error { return resume(w, args) },
+		},
+		&cobra.Command{
+			Use:   "serve",
+			Short: "The list as web pages for a phone, on this machine only",
+			Long: `Serve the list as web pages sized for a phone: the same views, a page per row
+with what its session last said and shows, a box to send it a message, and
+done, snooze and review. It listens on this machine only; Tailscale publishes
+it to your own devices. Posting to GitHub, stopping sandboxes and switching
+accounts stay at the terminal.`,
+			Args: cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				addr := loadConfig().Phone.Listen
+				if addr == "" {
+					addr = "127.0.0.1:8787"
+				}
+				return serve(w, home, addr)
+			},
+		},
+		&cobra.Command{
+			Use:   "phone",
+			Short: "How to set the phone up: the link that signs it in to the pages, and the ntfy login",
+			Long: `Show what the phone needs, once: a link (and its QR code) that signs its
+browser in to the ws pages, and the server, user and password for the ntfy
+app, which shows the notifications. Both are secrets: anyone on your tailnet
+who has them can read your list and message your sessions.`,
+			Args: cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				cfg := loadConfig().Phone
+				if !cfg.Enable || cfg.URL == "" {
+					return fmt.Errorf("the phone pages are not set up on this machine (me.shell.cdgo.phone)")
+				}
+				tok, err := phoneToken(statePath)
+				if err != nil {
+					return err
+				}
+				base := strings.TrimRight(cfg.URL, "/")
+				link := base + "/login?t=" + tok
+				fmt.Printf("1. The pages. Open this on the phone, with Tailscale connected (scan it with the camera):\n\n   %s\n\n", link)
+				qr := exec.Command("qrencode", "-t", "ANSIUTF8", "-m", "2", link)
+				qr.Stdout = os.Stdout
+				if qr.Run() != nil {
+					fmt.Println("   (no QR code: qrencode is not installed)")
+				}
+				sec := loadPhoneSecrets(cfg)
+				fmt.Printf("\n2. The notifications. In the ntfy app:\n")
+				fmt.Printf("   Settings > Default server:  %s:8443\n", base)
+				if sec.User != "" {
+					fmt.Printf("   Settings > Users > Add:     server as above, user %s, password %s\n", sec.User, sec.Password)
+				}
+				fmt.Printf("   Then subscribe to the topic: %s\n", cmp.Or(cfg.Topic, "ws"))
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:    "__key <sandbox> <key>",
+			Hidden: true, // for ws serve: one key press in a session showing a question or menu
+			Args:   cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				if !slices.Contains(phoneKeys, args[1]) {
+					return fmt.Errorf("not a key the page may press: %q", args[1])
+				}
+				h, err := findHolder(root, args[0])
+				if err != nil {
+					return err
+				}
+				return tmux("send-keys", "-t", "="+h.Name+":", args[1]).Run()
+			},
 		},
 		&cobra.Command{
 			Use:   "watch-prs on|off <workspace>",

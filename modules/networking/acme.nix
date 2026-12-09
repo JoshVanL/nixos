@@ -11,7 +11,7 @@ in {
       type = types.str;
     };
     dnsProvider = mkOption {
-      type = types.enum [ "gcloud" ];
+      type = types.enum [ "gcloud" "cloudflare" ];
     };
     credentialsFile = mkOption {
       type = types.path;

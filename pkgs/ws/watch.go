@@ -392,6 +392,15 @@ func watch(w world, home string) {
 			// Best effort: a missing notification daemon must not stop the bar.
 			urgency, title, body := popup(note)
 			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()
+			// And to the phone, beside the loop: the network may be slow.
+			if idle, known := desktopIdle(); toPhone(cfg.Phone, urgency, idle, known) {
+				go func() {
+					tok, _ := phoneToken(w.statePath)
+					if err := publish(cfg.Phone, phoneMessage(cfg.Phone, tok, urgency, title, body)); err != nil {
+						fmt.Fprintf(os.Stderr, "phone: %s\n", err)
+					}
+				}()
+			}
 		}
 		text := bar(counts(rs), now)
 		if usageText != "" {

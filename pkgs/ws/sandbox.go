@@ -25,6 +25,7 @@ type config struct {
 	BackupDir             string              `json:"backupDir"`             // where `ws backup` copies plans, drafts and state; "" for off
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 	WakeSessions          bool                `json:"wakeSessions"`          // tell sessions when their pull requests change (events.go)
+	Phone                 phoneConfig         `json:"phone"`                 // the list and its notifications on the user's phone (serve.go, notify.go)
 }
 
 func loadConfig() config {

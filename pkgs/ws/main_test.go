@@ -5,6 +5,9 @@ import (
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2995,5 +2998,156 @@ func TestWokenRows(t *testing.T) {
 	st.Woken["w"] = woken{At: now.Add(-20 * time.Minute).UnixMilli(), For: "x", Held: 2}
 	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now); !strings.Contains(rs[0].Woken, "2 changes on its PRs wait behind its question") {
 		t.Fatalf("held: %+v", rs[0])
+	}
+}
+
+// The phone pages: the list links each row to its page, a row's page offers
+// a message box and actions, and nothing happens without the token.
+func TestServe(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	now := time.Now()
+	writeSnapshot(snapshot{At: now, Rows: []row{
+		{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Line: "cannot push <b>", NextStep: "git push", Workspace: "proj", Sandbox: "proj", LastText: "Done & dusted", Since: now},
+		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Eff: "asking", Workspace: "asks", Sandbox: "asks", Since: now},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#9", URL: "https://github.com/o/r/pull/9", Title: "A title", Since: now},
+		{Kind: "session", SessionID: "w", Level: working, State: "busy", Eff: "working", Workspace: "busy", Sandbox: "busy", Since: now},
+	}})
+	var ran [][]string
+	s := &server{w: world{root: root, statePath: filepath.Join(root, "state.json")}, token: "tok", run: func(args ...string) (string, error) {
+		ran = append(ran, args)
+		return "screen of " + args[len(args)-1], nil
+	}}
+	h := s.handler()
+	cookie := ""
+	get := func(path string) (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path, nil)
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: phoneCookie, Value: cookie})
+		}
+		h.ServeHTTP(rec, req)
+		if c := rec.Result().Cookies(); len(c) > 0 {
+			cookie = c[0].Value
+		}
+		return rec.Code, rec.Body.String()
+	}
+	// Nothing is shown to a browser that has not opened the login link: any
+	// program on the machine can reach the port, the sandboxes among them.
+	for _, path := range []string{"/", "/row?k=s%3Aa", "/?v=accounts"} {
+		if code, body := get(path); code != http.StatusForbidden || strings.Contains(body, "proj") {
+			t.Fatalf("%s without signing in: %d\n%s", path, code, body)
+		}
+	}
+	cookie = "wrong"
+	if code, _ := get("/"); code != http.StatusForbidden {
+		t.Fatalf("a wrong cookie: %d", code)
+	}
+	cookie = ""
+	if code, _ := get("/login?t=nope"); code != http.StatusForbidden || cookie != "" {
+		t.Fatalf("a wrong login link: %d, cookie %q", code, cookie)
+	}
+	// The home screen app's start address is the login link, and is not
+	// given out before signing in.
+	if code, body := get("/manifest.json"); code != http.StatusForbidden || strings.Contains(body, "tok") {
+		t.Fatalf("the manifest without signing in: %d %s", code, body)
+	}
+	if code, _ := get("/login?t=tok"); code != http.StatusSeeOther || cookie != "tok" {
+		t.Fatalf("the login link: %d, cookie %q", code, cookie)
+	}
+	if code, body := get("/manifest.json"); code != 200 || !strings.Contains(body, `"start_url":"/login?t=tok"`) {
+		t.Fatalf("the manifest: %d %s", code, body)
+	}
+	post := func(form url.Values) (int, string) {
+		req := httptest.NewRequest("POST", "/do", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Header().Get("Location")
+	}
+
+	code, body := get("/")
+	if code != 200 || !strings.Contains(body, `href="/row?k=s%3Aa"`) || !strings.Contains(body, "cannot push &lt;b&gt;") || strings.Contains(body, "● busy") {
+		t.Fatalf("inbox: %d\n%s", code, body)
+	}
+	if _, body := get("/?v="); !strings.Contains(body, "WORKING") || !strings.Contains(body, "busy") {
+		t.Errorf("urgency view lacks the working row:\n%s", body)
+	}
+	code, body = get("/row?k=s%3Aa")
+	for _, w := range []string{"<h1>proj</h1>", "git push", "Done &amp; dusted", "screen of proj", `name="a" value="send"`, `value="done"`, `value="snooze"`} {
+		if code != 200 || !strings.Contains(body, w) {
+			t.Errorf("session page lacks %q (%d)", w, code)
+		}
+	}
+	// A question on screen: keys, not a message box.
+	if _, body := get("/row?k=asks"); strings.Contains(body, `value="send"`) || !strings.Contains(body, `name="key" value="Enter"`) {
+		t.Errorf("a waiting session's page:\n%s", body)
+	}
+	if _, body := get("/row?k=" + url.QueryEscape("github:o/r#9")); !strings.Contains(body, "https://github.com/o/r/pull/9") || !strings.Contains(body, `value="review"`) {
+		t.Errorf("pull request page:\n%s", body)
+	}
+	if code, _ := get("/row?k=nope"); code != http.StatusSeeOther {
+		t.Errorf("a row that is gone: %d", code)
+	}
+
+	ran = nil
+	if code, _ := post(url.Values{"a": {"send"}, "k": {"s:a"}, "text": {"hello"}}); code != http.StatusForbidden || len(ran) != 0 {
+		t.Fatalf("a send without the token: %d, ran %v", code, ran)
+	}
+	if code, loc := post(url.Values{"token": {"tok"}, "a": {"send"}, "k": {"s:a"}, "text": {"hello\nthere"}}); code != http.StatusSeeOther || len(ran) != 1 || !slices.Equal(ran[0], []string{"send", "proj", "hello there"}) || !strings.Contains(loc, "Sent") {
+		t.Fatalf("send: %d %q, ran %v", code, loc, ran)
+	}
+	ran = nil
+	post(url.Values{"token": {"tok"}, "a": {"snooze"}, "k": {"proj"}}) // by name, as a notification's button gives it
+	post(url.Values{"token": {"tok"}, "a": {"key"}, "k": {"s:q"}, "key": {"2"}})
+	post(url.Values{"token": {"tok"}, "a": {"review"}, "k": {"github:o/r#9"}})
+	want := [][]string{{"snooze", "proj", "1h"}, {"__key", "asks", "2"}, {"review", "o/r#9"}}
+	if !slices.EqualFunc(ran, want, slices.Equal[[]string]) {
+		t.Errorf("actions ran %v, want %v", ran, want)
+	}
+	// What the page must never do.
+	ran = nil
+	for _, a := range []string{"post", "kill", "stop", "account", "start", "key"} {
+		if code, _ := post(url.Values{"token": {"tok"}, "a": {a}, "k": {"s:a"}, "key": {"C-c"}}); code != http.StatusBadRequest {
+			t.Errorf("action %q: %d", a, code)
+		}
+	}
+	if len(ran) != 0 {
+		t.Errorf("a refused action ran something: %v", ran)
+	}
+	if got := string(ansiHTML("\x1b[31m●\x1b[0m a<b \x1b[2mdim\x1b[0m")); got != `<span class="r">●</span> a&lt;b <span class="d">dim</span>` {
+		t.Errorf("ansiHTML: %s", got)
+	}
+}
+
+// What goes to the phone, and how it is addressed.
+func TestPhoneNotifications(t *testing.T) {
+	cfg := phoneConfig{Enable: true, Ntfy: "http://127.0.0.1:1", IdleMinutes: 2, URL: "https://peach.example.ts.net/"}
+	for name, c := range map[string]struct {
+		cfg     phoneConfig
+		urgency string
+		idle    time.Duration
+		known   bool
+		want    bool
+	}{
+		"urgent, at the desk": {cfg, "critical", 0, true, true},
+		"normal, at the desk": {cfg, "normal", 30 * time.Second, true, false},
+		"normal, away":        {cfg, "normal", 5 * time.Minute, true, true},
+		"normal, no X to ask": {cfg, "normal", 0, false, true},
+		"always":              {phoneConfig{Enable: true, Ntfy: "x"}, "low", 0, true, true},
+		"off":                 {phoneConfig{Ntfy: "x"}, "critical", 0, true, false},
+		"nowhere to publish":  {phoneConfig{Enable: true}, "critical", 0, true, false},
+	} {
+		if got := toPhone(c.cfg, c.urgency, c.idle, c.known); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	m := phoneMessage(cfg, "tok", "critical", "wf-retention", "blocked: cannot push")
+	if m.Topic != "ws" || m.Priority != 5 || m.Click != "https://peach.example.ts.net/row?k=wf-retention" || len(m.Actions) != 2 ||
+		m.Actions[1].URL != "https://peach.example.ts.net/do" || !strings.Contains(m.Actions[1].Body, "token=tok") || !strings.Contains(m.Actions[1].Body, "a=snooze") {
+		t.Errorf("message: %+v", m)
+	}
+	if m := phoneMessage(phoneConfig{Enable: true, Ntfy: "x"}, "tok", "normal", "a", "b"); m.Click != "" || m.Actions != nil || m.Priority != 3 {
+		t.Errorf("without the page's address: %+v", m)
 	}
 }

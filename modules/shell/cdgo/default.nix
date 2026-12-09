@@ -21,6 +21,23 @@ let
         ignore_chown_errors = "true"
       ''}";
     claudeMd = "${./CLAUDE.md}";
+    # The list on the user's phone (pkgs/ws serve.go and notify.go). The
+    # ports are those modules/networking/ws-phone.nix publishes.
+    phone = {
+      inherit (cfg.phone) enable idleMinutes;
+      ntfy = "http://127.0.0.1:2586";
+      topic = "ws";
+      secrets = "/persist/etc/ws/phone.json";
+      url = optionalString (cfg.phone.host != "") "https://${cfg.phone.host}";
+    } // (if cfg.phone.acme.credentialsFile != "" then {
+      # With a name and certificate of its own, ws serves HTTPS itself.
+      listen = ":443";
+      cert = "/var/lib/acme/${cfg.phone.host}/fullchain.pem";
+      key = "/var/lib/acme/${cfg.phone.host}/key.pem";
+    } else {
+      # On this machine only, for Tailscale to publish.
+      listen = "127.0.0.1:8787";
+    });
   };
 
   claudeDSH = pkgs.writeShellApplication {
@@ -74,6 +91,54 @@ in {
         the next round by itself. `ws watch-prs off <workspace>` stops it for
         one workspace.
       '';
+    };
+
+    phone = {
+      enable = mkEnableOption ''
+        the `ws` list as web pages for a phone, with its notifications sent
+        there through an ntfy server on this machine. Both are published to
+        your own devices only, by Tailscale (modules/networking/ws-phone.nix)
+      '';
+      host = mkOption {
+        type = types.str;
+        default = "";
+        example = "peach.tail1234.ts.net";
+        description = ''
+          The name the phone reaches this machine by: its name on your
+          tailnet (`tailscale status --self`), or a name of your own whose
+          DNS record points at its tailnet address (then set `acme` too).
+          Until it is set, notifications carry no link to the page and the
+          ntfy server has no address for the phone to use.
+        '';
+      };
+      acme = {
+        email = mkOption {
+          type = types.str;
+          default = "";
+          description = "Contact address for Let's Encrypt, for a `host` of your own.";
+        };
+        credentialsFile = mkOption {
+          type = types.str;
+          default = "";
+          example = "/persist/etc/joshvanl/dns/cloudflare.env";
+          description = ''
+            For a `host` of your own: a file setting CLOUDFLARE_DNS_API_TOKEN,
+            a Cloudflare token that may edit the DNS of the name's zone. With
+            it, this machine gets the name's certificate from Let's Encrypt
+            (proving the name through DNS, since the machine is not reachable
+            from outside) and serves the pages itself. Empty for a tailnet
+            name, which Tailscale serves and certifies.
+          '';
+        };
+      };
+      idleMinutes = mkOption {
+        type = types.int;
+        default = 2;
+        description = ''
+          Minutes without keyboard or mouse input before notifications other
+          than the urgent ones go to the phone as well. 0 for always.
+        '';
+      };
     };
 
     ownerTokens = mkOption {

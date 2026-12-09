@@ -31,6 +31,16 @@
       enable = true;
       agents.enable = true;
     };
+    # The ws list and its notifications on the phone, over Tailscale.
+    shell.cdgo.phone = {
+      enable = true;
+      # Points at this machine's tailnet address, so it only answers there.
+      host = "ws.joshvanl.dev";
+      acme = {
+        email = "me@joshvanl.dev";
+        credentialsFile = "/persist/etc/joshvanl/dns/cloudflare.env";
+      };
+    };
     networking = {
       interfaces = [ "enp0s5" ];
       tailscale.vpn.enable = false;

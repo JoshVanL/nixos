@@ -11,6 +11,7 @@
 , libnotify
 , makeWrapper
 , tmux
+, xprintidle
 , xprop
 }:
 
@@ -29,7 +30,7 @@
     installShellCompletion --cmd ws --zsh <($out/bin/ws completion zsh)
     install -Dm444 -t $out/share/ws tmux.conf control.md control-settings.json
     wrapProgram $out/bin/ws \
-      --prefix PATH : ${lib.makeBinPath [ bubblewrap curl gh gh-dash git libnotify tmux xdg-utils xprop ]} \
+      --prefix PATH : ${lib.makeBinPath [ bubblewrap curl gh gh-dash git libnotify tmux xdg-utils xprintidle xprop ]} \
       --set WS_TMUX_CONF $out/share/ws/tmux.conf \
       --set WS_CONTROL_PROMPT $out/share/ws/control.md \
       --set WS_CONTROL_SETTINGS $out/share/ws/control-settings.json
