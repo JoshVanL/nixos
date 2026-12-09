@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -214,6 +215,13 @@ func token(credsPath string) (string, time.Time) {
 	return c.ClaudeAiOauth.AccessToken, time.UnixMilli(c.ClaudeAiOauth.ExpiresAt)
 }
 
+// tooSoon is Anthropic refusing a usage read until a given time.
+type tooSoon struct{ until time.Time }
+
+func (e tooSoon) Error() string {
+	return "Anthropic limits how often usage can be read; next try at " + e.until.Local().Format("15:04")
+}
+
 // fetchUsage asks Anthropic for an account's usage, as /usage shows it.
 func fetchUsage(tok string) (*usage, error) {
 	req, _ := http.NewRequest("GET", "https://api.anthropic.com/api/oauth/usage", nil)
@@ -225,6 +233,11 @@ func fetchUsage(tok string) (*usage, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// Asked too often, Anthropic says how long to stay away, and
+		// asking again before then starts that wait over.
+		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+			return nil, tooSoon{time.Now().Add(time.Duration(secs) * time.Second)}
+		}
 		return nil, fmt.Errorf("usage: %s", resp.Status)
 	}
 	var body struct {
@@ -277,6 +290,34 @@ func (a accounts) store(name string, u *usage) {
 	_ = os.WriteFile(a.usagePath(name), b, 0o600)
 }
 
+// usageBackoff is how long nothing asks for an account's usage again after
+// asking failed.
+const usageBackoff = 5 * time.Minute
+
+// failure is why the last read of an account's usage failed, when, and
+// until when Anthropic asked not to be asked again (zero if it did not);
+// why is "" when the last read worked.
+func (a accounts) failure(name string) (why string, at, until time.Time) {
+	path := a.usagePath(name) + ".failed"
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", time.Time{}, time.Time{}
+	}
+	b, _ := os.ReadFile(path)
+	why, rest, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	if secs, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64); err == nil {
+		until = time.Unix(secs, 0)
+	}
+	return why, fi.ModTime(), until
+}
+
+// stale reports whether a reading of the live account is too old to show as
+// what it uses now: the live account is being used, so an old figure, or a
+// window that has since reset, says nothing.
+func (acc account) stale(now time.Time) bool {
+	return acc.Live && acc.Usage != nil && !acc.Usage.Fetched.IsZero() && now.Sub(acc.Usage.Fetched) > time.Hour
+}
+
 // list returns every account with its usage, fetched when the cached reading
 // is older than maxAge and the account's access token is still valid.
 func (a accounts) list(maxAge time.Duration) []account {
@@ -286,17 +327,30 @@ func (a accounts) list(maxAge time.Duration) []account {
 		acc := account{Name: name, Email: email, Live: live, Usage: a.cached(name)}
 		if acc.Usage == nil || time.Since(acc.Usage.Fetched) > maxAge {
 			tok, exp := token(creds)
+			failed, at, until := a.failure(name)
 			switch {
 			case tok == "":
 				acc.Unsure = "no login saved"
 			case !live && time.Now().After(exp):
 				acc.Unsure = "login not used for a while; reading from when it was last live"
+			// Anthropic limits how often usage may be asked for, and every
+			// list, watcher and refresh asks: after a failure all of them
+			// wait, or the asking itself keeps the limit hit.
+			case failed != "" && (time.Now().Before(until) || time.Since(at) < min(maxAge, usageBackoff)):
+				acc.Unsure = failed
 			default:
 				if u, err := fetchUsage(tok); err == nil {
 					acc.Usage = u
 					a.store(name, u)
+					_ = os.Remove(a.usagePath(name) + ".failed")
 				} else {
-					acc.Unsure = err.Error()
+					acc.Unsure = "could not read the usage (" + err.Error() + ")"
+					rec := acc.Unsure
+					if ts, ok := err.(tooSoon); ok { // second line: not before
+						rec += "\n" + strconv.FormatInt(ts.until.Unix(), 10)
+					}
+					_ = os.MkdirAll(filepath.Dir(a.usagePath(name)), 0o700)
+					_ = os.WriteFile(a.usagePath(name)+".failed", []byte(rec), 0o600)
 				}
 			}
 		}
@@ -475,6 +529,9 @@ func accountLine(accs []account, s screen) string {
 		if name == "" {
 			name = acc.Email + " (unsaved)"
 		}
+		if acc.stale(time.Now()) {
+			return s.paint(yellow, fmt.Sprintf("Account %s: usage not read since %s: %s", name, agoText(time.Since(acc.Usage.Fetched)), acc.Unsure))
+		}
 		line := "Account " + name + ": " + strings.Join(parts, " · ")
 		if top, ok := acc.Usage.highest(); ok && top.Percent >= 75 {
 			if alt, l, ok := alternative(accs, top.Label); ok {
@@ -533,7 +590,9 @@ func printAccounts(out io.Writer, accs []account, s screen, now time.Time) {
 				cell = "unknown"
 			}
 			if l, ok := acc.Usage.get(label); ok {
-				if now.After(l.Resets) {
+				if acc.stale(now) {
+					cell = "unknown"
+				} else if now.After(l.Resets) {
 					// A saved reading whose window has since ended.
 					cell = "0% (has reset)"
 				} else {

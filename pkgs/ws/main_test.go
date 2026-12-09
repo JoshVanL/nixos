@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2654,5 +2655,46 @@ func TestRecents(t *testing.T) {
 	out := strings.Join(lines, "\n")
 	if !strings.Contains(out, "you opened it") || !regexp.MustCompile(`● opened .* 10m`).MatchString(out) || len(rowOf) != len(lines) {
 		t.Errorf("layout:\n%s", out)
+	}
+}
+
+// After a failed read of an account's usage nothing asks again for a while,
+// and an old reading of the live account is shown as unknown, not as 0%.
+func TestUsageBackoffAndStale(t *testing.T) {
+	home := t.TempDir()
+	a := accounts{home: home}
+	if err := os.MkdirAll(filepath.Join(a.dir(), "work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if why, _, _ := a.failure("work"); why != "" {
+		t.Fatalf("a failure recorded before any: %q", why)
+	}
+	if err := os.WriteFile(a.usagePath("work")+".failed", []byte("could not read the usage (usage: 429 Too Many Requests)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why, at, until := a.failure("work"); !strings.Contains(why, "429") || time.Since(at) > time.Minute || !until.IsZero() {
+		t.Fatalf("failure: %q %v %v", why, at, until)
+	}
+	// Told when to come back: kept, on its own line.
+	back := time.Now().Add(28 * time.Minute)
+	if err := os.WriteFile(a.usagePath("work")+".failed", []byte("could not read\n"+strconv.FormatInt(back.Unix(), 10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why, _, until := a.failure("work"); why != "could not read" || until.Unix() != back.Unix() {
+		t.Fatalf("failure with a time: %q %v", why, until)
+	}
+	now := time.Now()
+	old := &usage{Fetched: now.Add(-72 * time.Hour), Limits: []limit{{"week", 21, now.Add(-48 * time.Hour)}}}
+	live := account{Name: "work", Live: true, Usage: old, Unsure: "could not read the usage (usage: 429 Too Many Requests)"}
+	if !live.stale(now) || (account{Name: "x", Usage: old}).stale(now) {
+		t.Fatal("stale: only an old reading of the live account")
+	}
+	lines, _ := screen{now: now, view: "accounts", accounts: []account{live}}.layout(accountRowsOf([]account{live}), nil)
+	out := strings.Join(lines, "\n")
+	if !strings.Contains(out, "unknown") || strings.Contains(out, "has reset") || !strings.Contains(out, "429") {
+		t.Errorf("accounts view:\n%s", out)
+	}
+	if line := accountLine([]account{live}, screen{}); !strings.Contains(line, "usage not read since") {
+		t.Errorf("top line: %q", line)
 	}
 }

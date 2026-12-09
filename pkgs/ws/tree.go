@@ -465,7 +465,7 @@ func (s screen) accountRows(rs []row, footer []string) (lines []string, rowOf []
 		}
 		// The account is as full as its fullest limit that still applies.
 		top := 0.0
-		if a.Usage != nil {
+		if a.Usage != nil && !a.stale(s.now) {
 			for _, l := range a.Usage.Limits {
 				if !s.now.After(l.Resets) {
 					top = max(top, l.Percent)
@@ -495,6 +495,10 @@ func (s screen) accountRows(rs []row, footer []string) (lines []string, rowOf []
 		if a.Usage != nil {
 			for _, l := range a.Usage.Limits {
 				pct, when := l.Percent, "resets "+resetTime(l.Resets, s.now)
+				if a.stale(s.now) { // in use, and not read for too long to say
+					put(i, "    "+pad(l.Label, labelW)+"  "+s.paint(dim, strings.Repeat("?", cells)+"  unknown"))
+					continue
+				}
 				if s.now.After(l.Resets) { // a saved reading whose window has ended
 					pct, when = 0, "has reset"
 				}
