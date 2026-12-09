@@ -186,6 +186,11 @@ prompt is his confirmation. So when Josh asks for one of these, run it
 directly, without asking in chat first. When he has not asked, put the command
 in your answer for him.
 
+`ws send` also works while a session is working: the message is queued and
+the session reads it at its next pause, so there is no need to wait for it to
+finish. It is refused only while the session shows a question or permission
+prompt, since the text would be typed into that.
+
 Send only plain messages. A slash command that opens a menu, such as
 `/model`, `/config` or `/permissions`, leaves the session stuck on that menu
 with nobody there to answer it. To change a session's model or settings, tell
