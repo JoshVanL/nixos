@@ -196,6 +196,8 @@ func (s screen) layout(rs []row, footer []string) (lines []string, rowOf []int) 
 		return s.accountRows(rs, footer)
 	case s.view == "recents":
 		return s.recentRows(rs, footer)
+	case s.view == "reminders":
+		return s.reminderList(rs, footer)
 	}
 	if !s.wide {
 		return s.compact(rs, footer)

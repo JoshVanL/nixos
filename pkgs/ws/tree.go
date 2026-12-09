@@ -660,3 +660,67 @@ func (s screen) recentRows(rs []row, footer []string) (lines []string, rowOf []i
 	}
 	return lines, rowOf
 }
+
+// reminderRows is every reminder, due or not, the one due first at the top.
+func reminderRows(rs []row) []row {
+	var out []row
+	for _, r := range rs {
+		if r.Kind == "reminder" {
+			out = append(out, r)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b row) int { return a.Since.Compare(b.Since) })
+	return out
+}
+
+// reminderList lists the rows of reminderRows: each with its text, and how
+// long it has been due or how long until it is.
+func (s screen) reminderList(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	due := 0
+	for _, r := range rs {
+		if !r.Since.After(s.now) {
+			due++
+		}
+	}
+	put(-1, fmt.Sprintf("%d reminders, %d due", len(rs), due))
+	put(-1, "")
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "No reminders. Add one with: ws remind <when> <what>, e.g. ws remind 3d renew the certificate"))
+	}
+	nameW, tagW, ageW := 0, 0, 0
+	tags := make([][]seg, len(rs))
+	for i, r := range rs {
+		when := "due"
+		if r.Since.After(s.now) {
+			when = r.Since.Local().Format("Mon 02/01 15:04")
+		}
+		colour := red
+		if r.Level != act {
+			colour = dim
+		}
+		tags[i] = []seg{{when, colour}, {r.Move, ""}}
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
+		ageW = max(ageW, len(ago(s.now.Sub(r.since()))), 6)
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	for i, r := range rs {
+		put(i, s.rowLine(i, r, r.Name(), tags[i], "", nameW, tagW, ageW))
+	}
+	if len(footer) > 0 {
+		put(-1, "")
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}

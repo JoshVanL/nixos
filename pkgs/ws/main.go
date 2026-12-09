@@ -153,6 +153,9 @@ once.`,
 				st, _ := loadState(statePath)
 				rs, s.recent = recentRows(rs, st.Opened)
 			}
+			if s.view == "reminders" {
+				rs = reminderRows(rs)
+			}
 			if s.view == "" {
 				s.projects = projectTable(s.views, s)
 			}

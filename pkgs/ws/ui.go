@@ -331,6 +331,9 @@ func (m *ui) render() {
 		st, _ := loadState(m.w.statePath)
 		m.shown, recent = recentRows(m.shown, st.Opened)
 	}
+	if m.view == "reminders" {
+		m.shown = reminderRows(m.shown)
+	}
 	listW, listH, _, _ := m.split()
 	s := screen{recent: recent, now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1, accounts: accs}
 	if m.view == "accounts" {
@@ -345,7 +348,7 @@ func (m *ui) render() {
 	}
 	listed := func(r row) bool {
 		switch m.view {
-		case "projects", "accounts", "recents":
+		case "projects", "accounts", "recents", "reminders":
 			return true
 		case "inbox":
 			return (r.Parent == "" || !leads[r.Parent]) && needsUser(r.Level)
@@ -582,7 +585,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		m.noPreview = !m.noPreview
 	case "a":
 		m.all = !m.all
-	case "tab", "shift+tab", "1", "2", "3", "4", "5", "6":
+	case "tab", "shift+tab", "1", "2", "3", "4", "5", "6", "7":
 		at := max(0, slices.IndexFunc(uiViews, func(v [2]string) bool { return v[0] == m.view }))
 		switch k {
 		case "tab":
@@ -714,9 +717,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 }
 
 // uiViews are the lists tab cycles through, as screen.view and its title.
-var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}, {"accounts", "Accounts"}, {"recents", "Recents"}}
+var uiViews = [][2]string{{"inbox", "Inbox"}, {"", "Urgency"}, {"tree", "Grouped"}, {"projects", "Projects"}, {"accounts", "Accounts"}, {"recents", "Recents"}, {"reminders", "Reminders"}}
 
-const uiKeys = "tab, 1-6 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab, 1-7 view   space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -741,13 +744,14 @@ const uiHelp = `
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
   s              only workspaces and sessions that need you, no GitHub rows
-  tab, 1-6       the view, which ws remembers: Inbox (a to-do list in order,
+  tab, 1-7       the view, which ws remembers: Inbox (a to-do list in order,
                  with why each waits on you), Urgency, Grouped (by project),
                  Projects (a row per project, where d marks one done) and
                  Accounts (each Claude account's usage; enter twice switches
-                 every session to it, r reads the usage again) and Recents
+                 every session to it, r reads the usage again), Recents
                  (everything, newest first: what last changed or you last
-                 opened)
+                 opened) and Reminders (every reminder, the next due first;
+                 d when done, z for an hour later; ws remind adds one)
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now

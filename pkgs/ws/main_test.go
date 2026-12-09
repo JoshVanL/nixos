@@ -1879,6 +1879,41 @@ func TestProjectsViewAndDone(t *testing.T) {
 	}
 }
 
+// The reminders tab lists every reminder, due or not, the next due first,
+// with when each is due.
+func TestRemindersView(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "reminder", Reminder: "later", State: "reminder", Level: quiet, Move: "renew the cert", Since: now.Add(48 * time.Hour)},
+		{Kind: "session", SessionID: "s", State: "idle", Level: turn, Workspace: "w", Since: now},
+		{Kind: "reminder", Reminder: "due-now", State: "reminder", Level: act, Move: "delete the old folder", Since: now.Add(-time.Hour)},
+	}
+	got := reminderRows(rs)
+	if len(got) != 2 || got[0].Reminder != "due-now" || got[1].Reminder != "later" {
+		t.Fatalf("reminder rows: %+v", got)
+	}
+	lines, rowOf := screen{now: now, view: "reminders"}.layout(got, nil)
+	out := strings.Join(lines, "\n")
+	at := 0
+	for _, w := range []string{"2 reminders, 1 due", "● due-now", "due · delete the old folder", "● later", now.Add(48*time.Hour).Local().Format("Mon 02/01 15:04") + " · renew the cert", "in 2d"} {
+		i := strings.Index(out[at:], w)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", w, out)
+		}
+		at += i + len(w)
+	}
+	if n := len(slices.DeleteFunc(slices.Clone(rowOf), func(i int) bool { return i < 0 })); n != 2 {
+		t.Errorf("%d selectable rows, want 2", n)
+	}
+	if lines, _ := (screen{now: now, view: "reminders"}).layout(nil, nil); !strings.Contains(strings.Join(lines, "\n"), "ws remind <when> <what>") {
+		t.Errorf("no hint when empty:\n%s", strings.Join(lines, "\n"))
+	}
+	// d and z act on a reminder as in the other tabs.
+	if a := keyAction("d", got[0]); !slices.Equal(a.quiet, []string{"done", "due-now"}) {
+		t.Errorf("d: %+v", a)
+	}
+}
+
 // Tab goes round the views and back, and number keys jump to one.
 func TestUIViewKeys(t *testing.T) {
 	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: time.Now(), loaded: true}
@@ -2273,13 +2308,16 @@ func TestUIAccountSwitch(t *testing.T) {
 	if cmd := press("d"); cmd != nil || !strings.Contains(m.note, "an account") {
 		t.Fatalf("d on an account: cmd %v, note %q", cmd != nil, m.note)
 	}
-	// 5 jumps here, and tab goes round all five views.
+	// 5 jumps here, and tab goes round all the views.
 	m.view = ""
 	press("5")
 	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
 		t.Fatalf("5: view %q, saved %q", m.view, st.View)
 	}
-	press("6")
+	press("7")
+	if m.view != "reminders" {
+		t.Fatalf("7: view %q", m.view)
+	}
 	press("tab")
 	if m.view != "inbox" {
 		t.Fatalf("tab after the last view: %q", m.view)
@@ -2840,6 +2878,22 @@ func TestTrimPending(t *testing.T) {
 	short := trimPending(evs[:3], now)
 	if len(short) != 1 || short[0].What != "it merged" {
 		t.Errorf("old and overtaken events kept: %+v", short)
+	}
+}
+
+// curl -i's output is split into status, headers and body, over HTTP/2 and
+// HTTP/1.1.
+func TestParseHTTP(t *testing.T) {
+	status, h, body, err := parseHTTP([]byte("HTTP/2 429 \r\nretry-after: 1708\r\ncontent-type: application/json\r\n\r\n{\"error\":1}"))
+	if err != nil || status != 429 || h.Get("Retry-After") != "1708" || string(body) != `{"error":1}` {
+		t.Errorf("http/2: %d %v %q %v", status, h, body, err)
+	}
+	status, _, body, err = parseHTTP([]byte("HTTP/1.1 200 OK\r\nX: y\r\n\r\n{}"))
+	if err != nil || status != 200 || string(body) != "{}" {
+		t.Errorf("http/1.1: %d %q %v", status, body, err)
+	}
+	if _, _, _, err := parseHTTP([]byte("curl: (6) Could not resolve host")); err == nil {
+		t.Error("accepted something that is not a response")
 	}
 }
 

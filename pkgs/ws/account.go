@@ -52,21 +52,17 @@ func tokenOwner(tok string) (string, error) {
 	if email := cache[key]; email != "" {
 		return email, nil
 	}
-	req, _ := http.NewRequest("GET", "https://api.anthropic.com/api/oauth/profile", nil)
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	status, _, raw, err := anthropicGet("/api/oauth/profile", tok)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
 	var body struct {
 		Account struct {
 			Email string `json:"email"`
 		} `json:"account"`
 	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&body) != nil || body.Account.Email == "" {
-		return "", fmt.Errorf("profile: %s", resp.Status)
+	if status != http.StatusOK || json.Unmarshal(raw, &body) != nil || body.Account.Email == "" {
+		return "", fmt.Errorf("profile: %d %s", status, http.StatusText(status))
 	}
 	b, _ := json.Marshal(map[string]string{key: body.Account.Email}) // only the latest
 	_ = os.MkdirAll(runDir(), 0o700)
@@ -222,23 +218,75 @@ func (e tooSoon) Error() string {
 	return "Anthropic limits how often usage can be read; next try at " + e.until.Local().Format("15:04")
 }
 
+// anthropicGet fetches one of Anthropic's account endpoints (path, such as
+// /api/oauth/usage) with a login's access token. It goes through curl when
+// there is one: Anthropic has refused Go's own HTTP client with "429 Too
+// Many Requests" for hours on end, after ws once asked too often, while it
+// answered the same token from curl at once.
+func anthropicGet(path, tok string) (status int, header http.Header, body []byte, err error) {
+	url := "https://api.anthropic.com" + path
+	curl, lerr := exec.LookPath("curl")
+	if lerr != nil {
+		req, _ := http.NewRequest("GET", url, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, resp.Header, b, err
+	}
+	// The token goes on stdin, not on the command line, which anyone on
+	// the machine can read in /proc.
+	cmd := exec.Command(curl, "-s", "-i", "-m", "15", "-H", "@-", url)
+	cmd.Stdin = strings.NewReader("Authorization: Bearer " + tok + "\nanthropic-beta: oauth-2025-04-20\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("curl %s: %w", path, err)
+	}
+	return parseHTTP(out)
+}
+
+// parseHTTP splits curl -i's output into the status, the headers and the
+// body.
+func parseHTTP(out []byte) (int, http.Header, []byte, error) {
+	head, body, ok := strings.Cut(string(out), "\r\n\r\n")
+	if !ok {
+		head, body, ok = strings.Cut(string(out), "\n\n")
+	}
+	lines := strings.Split(strings.ReplaceAll(head, "\r\n", "\n"), "\n")
+	f := strings.Fields(lines[0])
+	if !ok || len(f) < 2 || !strings.HasPrefix(f[0], "HTTP/") {
+		return 0, nil, nil, fmt.Errorf("not an HTTP response: %.80q", out)
+	}
+	status, err := strconv.Atoi(f[1])
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("not an HTTP status: %q", lines[0])
+	}
+	h := http.Header{}
+	for _, l := range lines[1:] {
+		if k, v, ok := strings.Cut(l, ":"); ok {
+			h.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+	return status, h, []byte(body), nil
+}
+
 // fetchUsage asks Anthropic for an account's usage, as /usage shows it.
 func fetchUsage(tok string) (*usage, error) {
-	req, _ := http.NewRequest("GET", "https://api.anthropic.com/api/oauth/usage", nil)
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	status, header, raw, err := anthropicGet("/api/oauth/usage", tok)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if status != http.StatusOK {
 		// Asked too often, Anthropic says how long to stay away, and
 		// asking again before then starts that wait over.
-		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+		if secs, err := strconv.Atoi(header.Get("Retry-After")); err == nil && secs > 0 {
 			return nil, tooSoon{time.Now().Add(time.Duration(secs) * time.Second)}
 		}
-		return nil, fmt.Errorf("usage: %s", resp.Status)
+		return nil, fmt.Errorf("usage: %d %s", status, http.StatusText(status))
 	}
 	var body struct {
 		Limits []struct {
@@ -252,7 +300,7 @@ func fetchUsage(tok string) (*usage, error) {
 			} `json:"scope"`
 		} `json:"limits"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, err
 	}
 	u := &usage{Fetched: time.Now()}
