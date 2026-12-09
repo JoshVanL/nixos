@@ -1149,7 +1149,9 @@ func TestReviewsAndResume(t *testing.T) {
 		t.Errorf("counts = %v: a review and its session are one thing to do", c)
 	}
 
-	// The list of running sandboxes survives everything stopping.
+	// The list of running sandboxes survives everything stopping. With no
+	// settings of this machine's: its backup's age is not what is tested.
+	t.Setenv("WS_CONFIG", filepath.Join(home, "no-config.json"))
 	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
 	hs := []holder{{Name: "dapr-pr-1", Dir: filepath.Join(root, "dapr-pr-1")}, {Name: "control", Dir: "/c"}}
 	noteRunning(statePath, hs, []row{{Sandbox: "dapr-pr-1", SessionID: "s1"}})

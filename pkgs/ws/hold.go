@@ -402,11 +402,14 @@ func attach(h holder) error {
 	// And the dev window: it changes the machine itself, not a workspace.
 	if h.Name == devName {
 		for opt, v := range map[string]string{
-			"status-style":       "bg=colour67,fg=colour232",
-			"status-left":        " #[bold]DEV#[nobold]  ws and this machine's configuration: Claude in its sandbox, your shell beside it",
-			"status-left-length": "90",
-			"status-right":       "F9 other pane  F7 copy  F8 paste | ws dev | Ctrl+\\ leaves it running ",
-			"set-titles-string":  "ws: DEV",
+			"status-style": "bg=colour67,fg=colour232",
+			// The line between the panes, in the bar's blue where it
+			// borders the pane in use, not tmux's green.
+			"pane-active-border-style": "fg=colour67",
+			"status-left":              " #[bold]DEV#[nobold]  ws and this machine's configuration: Claude in its sandbox, your shell beside it",
+			"status-left-length":       "90",
+			"status-right":             "F9 other pane  F7 copy  F8 paste | ws dev | Ctrl+\\ leaves it running ",
+			"set-titles-string":        "ws: DEV",
 		} {
 			_ = tmux("set-option", "-t", "="+devName+":", opt, v).Run()
 		}
