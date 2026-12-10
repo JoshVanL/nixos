@@ -150,6 +150,11 @@ type screen struct {
 	// The scoreboard (progress.go): a line above every list, and the whole
 	// of view "progress". nil for none.
 	progress *tallies
+	// Where the workspaces are, for the Inbox to see what one holds for
+	// the user (tree.go); "" for not looking.
+	root string
+	// The phone's pages: its Inbox lists apart what cannot be done from it.
+	phone bool
 
 	selected bool // the interactive list: the row at sel is highlighted
 	sel      int
@@ -411,6 +416,7 @@ type jsonRow struct {
 	Status   string `json:"status,omitempty"`      // working, asking, blocked, review, waiting, done, stalled
 	Declared string `json:"declared,omitempty"`    // the state the session declared
 	Line     string `json:"status_line,omitempty"` // its line: what and why
+	Do       string `json:"do,omitempty"`          // for a row that needs the user, their step: post, merge, ci, push, decide, fix, review, read or look
 	NextStep string `json:"next_step,omitempty"`   // the user's next step, in its words
 	On       string `json:"waiting_on,omitempty"`  // ci, author, reviewer or other
 	SaidAt   string `json:"declared_at,omitempty"`
@@ -428,6 +434,9 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
 			Status: r.Eff, Declared: r.Declared, Line: r.Line, NextStep: r.NextStep, On: r.On, Note: r.Note,
 			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
+		}
+		if needsUser(r.Level) && r.Kind != "reminder" {
+			j.Do = stepOf(r, kidsOf(rs, r), "")
 		}
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)

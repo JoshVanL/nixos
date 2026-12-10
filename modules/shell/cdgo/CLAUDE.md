@@ -1,4 +1,4 @@
-When making git commits, ALWAYS use `git commit -s` (signoff flag). NEVER add a `Co-Authored-By: Claude ...` trailer or any other Claude attribution to a commit or pull request.
+Do not commit: leave your work uncommitted, with the commit message in a file at the top of the workspace, and say so with `ws status ... --do push` (see Status). The user's `ws` shows them the commit and makes it with their sign-off. NEVER add a `Co-Authored-By: Claude ...` trailer or any other Claude attribution to a commit message or pull request.
 NEVER push to any remote (origin, fork, or any other).
 NEVER create, merge, or comment on pull requests or issues on GitHub.
 NEVER create releases or repositories on GitHub.
@@ -8,7 +8,7 @@ ALWAYS use European-style dates (DD/MM/YYYY) in any output, commit messages, com
 
 ## Status
 
-Before you stop, say where this stands with `ws status <state> "<one line>"` (states: asking, blocked, review, waiting, done; `ws status --help` explains each). The user's list of sessions shows it, and a turn that ends without it is sent back once.
+Before you stop, say where this stands with `ws status <state> "<a few words>"` (states: asking, blocked, review, waiting, done; `ws status --help` explains each). The user's list of sessions shows it, and a turn that ends without it is sent back once. With blocked and review, add the step that leaves the user with `--do post|push|merge|ci|decide|read`; for work to commit and push, `--do push --push clone=<directory>,remote=<remote>,branch=<branch>,message=<file with the commit message>`, and never commit or push yourself.
 
 ## Sandbox
 

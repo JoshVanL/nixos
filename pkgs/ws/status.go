@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -25,6 +26,11 @@ type declared struct {
 	On    string `json:"on,omitempty"`   // for waiting: ci, author, reviewer or other
 	PR    string `json:"pr,omitempty"`   // the pull request it is about
 	At    int64  `json:"at,omitempty"`   // when it was said, Unix milliseconds
+	// The user's step as one of statusActions, for the Inbox to list and
+	// to carry out (tree.go, gitpush.go); Push is what to commit and push
+	// when that is the step.
+	Do   string     `json:"do,omitempty"`
+	Push []pushSpec `json:"push,omitempty"`
 
 	// For the hooks: when the session's latest turn started (at its prompt,
 	// or for a turn nothing prompted, when the one before ended), when a
@@ -47,6 +53,18 @@ var statusStates = [][2]string{
 	{"done", "the task is complete and nothing is left"},
 }
 
+// statusActions are the steps a session may name as the user's, with what
+// each means. The Inbox lists them in this order: what other people wait on
+// first. "look" is ws's own, for when nothing says.
+var statusActions = [][2]string{
+	{"post", "a review or replies you staged are ready for the user to post (ws post)"},
+	{"merge", "a pull request is ready for the user to merge or approve on GitHub"},
+	{"ci", "the user must act on CI on GitHub: approve its workflow runs, or run a job again"},
+	{"push", "work is ready for the user to commit and push; say which with --push"},
+	{"decide", "the user must decide or answer something before you can go on"},
+	{"read", "there is something for the user to read first; name the file in --next"},
+}
+
 func statusPath(dir string) string { return filepath.Join(dir, ".ws", "status.json") }
 
 // loadDeclared reads a workspace's status; ok is false when it has none.
@@ -55,6 +73,15 @@ func loadDeclared(dir string) (declared, bool) {
 	b, err := os.ReadFile(statusPath(dir))
 	if err != nil || json.Unmarshal(b, &d) != nil {
 		return declared{}, false
+	}
+	// The file is the session's to write: a step ws does not know is no
+	// step, and a push that does not read as one is none.
+	if !knownAction(d.Do) {
+		d.Do, d.Push = "", nil
+	}
+	d.Push = slices.DeleteFunc(d.Push, func(p pushSpec) bool { return p.validate() != nil })
+	if d.Do != "push" {
+		d.Push = nil
 	}
 	return d, true
 }
@@ -113,7 +140,56 @@ func setStatus(dir, state, line, next, on, pr string, now time.Time) error {
 	}
 	d, _ := loadDeclared(dir)
 	d.State, d.Line, d.Next, d.On, d.PR, d.At = state, line, strings.TrimSpace(next), on, pr, now.UnixMilli()
+	d.Do, d.Push = "", nil // of the status before; setAction gives this one's
 	d.SaidTurn = d.TurnAt
+	return d.save(dir)
+}
+
+// knownAction reports whether a step is one a session may name.
+func knownAction(do string) bool {
+	return slices.ContainsFunc(statusActions, func(a [2]string) bool { return a[0] == do })
+}
+
+// checkAction reads the user's step as a session gave it: which of
+// statusActions it is, and what to commit and push when it is that.
+// Nothing is written.
+func checkAction(do string, pushes []string) (string, []pushSpec, error) {
+	var specs []pushSpec
+	for _, p := range pushes {
+		spec, err := parsePush(p)
+		if err != nil {
+			return "", nil, err
+		}
+		specs = append(specs, spec)
+	}
+	if do == "" && len(specs) > 0 {
+		do = "push"
+	}
+	switch {
+	case do == "":
+		return "", nil, nil
+	case !knownAction(do):
+		var list []string
+		for _, a := range statusActions {
+			list = append(list, fmt.Sprintf("  %-7s %s", a[0], a[1]))
+		}
+		return "", nil, fmt.Errorf("unknown --do %q; the steps are:\n%s", do, strings.Join(list, "\n"))
+	case do == "push" && len(specs) == 0:
+		return "", nil, fmt.Errorf(`--do push needs what to push: --push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file with the commit message>]`)
+	case do != "push" && len(specs) > 0:
+		return "", nil, fmt.Errorf("--push goes with --do push, not --do %s", do)
+	}
+	return do, specs, nil
+}
+
+// setAction records the user's step for the status just set.
+func setAction(dir, do string, pushes []string) error {
+	do, specs, err := checkAction(do, pushes)
+	if err != nil || do == "" {
+		return err
+	}
+	d, _ := loadDeclared(dir)
+	d.Do, d.Push = do, specs
 	return d.save(dir)
 }
 
@@ -152,6 +228,22 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 			d.State, d.Line, d.Next, d.On, d.At = "working", "waiting on its own background task", "", "", now.UnixMilli()
 			d.SaidTurn = d.TurnAt
 		}
+		// It said where it stands, but not which step that leaves the
+		// user: the Inbox would have to guess. Asked for once.
+		if d.current() && (d.State == "blocked" || d.State == "review") && d.Do == "" && !input.StopHookActive && d.SentBack < d.TurnAt {
+			d.SentBack = now.UnixMilli()
+			if d.save(dir) != nil {
+				return "", false
+			}
+			var list []string
+			for _, a := range statusActions {
+				list = append(list, fmt.Sprintf("  %-7s %s", a[0], a[1]))
+			}
+			return "Say which step this leaves the user, so their list can show it and carry it out. Run your ws status again with --do and one of:\n" +
+				strings.Join(list, "\n") + "\n" +
+				"For push, name what to push and never commit or push yourself: --push clone=<directory>,remote=<remote>,branch=<branch>,message=<file at the top of the workspace holding the commit message>\n" +
+				"Then stop, without repeating your answer.", true
+		}
 		// Said where it stands this turn, or already sent back for it once
 		// (as Claude Code reports, or as recorded here): let it stop.
 		if d.current() || input.StopHookActive || d.SentBack >= d.TurnAt {
@@ -169,7 +261,7 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 		}
 		return "Before you stop, say where this stands, so the user's list is right. Run one of:\n" +
 			strings.Join(list, "\n") + "\n" +
-			`as: ws status <state> "<one line: what and why>" [--next "<the user's exact next step>"] [--on ci|author|reviewer|other] [--pr owner/repo#n]` + "\n" +
+			`as: ws status <state> "<one line: what and why>" [--do post|merge|ci|push|decide|read] [--next "<the user's exact next step>"] [--on ci|author|reviewer|other] [--pr owner/repo#n]` + "\n" +
 			"Then stop, without repeating your answer.", true
 	}
 	return "", false

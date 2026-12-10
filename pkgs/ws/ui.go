@@ -144,7 +144,8 @@ func (m ui) ws(args ...string) tea.Cmd {
 	// What prints and exits would vanish with the list drawn back over it:
 	// a page stays until Enter, and so does any command's error.
 	script := `"$0" "$@" || { printf '\n[that failed; Enter to go back to ws] '; read -r _; }`
-	if args[0] == "project" || args[0] == "view" || args[0] == "diff" || args[0] == "post" {
+	// `do` among them: what it posts or pushes prints its outcome.
+	if args[0] == "project" || args[0] == "view" || args[0] == "diff" || args[0] == "post" || args[0] == "push" || args[0] == "do" {
 		script = `"$0" "$@"; printf '\n[Enter to go back to ws] '; read -r _`
 	}
 	cmd := exec.Command("sh", append([]string{"-c", script, self}, args...)...)
@@ -338,7 +339,7 @@ func (m *ui) render() {
 		m.shown = slices.DeleteFunc(slices.Clone(m.shown), func(r row) bool { return r.Sandbox != devName })
 	}
 	listW, listH, _, _ := m.split()
-	s := screen{recent: recent, now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1, accounts: accs}
+	s := screen{recent: recent, now: m.now, colour: true, width: listW, all: m.all, account: short(m.acct, max(listW, 20)), selected: true, sel: -1, accounts: accs, root: m.w.root}
 	if m.view == "accounts" {
 		s.account = "" // the whole view is the accounts
 	}
@@ -694,6 +695,12 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			r.ReviewOf = wavePR(m.views, r.Project)
 		}
 		a := keyAction(k, r)
+		// In the Inbox, Enter does the row's step (ws do), not only opens it.
+		if k == "enter" && m.view == "inbox" {
+			if run := doCommand(stepOf(r, kidsOf(m.rs, r), m.w.root), r, kidsOf(m.rs, r)); run != nil {
+				a = action{run: []string{"do", rowKey(r)}}
+			}
+		}
 		switch {
 		case a.run != nil:
 			cmd = m.ws(a.run...)
@@ -729,9 +736,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 }
 
 // uiViews are the lists tab cycles through, as screen.view and its title.
-var uiViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"recents", "Recents"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"inbox", "Inbox"}, {"projects", "Projects"}, {"dev", "Dev"}}
+var uiViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"projects", "Projects"}, {"dev", "Dev"}}
 
-const uiKeys = "tab, 1-9 view space preview   / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab, 1-9 view   space preview  / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -759,16 +766,18 @@ const uiHelp = `
   s              only workspaces and sessions that need you, no GitHub rows
   tab, 1-9       the view, which ws remembers, in this order: Progress (what
                  you cleared and merged today and this week, each project's
-                 waves, and what was finished today), Urgency, Recents
-                 (everything, newest first: what last changed or you last
-                 opened), Accounts (each Claude account's usage; enter twice
-                 switches every session to it, r reads the usage again),
-                 Reminders (every reminder, the next due first; d when done,
-                 z for an hour later; ws remind adds one), Grouped (by
-                 project), Inbox (a to-do list in order, with why each waits
-                 on you), Projects (a row per project, where d marks one
-                 done) and Dev (the dev window: enter opens it, started if
-                 need be)
+                 waves, and what was finished today), Urgency, Inbox (the
+                 list to work down: one line per step, what other people
+                 wait on first, and enter does the step: posts what is
+                 staged, commits and pushes after your y, opens the session
+                 or the pull request), Accounts (each Claude account's
+                 usage; enter twice switches every session to it, r reads
+                 the usage again), Reminders (every reminder, the next due
+                 first; d when done, z for an hour later; ws remind adds
+                 one), Grouped (by project), Recents (everything, newest
+                 first: what last changed or you last opened), Projects (a
+                 row per project, where d marks one done) and Dev (the dev
+                 window: enter opens it, started if need be)
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now
@@ -820,6 +829,17 @@ func (m ui) View() string {
 		status = "filter: " + m.filter + "  (esc to clear)"
 	case status == "" && m.sessions:
 		status = "only workspaces and sessions that need you (s for everything)"
+	case status == "" && m.view == "inbox":
+		// What Enter will do for the row the cursor is on.
+		if r, ok := m.selected(); ok {
+			step := stepOf(r, kidsOf(m.rs, r), m.w.root)
+			status = "Enter: " + actionHint(step)
+			// Said for what Enter will really run: a post with no pull
+			// request named only opens the session.
+			if run := doCommand(step, r, kidsOf(m.rs, r)); run != nil && run[0] == "open" && step != "decide" && step != "read" && step != "look" {
+				status = "Enter: open the session (it named no pull request for its " + step + ")"
+			}
+		}
 	}
 	return strings.Join(tabs, " ") + "\n" + strings.Join(out, "\n") + "\n" + bold + short(status, m.width) + reset + "\n" + dim + short(uiKeys, m.width) + reset
 }

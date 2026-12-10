@@ -144,6 +144,7 @@ makes it do so before a turn ends. A row of a session then also has:
 | declared | the state the session declared |
 | status_line | its own line: the question, the blocker, what there is to read, or what it waits on |
 | next_step | Josh's exact next step, in the session's words |
+| do | for a row that needs Josh, his step as one word: `post` (staged review or replies), `merge` or `ci` (a click on GitHub), `push` (commit and push staged work), `decide` (answer the session), `fix` (comments or failing CI on his own pull request, for its session), `review` (a requested review not started), `read`, or `look`. His Inbox lists rows in that order and Enter there does the step. When you list what to do next, lead each item with it, and give `ws do <name>` as its command: it posts, pushes, or opens the right thing after his confirmation. `ws do` and `ws push` are his to run, never yours |
 | waiting_on | for `waiting`: `ci`, `author`, `reviewer` or `other` |
 | declared_at | when it said so |
 | status_note | set when `ws` sees something else than it declared: `its wait is over: CI failed`, `says it is working, but is at its prompt`, or `finished without saying what it needs` |

@@ -34,17 +34,28 @@ When `CDGO_WORKSPACE` is set, Josh's list of sessions (`ws`) shows what you say 
 - `ws status waiting "<on what>" --on ci|author|reviewer|other [--pr owner/repo#n]`: you wait on someone or something else and he has nothing to do. With `--pr`, `ws` tells him when CI finishes, the author pushes or a reviewer answers.
 - `ws status done "<what was finished>"`: the task is complete and nothing is left.
 
-Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: make it the question, the blocker or the thing to read, in plain words, with no preamble.
+Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: a few plain words, the question, the blocker or the thing to read, with no preamble and without repeating the pull request or workspace it is about.
+
+With `blocked` and `review`, also say which step that leaves him, with `--do`. His list shows the step and carries it out for him, so a turn that ends without it is sent back once:
+
+- `--do post`: a review or replies you staged are ready for him to post.
+- `--do push --push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`: work is ready to commit and push. Give `--push` once per clone. Write the commit message to a file at the top of `$CDGO_WORKSPACE` and name it as `message`; leave it out only when everything is already committed. Never commit or push yourself: `ws` shows him the commit and does both after he says yes.
+- `--do merge`: a pull request is ready for him to merge or approve on GitHub (with `--pr`).
+- `--do ci`: he must act on CI on GitHub: approve its workflow runs, or run a job again (with `--pr`).
+- `--do decide`: he must decide or answer something before you can go on.
+- `--do read`: there is something for him to read first; name the file in `--next`.
+
+When more than one applies, give the one he should do first, and the rest in `--next`.
 
 # Workspaces: changes on your pull requests
 
 `ws` watches GitHub for you. When something changes on a pull request this workspace owns or reviews, you get a message starting `[ws] Changes on your pull requests`. Handle it at once, without asking Josh first, then say where it stands with `ws status`. Never push, post, comment or merge; prepare the work locally for Josh.
 
-- **CI failed on Josh's pull request:** find the cause from the failing checks and their logs (the `check-pr` skill), fix it locally and commit with `git commit -s`. Status `blocked` with `--next` telling him what to push, or `review` if he should look at the fix first. If the failure is a flake or also fails on the base branch, say so and use `waiting --on ci`.
-- **A review, changes requested or a comment on Josh's pull request:** go through what was said (the `review-pr` skill), make the changes locally, and draft replies in a `replies-*.md` file for `ws post`. Status `review`.
-- **It now conflicts with its base branch:** rebase or merge the base locally and resolve the conflicts. Status `blocked` with the push as his next step.
-- **CI passed, or it was approved, with nothing left to do:** status `blocked` "ready to merge" with his next step, or `waiting --on reviewer` if a review is still missing.
-- **New commits or replies on a pull request Josh reviews:** re-review it with the `actionable-pr-review` skill (reading only: no builds, no tests), which stages the result. Status `review`.
+- **CI failed on Josh's pull request:** find the cause from the failing checks and their logs (the `check-pr` skill) and fix it locally. Leave the fix uncommitted and write its commit message to a file at the top of the workspace. Status `blocked --do push --push ...`, or `review --do read` if he should look at the fix first. If the failure is a flake or also fails on the base branch, say so and use `waiting --on ci`.
+- **A review, changes requested or a comment on Josh's pull request:** go through what was said (the `review-pr` skill), make the changes locally (uncommitted, with a commit message file), and draft replies in a `replies-*.md` file for `ws post`. Status `review --do push --push ...` when there are changes, with posting the replies in `--next`; `review --do post` when there are only replies.
+- **It now conflicts with its base branch:** merge the base branch in locally, resolve the conflicts and conclude the merge with `git merge --continue`. Never rebase: that needs a forced push, which `ws` does not do. Status `blocked --do push --push ...` (no `message`: the merge is already a commit).
+- **CI passed, or it was approved, with nothing left to do:** status `blocked "ready to merge" --do merge --pr ...`, or `waiting --on reviewer` if a review is still missing.
+- **New commits or replies on a pull request Josh reviews:** re-review it with the `actionable-pr-review` skill (reading only: no builds, no tests), which stages the result. Status `review --do post --pr ...`.
 - **It merged or was closed:** tidy up, tick its wave in `PROJECT.md` if there is one, and either start the next wave's work or set status `done`.
 
 To be left alone, a workspace can be taken out of this with `ws watch-prs off <workspace>`; that is Josh's call, not yours.

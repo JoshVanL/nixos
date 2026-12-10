@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -340,6 +341,24 @@ func backupRestore(w world, cfg config, name string, force bool) (restored, kept
 		restored = append(restored, rel)
 	}
 	return restored, kept, nil
+}
+
+var heldWork memo[bool]
+
+// holdsWork reports whether a workspace had, at the last backup pass, a
+// clone with work no remote has: something to commit or push.
+func holdsWork(workspace string) bool {
+	if workspace == "" || filepath.IsAbs(workspace) {
+		return false
+	}
+	return heldWork.get(workspace, 30*time.Second, func() bool {
+		cfg := loadConfig()
+		if cfg.BackupDir == "" {
+			return false
+		}
+		copies, _ := filepath.Glob(filepath.Join(cfg.BackupDir, "workspace", workspace, clonesDir, "*"))
+		return slices.ContainsFunc(copies, func(c string) bool { return !exists(c, pushedMark) && !exists(c, ".gone") })
+	})
 }
 
 // unpushedClones is how many clones held unpushed work at the last pass.

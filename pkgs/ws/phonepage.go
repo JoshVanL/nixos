@@ -227,7 +227,8 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 {{with .Row}}<main>
 <div id="head" data-live="always">
 <h1>{{.Name}}</h1>
-<div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
+<div class="pills">{{if .Step}}<span class="pill {{if .AtDesk}}d{{else}}y{{end}}">{{.Step}}</span>{{end}}{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
+{{if .StepNote}}<p class="d">{{.StepNote}}</p>{{end}}
 {{if .Fields}}<div class="sec">Where it stands</div><dl class="box kv">{{range .Fields}}<dt>{{.K}}</dt><dd>{{.V}}</dd>{{end}}</dl>{{end}}
 {{if .Link}}<div class="chips"><a href="{{.Link}}"><button type="button">Open on GitHub</button></a></div>{{end}}
 </div>

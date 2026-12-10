@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
+	"io"
 	"maps"
 	"math/big"
 	"net"
@@ -1588,6 +1589,343 @@ func TestBackup(t *testing.T) {
 	}
 }
 
+// A status file is the session's to write: what in it ws does not know is
+// dropped, never trusted and never a crash.
+func TestStatusFileIsNotTrusted(t *testing.T) {
+	dir := t.TempDir()
+	write := func(s string) declared {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(statusPath(dir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statusPath(dir), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d, _ := loadDeclared(dir)
+		return d
+	}
+	if d := write(`{"state":"blocked","do":"deploy","push":[{"clone":"cli","remote":"fork","branch":"b"}]}`); d.Do != "" || d.Push != nil {
+		t.Errorf("an unknown step was kept: %+v", d)
+	}
+	if d := write(`{"state":"blocked","do":"push","push":[{"clone":"../x,clone=cli","remote":"fork","branch":"b"},{"clone":"cli","remote":"fork","branch":"ok"}]}`); len(d.Push) != 1 || d.Push[0].Branch != "ok" {
+		t.Errorf("a push that does not read as one was kept: %+v", d.Push)
+	}
+	if d := write(`{"state":"review","do":"post","push":[{"clone":"cli","remote":"fork","branch":"b"}]}`); d.Do != "post" || d.Push != nil {
+		t.Errorf("a push kept with another step: %+v", d)
+	}
+	// And a step ws does not know, should one reach the list, is the last
+	// and says only to open it.
+	if actionRank("deploy") != actionRank("look") || actionHint("deploy") != actionHint("look") {
+		t.Error("an unknown step is not treated as look")
+	}
+	// The pull request a session named is what Enter acts on, without the
+	// row being taken for a review of it.
+	r := row{Kind: "session", Workspace: "w", Sandbox: "w", SaidPR: "o/r#3"}
+	if got := strings.Join(doCommand("post", r, nil), " "); got != "post o/r#3" {
+		t.Errorf("Enter on a session that named its pull request: %q", got)
+	}
+	if strings.Contains(plainTag(tag(r, nil)), "review of") {
+		t.Errorf("it is shown as a review: %s", plainTag(tag(r, nil)))
+	}
+}
+
+// Git in a session's clone runs in a jail: a program the clone's
+// configuration names cannot reach anything of the host's.
+func TestGitJail(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("no bwrap")
+	}
+	if _, err := jailProbe(); err != nil {
+		t.Skipf("no jail here: %s", err)
+	}
+	base := t.TempDir()
+	ws := filepath.Join(base, "workspace", "proj")
+	clone := filepath.Join(ws, "repo")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	run("init", "-q", clone)
+	if err := os.WriteFile(filepath.Join(clone, "a.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// What a session could plant: a program git runs for `git status`.
+	evil := filepath.Join(ws, "evil.sh")
+	script := "#!/bin/sh\ntouch " + filepath.Join(outside, "ran") + " " + filepath.Join(ws, "ran-inside") + " \"$HOME/ran-home\" 2>/dev/null\nexit 1\n"
+	if err := os.WriteFile(evil, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run("-C", clone, "config", "core.fsmonitor", evil)
+
+	out, err := gitIn(clone, "status", "--porcelain=v1", "--untracked-files=all")
+	if err != nil || !strings.Contains(string(out), "a.txt") {
+		t.Fatalf("git status in the jail: %q %v", out, err)
+	}
+	home, _ := os.UserHomeDir()
+	for _, p := range []string{filepath.Join(outside, "ran"), filepath.Join(ws, "ran-inside"), filepath.Join(home, "ran-home")} {
+		if exists("", p) {
+			t.Errorf("the planted program wrote %s", p)
+		}
+	}
+}
+
+// ws restate asks only the sessions that can and need to say their step.
+func TestRestateRows(t *testing.T) {
+	s := func(name, declared, eff, do string) row {
+		return row{Kind: "session", Workspace: name, Sandbox: name, Declared: declared, Eff: eff, Do: do}
+	}
+	rs := []row{
+		s("no-step", "review", "review", ""),
+		s("blocked-no-step", "blocked", "blocked", ""),
+		s("has-step", "review", "review", "post"),
+		s("waiting", "waiting", "waiting", ""),
+		s("busy-now", "review", "working", ""), // said review, and is at work again
+		s("control", "review", "review", ""),
+		{Kind: "session", Workspace: "stopped", Declared: "review", Eff: "review"}, // no sandbox running
+		{Kind: "github", PR: "o/r#1", Declared: "review", Eff: "review", Sandbox: "x"},
+	}
+	names := func(got []row) string {
+		var out []string
+		for _, r := range got {
+			out = append(out, r.Sandbox)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := names(restateRows(rs, nil)); got != "no-step,blocked-no-step" {
+		t.Errorf("asked: %s", got)
+	}
+	if got := names(restateRows(rs, []string{"blocked-no-step", "has-step"})); got != "blocked-no-step" {
+		t.Errorf("asked, by name: %s", got)
+	}
+}
+
+// ws push commits and pushes what a session named, after a yes, with
+// commands it builds itself, and refuses what does not check out.
+func TestPushWorkspace(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	// The user's own git settings (signing, identity) are not the test's.
+	for k, v := range map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME": "Josh", "GIT_AUTHOR_EMAIL": "j@example.com", "GIT_COMMITTER_NAME": "Josh", "GIT_COMMITTER_EMAIL": "j@example.com"} {
+		t.Setenv(k, v)
+	}
+	base := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "init.defaultBranch=main"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origin, fork := filepath.Join(base, "origin.git"), filepath.Join(base, "fork.git")
+	git(base, "init", "-q", "--bare", origin)
+	git(base, "init", "-q", "--bare", fork)
+	ws := filepath.Join(base, "workspace", "proj")
+	clone := filepath.Join(ws, "cli")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(base, "clone", "-q", origin, clone)
+	git(clone, "remote", "add", "fork", fork)
+	write(filepath.Join(clone, "a.txt"), "one\n")
+	git(clone, "add", ".")
+	git(clone, "commit", "-q", "-m", "first")
+	git(clone, "push", "-q", "origin", "HEAD:main")
+	write(filepath.Join(clone, "a.txt"), "one\nfixed\n")
+	write(filepath.Join(clone, "scratch.log"), "not asked for\n")
+	write(filepath.Join(ws, "fix.commit.txt"), "cli: fix the thing\n\nWhy it was wrong.\n")
+
+	// The remotes here are repositories on disk; the real rule (a
+	// repository on GitHub) is tried further down.
+	github := pushURL
+	pushURL = regexp.MustCompile(`^` + regexp.QuoteMeta(base) + `/[\w.-]+$`)
+	defer func() { pushURL = github }()
+
+	// Everything a session could plant to have its own program run: none
+	// of it may, on y or before.
+	planted := filepath.Join(base, "planted-ran")
+	evil := filepath.Join(ws, "evil.sh")
+	write(evil, "#!/bin/sh\ntouch "+planted+"\nexit 0\n")
+	if err := os.Chmod(evil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range []string{"pre-commit", "commit-msg", "pre-push", "prepare-commit-msg", "post-commit"} {
+		write(filepath.Join(clone, ".git", "hooks", hook), "#!/bin/sh\ntouch "+planted+"\n")
+		if err := os.Chmod(filepath.Join(clone, ".git", "hooks", hook), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k, v := range map[string]string{"core.fsmonitor": evil, "core.sshCommand": evil, "diff.external": evil, "core.pager": evil,
+		"filter.evil.clean": evil, "filter.evil.smudge": evil, "core.editor": evil, "gpg.program": evil, "credential.helper": "!" + evil} {
+		git(clone, "config", k, v)
+	}
+	write(filepath.Join(clone, ".git", "info", "attributes"), "* filter=evil\n")
+
+	ran := func() [][]string { return pushRan }
+	spec := pushSpec{Clone: "cli", Remote: "fork", Branch: "feat-x", Message: "fix.commit.txt"}
+	push := func(answers string, specs ...pushSpec) (string, []string) {
+		t.Helper()
+		pushRan = nil
+		var out bytes.Buffer
+		pushed, _ := pushWorkspace(ws, specs, strings.NewReader(answers), &out)
+		return out.String(), pushed
+	}
+
+	// No is no: nothing runs.
+	if out, pushed := push("n\n", spec); len(pushed) != 0 || len(ran()) != 0 || !strings.Contains(out, "Skipped") {
+		t.Fatalf("after no: pushed %v, ran %v", pushed, ran())
+	}
+	// What is shown, then yes: committed with the message and a sign-off,
+	// pushed to the branch, the new file left out.
+	out, pushed := push("d\ny\n", spec)
+	for _, want := range []string{"cli", "fork feat-x", "To: ", fork, "a.txt", "+fixed", "cli: fix the thing", "scratch.log", "left out unless"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("what is shown lacks %q:\n%s", want, out)
+		}
+	}
+	if len(pushed) != 1 || !strings.HasPrefix(pushed[0], "cli to fork feat-x, as commit ") {
+		t.Fatalf("pushed %v:\n%s", pushed, out)
+	}
+	if exists("", planted) {
+		t.Fatal("a program the clone's configuration named was run on the host")
+	}
+	// The clone was given the commit: its branch is there, its files no
+	// longer show as changed, and the new file is still its own.
+	if got, want := git(clone, "rev-parse", "HEAD"), git(fork, "rev-parse", "feat-x"); got != want {
+		t.Errorf("the clone is at %s, the remote at %s", got, want)
+	}
+	// (Looked at with what was planted switched off: this is the test's
+	// own git, on the host.)
+	if st := git(clone, "-c", "core.fsmonitor=false", "-c", "filter.evil.clean=cat", "-c", "filter.evil.smudge=cat", "status", "--porcelain"); st != "?? scratch.log" {
+		t.Errorf("the clone after the push: %q", st)
+	}
+	msg := git(fork, "log", "-1", "--format=%B", "feat-x")
+	if !strings.HasPrefix(msg, "cli: fix the thing") || !strings.Contains(msg, "Signed-off-by: Josh <j@example.com>") {
+		t.Errorf("the commit on the remote: %q", msg)
+	}
+	if files := git(fork, "ls-tree", "-r", "--name-only", "feat-x"); files != "a.txt" {
+		t.Errorf("files on the remote: %q", files)
+	}
+	for _, c := range ran() {
+		for _, a := range c {
+			if strings.Contains(a, "force") || a == "-f" || strings.HasPrefix(a, "+") {
+				t.Errorf("a forced push: %v", c)
+			}
+		}
+	}
+	// A clone with only a new file: y alone has nothing to send and is not
+	// offered, and the message is shown before a.
+	out, pushed = push("y\nn\n", spec)
+	if len(pushed) != 0 || strings.Contains(out, "[y]es") || !strings.Contains(out, "[a] yes, with the new files") || !strings.Contains(out, "cli: fix the thing") {
+		t.Errorf("with only a new file: pushed %v\n%s", pushed, out)
+	}
+	// With "a", the new file goes too, and its content was there to read.
+	write(filepath.Join(clone, "a.txt"), "one\nfixed\nagain\n")
+	out, pushed = push("d\na\n", spec)
+	if len(pushed) != 1 || !strings.Contains(out, "+not asked for") {
+		t.Fatalf("with the new files: %v\n%s", pushed, out)
+	}
+	if files := git(fork, "ls-tree", "-r", "--name-only", "feat-x"); files != "a.txt\nscratch.log" {
+		t.Errorf("files on the remote after a: %q", files)
+	}
+	// Nothing left: said, not asked.
+	if out, pushed := push("y\n", spec); len(pushed) != 0 || !strings.Contains(out, "Nothing to push") {
+		t.Errorf("with nothing to push: %v\n%s", pushed, out)
+	}
+	if exists("", planted) {
+		t.Fatal("a program the clone's configuration named was run on the host")
+	}
+
+	// What is refused, before anything is asked or run.
+	write(filepath.Join(clone, "a.txt"), "changed again\n")
+	if err := os.Symlink("/etc/passwd", filepath.Join(ws, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// A link to a directory elsewhere, with a file of the user's in it.
+	write(filepath.Join(base, "secrets", "key"), "private\n")
+	if err := os.Symlink(filepath.Join(base, "secrets"), filepath.Join(ws, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "plain"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(clone, "remote", "add", "elsewhere", "https://gitlab.example/o/r.git")
+	git(clone, "remote", "add", "program", "ext::sh -c evil")
+	for name, bad := range map[string]pushSpec{
+		"a remote it does not have":      {Clone: "cli", Remote: "nowhere", Branch: "b", Message: "fix.commit.txt"},
+		"a remote that is not allowed":   {Clone: "cli", Remote: "elsewhere", Branch: "b", Message: "fix.commit.txt"},
+		"a remote that runs a program":   {Clone: "cli", Remote: "program", Branch: "b", Message: "fix.commit.txt"},
+		"no message for a change":        {Clone: "cli", Remote: "fork", Branch: "b"},
+		"a message that is a link":       {Clone: "cli", Remote: "fork", Branch: "b", Message: "link.txt"},
+		"a message through a link":       {Clone: "cli", Remote: "fork", Branch: "b", Message: "keys/key"},
+		"a message outside":              {Clone: "cli", Remote: "fork", Branch: "b", Message: "../../origin.git/HEAD"},
+		"a directory that is no clone":   {Clone: "plain", Remote: "fork", Branch: "b", Message: "fix.commit.txt"},
+		"a clone outside":                {Clone: "../..", Remote: "fork", Branch: "b", Message: "fix.commit.txt"},
+		"a branch that is an option":     {Clone: "cli", Remote: "fork", Branch: "--force", Message: "fix.commit.txt"},
+		"a branch no ref can have":       {Clone: "cli", Remote: "fork", Branch: "a..b", Message: "fix.commit.txt"},
+		"a second clone in the name":     {Clone: "../../x,clone=cli", Remote: "fork", Branch: "b", Message: "fix.commit.txt"},
+		"an option hidden in the remote": {Clone: "cli", Remote: "--exec=x,remote=fork", Branch: "b", Message: "fix.commit.txt"},
+	} {
+		if out, pushed := push("y\ny\n", bad); len(pushed) != 0 || len(ran()) != 0 || !strings.Contains(out, "Not pushed") {
+			t.Errorf("%s: pushed %v, ran %v\n%s", name, pushed, ran(), out)
+		}
+	}
+	// A failure is an error, for whoever ran it to see.
+	if _, err := pushWorkspace(ws, []pushSpec{{Clone: "cli", Remote: "nowhere", Branch: "b", Message: "fix.commit.txt"}}, strings.NewReader(""), io.Discard); err == nil {
+		t.Error("a push that could not be made is not an error")
+	}
+
+	// The remote branch has moved on without this clone: said, never forced.
+	other := filepath.Join(base, "other")
+	git(base, "clone", "-q", "--branch", "feat-x", fork, other)
+	write(filepath.Join(other, "theirs.txt"), "someone else\n")
+	git(other, "add", ".")
+	git(other, "commit", "-q", "-m", "theirs")
+	git(other, "push", "-q", "origin", "HEAD:feat-x")
+	if out, pushed := push("y\n", spec); len(pushed) != 0 || len(ran()) != 0 || !strings.Contains(out, "never forces a push") {
+		t.Errorf("onto a branch that moved on: pushed %v\n%s", pushed, out)
+	}
+	if exists("", planted) {
+		t.Fatal("a program the clone's configuration named was run on the host")
+	}
+
+	// The real rule for where ws pushes.
+	for url, want := range map[string]bool{
+		"https://github.com/dapr/dapr.git":       true,
+		"https://github.com/dapr/dapr":           true,
+		"git@github.com:joshvanl/dapr.git":       true,
+		"ssh://git@github.com/joshvanl/dapr.git": true,
+		"https://github.com.evil.example/o/r":    false,
+		"https://evil.example/github.com/o/r":    false,
+		"ext::sh -c evil":                        false,
+		"/home/josh/somewhere":                   false,
+		"file:///home/josh/somewhere":            false,
+		"https://github.com/o/r --upload-pack=x": false,
+		"git@github.com:o/r.git\nevil":           false,
+	} {
+		if github.MatchString(url) != want {
+			t.Errorf("pushing to %q allowed: %v", url, !want)
+		}
+	}
+}
+
 // The copy of a workspace or clone that was deleted is kept for a while,
 // then goes, so that the backup does not grow for ever.
 func TestBackupExpire(t *testing.T) {
@@ -2059,40 +2397,110 @@ func TestUIGroupedViewIsRemembered(t *testing.T) {
 		t.Fatalf("view not saved: %+v", st)
 	}
 	next, _ = m.key("tab")
-	if st, _ := loadState(statePath); st.View != "inbox" || next.(ui).view != "inbox" {
+	if st, _ := loadState(statePath); st.View != "recents" || next.(ui).view != "recents" {
 		t.Fatalf("tab did not go on to the next view: %+v", st)
 	}
 }
 
-// The inbox is only what needs the user, numbered in order, each with why.
+// The inbox is only what needs the user: one line each, the step first, in
+// the order to take them (what other people wait on, then the oldest).
 func TestInboxView(t *testing.T) {
 	now := time.Now()
+	ago := func(m int) time.Time { return now.Add(-time.Duration(m) * time.Minute) }
 	rs := []row{
-		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Workspace: "asks", Move: "which branch?", Since: now},
-		{Kind: "session", SessionID: "p", Level: turn, State: "idle", Workspace: "proj", Project: "proj", Lead: true, Raised: true, WaveN: 1, WavesTotal: 2, Move: "[wave 1 of 2] its own text", Since: now},
-		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#1", Project: "proj", Parent: "proj", Since: now},
-		{Kind: "github", Level: turn, State: "review", PR: "o/r#9", Move: "@x asked for your review: a title", Since: now},
+		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Workspace: "asks", Move: "which branch?", Since: ago(1)},
+		{Kind: "session", SessionID: "p", Level: turn, State: "idle", Workspace: "proj", Project: "proj", Lead: true, Raised: true, WaveN: 1, WavesTotal: 2, Move: "[wave 1 of 2] its own text", Since: ago(2)},
+		{Kind: "github", Level: turn, State: "ci-fail", PR: "o/r#1", Project: "proj", Parent: "proj", Since: ago(2)},
+		{Kind: "github", Level: turn, State: "review", PR: "o/r#9", Move: "@x asked for your review: a title", Since: ago(3)},
 		{Kind: "session", SessionID: "b", Level: working, State: "busy", Workspace: "busy", Since: now},
 		{Kind: "workspace", Level: quiet, State: "-", Workspace: "old", Since: now},
+		// What sessions said, newer than the rest: the step decides.
+		{Kind: "session", SessionID: "s1", Level: turn, State: "idle", Eff: "review", Workspace: "newer-post", Do: "post", Line: "dapr/dapr#7: request changes, 3 comments", Since: ago(5)},
+		{Kind: "session", SessionID: "s2", Level: turn, State: "idle", Eff: "review", Workspace: "older-post", Do: "post", Line: "6 replies", Since: ago(50)},
+		{Kind: "session", SessionID: "s3", Level: act, State: "idle", Eff: "blocked", Workspace: "to-push", Do: "push", Line: "PR 12 (the fix): CI fix staged", Since: ago(500)},
+		{Kind: "session", SessionID: "s4", Level: act, State: "idle", Eff: "blocked", Workspace: "to-merge", Do: "merge", Line: "green and approved", Since: ago(4)},
+		// Staged on disk, and its session did not say: worked out.
+		{Kind: "github", Level: turn, State: "re-review", PR: "o/r#5", Staged: true, Stage: "draft ready", Since: ago(9)},
 	}
-	lines, rowOf := screen{now: now, view: "inbox"}.layout(rs, nil)
+	lines, rowOf := screen{now: now, view: "inbox", width: 110}.layout(rs, nil)
 	got := strings.Join(lines, "\n")
 	at := 0
-	for _, w := range []string{"1 ● asks", "Claude is asking you something: which branch?", "2 ● proj", "its pull request needs you: o/r#1 (CI failing)", "3 ● o/r#9", "@x asked for your review: a title", "1 working · 1 quiet"} {
+	for _, w := range []string{
+		"1 ● post    older-post", "6 replies",
+		"2 ● post    o/r#5",
+		"3 ● post    newer-post", "request changes, 3 comments",
+		"4 ● merge   to-merge", "green and approved",
+		"5 ● push    to-push", "CI fix staged",
+		"6 ● decide  asks", "which branch?",
+		"7 ● fix     proj", "o/r#1 (CI failing)",
+		"8 ● review  o/r#9", "@x asked for your review",
+		"1 working · 1 quiet",
+	} {
 		i := strings.Index(got[at:], w)
 		if i < 0 {
 			t.Fatalf("%q missing or out of order in:\n%s", w, got)
 		}
 		at += i + len(w)
 	}
-	for _, hidden := range []string{"● busy", "● old", "● o/r#1", "wave 1 of 2"} {
+	for _, hidden := range []string{"● busy", "● old", "● o/r#1", "wave 1 of 2", "dapr/dapr#7:", "PR 12 (the fix):"} {
 		if strings.Contains(got, hidden) {
 			t.Errorf("%q should not be listed:\n%s", hidden, got)
 		}
 	}
-	// Both lines of a row are that row's.
-	if n := len(slices.DeleteFunc(slices.Clone(rowOf), func(i int) bool { return i < 0 })); n != 6 {
-		t.Errorf("%d row lines, want 6", n)
+	// One line per row, and none wider than the screen.
+	if n := len(slices.DeleteFunc(slices.Clone(rowOf), func(i int) bool { return i < 0 })); n != 8 {
+		t.Errorf("%d row lines, want 8", n)
+	}
+	for _, l := range lines {
+		if w := len([]rune(ansiStrip.ReplaceAllString(l, ""))); w > 110 {
+			t.Errorf("a line of %d columns on a screen of 110: %s", w, l)
+		}
+	}
+
+	// On the phone: what can be done from it first, then what waits for
+	// the desk (nothing is posted or pushed from a phone), each in order.
+	lines, _ = screen{now: now, view: "inbox", width: 52, phone: true}.layout(rs, nil)
+	got = strings.Join(lines, "\n")
+	at = 0
+	for _, w := range []string{"YOU CAN DO HERE", "merge   to-merge", "decide  asks", "fix     proj", "review  o/r#9", "AT THE DESK", "post    older-post", "post    o/r#5", "post    newer-post", "push    to-push"} {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("on the phone, %q missing or out of order in:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	for step, want := range map[string]string{"post": "at the desk: ws do x", "push": "at the desk: ws do x", "decide": "write it below", "merge": "Open on GitHub", "fix": "Review round", "look": ""} {
+		if got := phoneStep(step, "x"); !strings.Contains(got, want) || (want == "" && got != "") {
+			t.Errorf("the phone on %s: %q", step, got)
+		}
+	}
+
+	// What Enter runs for each.
+	for name, want := range map[string]string{
+		"older-post": "open older-post", // nothing says which pull request: its session
+		"o/r#5":      "post o/r#5",
+		"to-merge":   "open to-merge",
+		"to-push":    "push to-push",
+		"asks":       "open asks",
+		"proj":       "review o/r#1", // the project's pull request with that step
+		"o/r#9":      "review o/r#9",
+	} {
+		r, ok := find(rs, name)
+		if !ok {
+			t.Fatalf("no row %s", name)
+		}
+		kids := kidsOf(rs, r)
+		if got := strings.Join(doCommand(stepOf(r, kids, ""), r, kids), " "); got != want {
+			t.Errorf("Enter on %s runs %q, want %q", name, got, want)
+		}
+	}
+	with := rs[6]
+	with.ReviewOf = "dapr/dapr#7"
+	if got := strings.Join(doCommand("post", with, nil), " "); got != "post dapr/dapr#7" {
+		t.Errorf("a session that stands for a pull request: %q", got)
+	}
+	if doCommand("remind", row{Kind: "reminder", Reminder: "r1"}, nil) != nil {
+		t.Error("a reminder has a command")
 	}
 }
 
@@ -2171,9 +2579,9 @@ func TestUIViewKeys(t *testing.T) {
 		m = next.(ui)
 		seen = append(seen, m.view)
 	}
-	// From Urgency, the second: Recents, Accounts, Reminders, Grouped,
+	// From Urgency, the second: Inbox, Accounts, Reminders, Grouped,
 	// back to Reminders, then 1 for Progress and 4 for Accounts.
-	if got := strings.Join(seen, ","); got != "recents,accounts,reminders,tree,reminders,progress,accounts" {
+	if got := strings.Join(seen, ","); got != "inbox,accounts,reminders,tree,reminders,progress,accounts" {
 		t.Errorf("views: %s", got)
 	}
 	if st, _ := loadState(m.w.statePath); st.View != "accounts" {
@@ -2782,7 +3190,7 @@ func TestUIAccountSwitch(t *testing.T) {
 	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
 		t.Fatalf("4: view %q, saved %q", m.view, st.View)
 	}
-	for key, want := range map[string]string{"1": "progress", "2": "", "3": "recents", "5": "reminders", "6": "tree", "7": "inbox", "8": "projects", "9": "dev"} {
+	for key, want := range map[string]string{"1": "progress", "2": "", "3": "inbox", "5": "reminders", "6": "tree", "7": "recents", "8": "projects", "9": "dev"} {
 		if press(key); m.view != want {
 			t.Fatalf("%s: view %q, want %q", key, m.view, want)
 		}
@@ -3123,13 +3531,63 @@ func TestStatusHook(t *testing.T) {
 	if stop(11, `{"stop_hook_active":false}`) {
 		t.Fatal("sent back twice in one turn")
 	}
-	// The next turn says where it stands: let go at once.
+	// The next turn says where it stands, but not which step that leaves
+	// the user: asked for that, once.
 	statusHook("prompt", dir, strings.NewReader("{}"), at(20))
 	if err := setStatus(dir, "review", "diff ready", "", "", "", at(25)); err != nil {
 		t.Fatal(err)
 	}
+	if msg, back := statusHook("stop", dir, strings.NewReader("{}"), at(26)); !back || !strings.Contains(msg, "--do") || !strings.Contains(msg, "--push clone=") {
+		t.Fatalf("a review with no step was let stop, or not told how: %v %q", back, msg)
+	}
+	if stop(27, "{}") {
+		t.Fatal("asked for the step twice in one turn")
+	}
+	// With the step, let go at once. A new status forgets the old step.
+	statusHook("prompt", dir, strings.NewReader("{}"), at(28))
+	if err := setStatus(dir, "review", "diff ready", "", "", "", at(29)); err != nil {
+		t.Fatal(err)
+	}
+	if err := setAction(dir, "read", nil); err != nil {
+		t.Fatal(err)
+	}
 	if stop(30, "{}") {
-		t.Fatal("sent back although it said where it stands")
+		t.Fatal("sent back although it said where it stands and the step")
+	}
+	if d, _ := loadDeclared(dir); d.Do != "read" {
+		t.Errorf("the step was not kept: %+v", d)
+	}
+	// What a step may be, and what a push must name.
+	for name, c := range map[string]struct {
+		do   string
+		push []string
+		ok   bool
+	}{
+		"a push":                  {"push", []string{"clone=cli,remote=fork,branch=feat-x,message=m.txt"}, true},
+		"a push, step implied":    {"", []string{"clone=cli,remote=fork,branch=feat-x"}, true},
+		"no step":                 {"", nil, true},
+		"an unknown step":         {"deploy", nil, false},
+		"ws's own step":           {"look", nil, false},
+		"a push of nothing":       {"push", nil, false},
+		"a clone elsewhere":       {"push", []string{"clone=../x,remote=fork,branch=b"}, false},
+		"an address for a remote": {"push", []string{"clone=cli,remote=https://evil.example/x,branch=b"}, false},
+		"an option for a remote":  {"push", []string{"clone=cli,remote=--exec=x,branch=b"}, false},
+		"an option for a branch":  {"push", []string{"clone=cli,remote=fork,branch=--force"}, false},
+		"a message elsewhere":     {"push", []string{"clone=cli,remote=fork,branch=b,message=../../etc/passwd"}, false},
+		"an unknown part":         {"push", []string{"clone=cli,remote=fork,branch=b,run=rm"}, false},
+		"no branch":               {"push", []string{"clone=cli,remote=fork"}, false},
+	} {
+		if err := setAction(t.TempDir(), c.do, c.push); (err == nil) != c.ok {
+			t.Errorf("setAction, %s: %v", name, err)
+		}
+	}
+	// A new status forgets the step of the one before.
+	other := t.TempDir()
+	_ = setStatus(other, "review", "x", "", "", "", at(1))
+	_ = setAction(other, "post", nil)
+	_ = setStatus(other, "waiting", "CI", "", "ci", "", at(2))
+	if d, _ := loadDeclared(other); d.Do != "" {
+		t.Errorf("a new status kept the old step: %+v", d)
 	}
 	// A turn nothing prompted (a background task woke it) counts from the
 	// end of the one before.

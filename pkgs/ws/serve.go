@@ -75,7 +75,7 @@ func ansiHTML(line string) template.HTML {
 }
 
 // phoneViews are the views the page offers, as screen.view and its title.
-var phoneViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"recents", "Recents"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"inbox", "Inbox"}, {"projects", "Projects"}}
+var phoneViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"projects", "Projects"}}
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.
@@ -136,6 +136,10 @@ type phoneRow struct {
 	Actions               []phoneAction
 	Keys                  []string // to press, when it shows a question
 	CanSend               bool
+	// The user's step for it, what the phone says to do about it, and
+	// whether that waits for the desk.
+	Step, StepNote string
+	AtDesk         bool
 }
 
 // pills is a row's tag as coloured pills.
@@ -195,7 +199,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	rs, views, warn := s.rows(now)
 	// As wide as a phone held upright shows in the list's type.
-	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now)}
+	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now), root: s.w.root, phone: true}
 	switch view {
 	case "projects":
 		rs = projectRowsOf(views, rs, sc.all)
@@ -236,7 +240,17 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 			indent := strings.HasPrefix(plain, "  ")
 			// What each view says of a row, as the terminal's does.
 			name, segs, since := r.Name(), tag(r, kids), r.since()
+			reason := why(r, kids)
 			switch {
+			case view == "inbox":
+				// As the terminal's Inbox: the step first, then a few words.
+				// Only that pill: the rest is on the row's own page.
+				step, colour := stepOf(r, kids, s.w.root), yellow
+				if deskOnly(step) {
+					colour = dim
+				}
+				segs = []seg{{step, colour}}
+				reason = gist(r, kids)
 			case view == "projects":
 				segs = projectTag(r, views)
 			case view == "reminders":
@@ -257,7 +271,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 				age = until(left)
 			}
 			d.Lines = append(d.Lines, phoneLine{Card: true, Href: "/row?k=" + url.QueryEscape(rowKey(r)),
-				Name: name, Age: age, Why: why(r, kids), Level: r.Level, Segs: pills(segs), Indent: indent})
+				Name: name, Age: age, Why: reason, Level: r.Level, Segs: pills(segs), Indent: indent})
 		case strings.TrimSpace(plain) == "":
 		case plain == strings.ToUpper(plain) && !strings.ContainsAny(plain, "·%"): // NEEDS YOU, REVIEWS, ...
 			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(strings.TrimSpace(l)), Head: true})
@@ -334,10 +348,17 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 			add("PR change", fmt.Sprintf("%s ago: %s %s", ago(now.Sub(evs[i].At)), evs[i].PR, evs[i].What))
 		}
 	}
-	if p.Link == "" && r.ReviewOf != "" {
-		if m := prRE.FindStringSubmatch(r.ReviewOf); m != nil {
+	// The pull request it reviews, or the one its session named: where
+	// "Open on GitHub" goes for a session's row.
+	for _, pr := range []string{r.ReviewOf, r.SaidPR} {
+		if m := prRE.FindStringSubmatch(pr); p.Link == "" && m != nil {
 			p.Link = fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
 		}
+	}
+	// Its step, and what to do about it from here.
+	if needsUser(r.Level) && r.Kind != "reminder" {
+		step := stepOf(r, kidsOf(rs, r), s.w.root)
+		p.Step, p.StepNote, p.AtDesk = step, phoneStep(step, target(r)), deskOnly(step)
 	}
 	if r.Sandbox != "" {
 		if out, err := s.run("peek", r.Sandbox); err == nil {

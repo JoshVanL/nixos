@@ -123,7 +123,7 @@ once.`,
 			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
 				return writeJSON(os.Stdout, rs, now)
 			}
-			s := screen{now: now}
+			s := screen{now: now, root: root}
 			s.wide, _ = c.Flags().GetBool("wide")
 			s.all, _ = c.Flags().GetBool("all")
 			cols, _ := termSize()
@@ -1089,11 +1089,29 @@ changes and before stopping; a turn that ends without it is sent back once.
   done      the task is complete and nothing is left
 
 The line says what and why, as the user will read it in a list: the question
-you are asking, what blocks you, what there is to review and where. With no
-arguments, print what was last said.`,
+you are asking, what blocks you, what there is to review and where. Keep it
+to a few words; do not repeat the pull request or workspace it is about.
+
+With blocked and review, say which step that leaves the user, with --do. Their
+list shows it and carries it out for them:
+
+  post     a review or replies you staged are ready to post
+  merge    a pull request is ready to merge or approve on GitHub
+  ci       they must act on CI on GitHub: approve its runs, run a job again
+  push     work is ready to commit and push. Name it with --push, once per
+           clone: clone=<directory>,remote=<remote>,branch=<branch>, and
+           message=<file> when something is uncommitted: write the commit
+           message to a file at the top of the workspace. Never commit or
+           push yourself.
+  decide   they must decide or answer something before you can go on
+  read     there is something to read first; name the file in --next
+
+With no arguments, print what was last said.`,
 				Example: `  ws status asking "OK to rename the proto field? It breaks the v1 client"
-  ws status blocked "cannot push: branch is protected" --next "git push fork feat-x from ws cd"
-  ws status review "wave 4 diff ready, 6 files" --next "ws cd, then git diff main"
+  ws status review "request changes, 3 comments" --do post --pr dapr/dapr#10378
+  ws status blocked "CI fix staged" --do push --push clone=cli,remote=fork,branch=feat-x,message=cli-fix.commit.txt
+  ws status blocked "green and approved" --do merge --pr dapr/dapr#11299
+  ws status review "wave 4 plan" --do read --next "PLAN.md at the top of the workspace"
   ws status waiting "CI on the fix" --on ci --pr dapr/dapr#11290
   ws status done "merged; nothing left"`,
 				Args: cobra.MaximumNArgs(2),
@@ -1101,6 +1119,8 @@ arguments, print what was last said.`,
 			next := c.Flags().String("next", "", "the user's exact next step")
 			on := c.Flags().String("on", "", "for waiting: ci, author, reviewer or other")
 			pr := c.Flags().String("pr", "", "the pull request it is about (owner/repo#number or its URL)")
+			do := c.Flags().String("do", "", "the user's step: post, merge, ci, push, decide or read")
+			pushes := c.Flags().StringArray("push", nil, "with --do push, what to commit and push: clone=<directory>,remote=<remote>,branch=<branch>[,message=<file with the commit message>]; once per clone")
 			hook := c.Flags().String("hook", "", "run as a Claude Code hook: prompt or stop")
 			_ = c.Flags().MarkHidden("hook")
 			c.RunE = func(_ *cobra.Command, args []string) error {
@@ -1133,7 +1153,15 @@ arguments, print what was last said.`,
 				if len(args) > 1 {
 					line = args[1]
 				}
-				return setStatus(dir, args[0], line, *next, *on, *pr, time.Now())
+				// Checked before anything is written: a status with a step
+				// that cannot be read would leave the list guessing.
+				if _, _, err := checkAction(*do, *pushes); err != nil {
+					return err
+				}
+				if err := setStatus(dir, args[0], line, *next, *on, *pr, time.Now()); err != nil {
+					return err
+				}
+				return setAction(dir, *do, *pushes)
 			}
 			return c
 		}(),
@@ -1354,6 +1382,159 @@ without your key press.`,
 		accountCmd,
 		askCmd,
 		devCmd,
+		&cobra.Command{
+			Use:   "do <name>",
+			Short: "Carry out the step a row of the Inbox is waiting for",
+			Long: `Do the step a row of the Inbox names, as Enter does there. Which step that
+is comes from what the row's session said (ws status --do), or from what ws
+can see when it did not:
+
+  post     ws post: each reply and the review, after your y
+  push     ws push: the commit shown, then committed and pushed after your y
+  merge    the pull request in the browser, to merge or approve it
+  ci       the pull request in the browser, to act on its CI
+  decide   the session, which waits for your answer
+  fix      ws review: your own pull request's comments and CI, handed to
+           its session
+  review   ws review: the pull request handed to a session
+  read     the session, which has something for you to read
+  look     the row, opened
+
+Nothing is posted or pushed without your y at this terminal.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				rs, _, err := w.collect(time.Now(), false)
+				if err != nil {
+					return err
+				}
+				r, ok := find(rs, args[0])
+				if !ok {
+					return fmt.Errorf("no row named %q (see ws)", args[0])
+				}
+				step := stepOf(r, kidsOf(rs, r), root)
+				run := doCommand(step, r, kidsOf(rs, r))
+				if run == nil {
+					return fmt.Errorf("%s: %s", r.Name(), actionHint(step))
+				}
+				self, err := os.Executable()
+				if err != nil {
+					return err
+				}
+				if r.NextStep != "" && (step == "read" || step == "look" || step == "merge" || step == "ci") {
+					fmt.Printf("%s: %s\n", r.Name(), r.NextStep)
+				}
+				cmd := exec.Command(self, run...)
+				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+				return cmd.Run()
+			},
+		},
+		withFlags(func(c *cobra.Command) {
+			c.Flags().BoolP("dry-run", "n", false, "only list the sessions that would be asked")
+			c.Flags().Duration("every", 5*time.Second, "the pause between one session and the next")
+		}, &cobra.Command{
+			Use:   "restate [name...]",
+			Short: "Ask sessions whose status names no step to say it again with one",
+			Long: `Ask each running session that is blocked or has something for you to
+review, and has not said which step that leaves you, to say its status again
+with --do (and --push for work to commit and push). The Inbox then shows the
+step and Enter can carry it out.
+
+For sessions that said where they stand before ws knew steps; a session's
+turn that ends without one is asked by itself from then on. With names, only
+those sessions. Each is a short turn for the session: they are asked one
+after the other, a few seconds apart.`,
+			ValidArgsFunction: holderNames,
+			RunE: func(c *cobra.Command, args []string) error {
+				dry, _ := c.Flags().GetBool("dry-run")
+				every, _ := c.Flags().GetDuration("every")
+				rs, _, err := w.collect(time.Now(), false)
+				if err != nil {
+					return err
+				}
+				const text = "[ws] Say your status again, with the step it leaves the user: run your last `ws status` once more with `--do` added (post, push, merge, ci, decide or read; `ws status --help` explains each). For work to commit and push, name it with `--push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`, writing the commit message to a file at the top of the workspace first. Keep the line to a few words. Do nothing else: no other work, and do not commit or push."
+				asked := 0
+				for _, r := range restateRows(rs, args) {
+					if dry {
+						fmt.Printf("%-40s %s: %s\n", r.Sandbox, r.Declared, short(r.Line, 70))
+						asked++
+						continue
+					}
+					if asked > 0 {
+						time.Sleep(every)
+					}
+					if err := send(root, sessionsDir, home, r.Sandbox, text); err != nil {
+						fmt.Printf("%-40s NOT asked: %s\n", r.Sandbox, err)
+						continue
+					}
+					fmt.Printf("%-40s asked\n", r.Sandbox)
+					asked++
+				}
+				switch {
+				case asked == 0:
+					fmt.Println("No running session is blocked or to review without a step.")
+				case dry:
+					fmt.Printf("%d would be asked.\n", asked)
+				default:
+					fmt.Printf("%d asked. The Inbox shows their steps as they answer.\n", asked)
+				}
+				return nil
+			},
+		}),
+		&cobra.Command{
+			Use:   "push <workspace>",
+			Short: "Commit and push the work a session staged, after showing it and your y",
+			Long: `Commit and push what a workspace's session left for you, as it named it in
+its status (ws status --do push --push ...). For each clone: the commits the
+remote lacks, what is uncommitted, and the commit message the session wrote
+are shown; on y, ws commits with your sign-off and pushes the branch.
+
+A clone is its session's: its git configuration and hooks could name programs
+to run. So ws does not run git there with them. It commits and pushes from a
+repository of its own that borrows the clone's files and history and none of
+its settings, to the address shown, which must be a repository on GitHub.
+The message committed is the text shown. Never a force push: when the remote
+branch has moved on or the clone was rebased, ws says so and stops. New
+files are listed and left out unless you answer a.
+
+Afterwards the session is told what was pushed, and how to line its clone up
+with it. When the session named nothing to push, this says so and what it
+gave as your next step.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: holderNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				dir, err := pathOf(w, args[0])
+				if err != nil {
+					return err
+				}
+				name := workspaceOf(root, dir)
+				if name == "" {
+					return fmt.Errorf("%s is not a workspace", args[0])
+				}
+				dir = filepath.Join(root, name)
+				d, _ := loadDeclared(dir)
+				if len(d.Push) == 0 {
+					fmt.Printf("The session in %s has not named what to push (ws status --do push --push ...).\n", name)
+					if d.Next != "" {
+						fmt.Printf("Its next step for you: %s\n", d.Next)
+					}
+					fmt.Printf("Ask it to: ws send %s 'say what to push with ws status --do push --push ...'\nOr do it by hand there: ws cd %s (or t on its row in the list)\n", name, name)
+					return nil
+				}
+				if !term(os.Stdin) || !term(os.Stdout) {
+					return fmt.Errorf("ws push asks you to confirm what it commits and pushes, so it runs only on a terminal")
+				}
+				pushed, err := pushWorkspace(dir, d.Push, os.Stdin, os.Stdout)
+				if len(pushed) > 0 {
+					// So that it moves its status on and watches CI.
+					text := "[ws] The user committed and pushed: " + strings.Join(pushed, "; ") + ". Your branch is at that commit now. Say where this stands with ws status."
+					if e := send(root, sessionsDir, home, name, text); e != nil {
+						fmt.Printf("%sThe session was not told (%s): tell it, or its status stays as it was.%s\n", dim, e, reset)
+					}
+				}
+				return err
+			},
+		},
 		withFlags(func(c *cobra.Command) {
 			c.Flags().Bool("json", false, "print the counts as JSON, for scripts and the control Claude")
 		}, &cobra.Command{
@@ -2065,6 +2246,11 @@ type row struct {
 	// (status.go): Eff is "" for a row with no such account.
 	Eff, Declared, Line, NextStep, On, Note string
 	DeclaredAt                              time.Time
+	// The user's step as the session named it (ws status --do), and what
+	// to commit and push when it is that; "" when it did not say.
+	Do     string
+	Push   []pushSpec
+	SaidPR string // the pull request it named with its status (--pr)
 	// Changes on its pull requests ws handed the session that it has not
 	// answered with a status yet (events.go), and when.
 	Woken     string
@@ -2245,6 +2431,10 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				// the line would say the wrong thing.
 				if r.Eff == d.State || r.Note != "" {
 					r.Line, r.NextStep, r.On = d.Line, d.Next, d.On
+					r.Do, r.Push = d.Do, d.Push
+					// The pull request it named is the one its step is
+					// about: what Enter acts on for this row.
+					r.SaidPR = d.PR
 				}
 			}
 		}

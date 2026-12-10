@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -276,8 +277,206 @@ func why(r row, kids []row) string {
 	return lead + ": " + detail
 }
 
-// inbox is the to-do list: only the rows that need the user, numbered in
-// the order to take them, each with why it waits on them beneath.
+// inboxActions are the steps the Inbox lists, in the order it lists them:
+// what other people wait on first, then the user's own, then what is only
+// to be looked at. Each has what Enter does for it (ws do).
+var inboxActions = [][2]string{
+	{"remind", "a reminder: d when it is done, z for an hour later"},
+	{"post", "post what is staged, each part after your y (ws post)"},
+	{"merge", "open the pull request in the browser, to merge or approve it"},
+	{"ci", "open the pull request in the browser, to act on its CI"},
+	{"push", "show the commit, then commit and push after your y (ws push)"},
+	{"decide", "open the session, which waits for your answer"},
+	{"fix", "hand your pull request to its session: the comments and CI on it (ws review)"},
+	{"review", "hand the pull request to a session for a review (ws review)"},
+	{"read", "open the session, which has something for you to read"},
+	{"look", "open it"},
+}
+
+// doCommand is the ws command that carries out a step for a row, nil when
+// there is none (a reminder, or a row with nothing to open).
+func doCommand(step string, r row, kids []row) []string {
+	name, pr := target(r), r.PR
+	if pr == "" {
+		pr = r.ReviewOf
+	}
+	if pr == "" {
+		pr = r.SaidPR
+	}
+	// A project listed for its pull requests stands for the one of them
+	// that has this step, whatever its session last spoke of.
+	if r.Raised {
+		for _, k := range kids {
+			if k.Kind == "github" && needsUser(k.Level) && stepOf(k, nil, "") == step {
+				pr = k.PR
+				break
+			}
+		}
+	}
+	switch {
+	case step == "post" && pr != "":
+		return []string{"post", pr}
+	case step == "push" && r.Workspace != "" && !filepath.IsAbs(r.Workspace):
+		return []string{"push", r.Workspace}
+	case (step == "merge" || step == "ci") && pr != "":
+		return []string{"web", pr}
+	case (step == "review" || step == "fix") && pr != "":
+		return []string{"review", pr}
+	case step == "remind" || name == "":
+		return nil
+	}
+	return []string{"open", name}
+}
+
+// restateRows are the sessions to ask for their step: running in a
+// sandbox, blocked or with something to review, and not having said which
+// step that leaves the user. With names, only those among them.
+func restateRows(rs []row, names []string) []row {
+	var out []row
+	for _, r := range rs {
+		if r.Kind == "github" || r.Sandbox == "" || hostHolder(r.Sandbox) || r.Do != "" {
+			continue
+		}
+		if r.Declared != "blocked" && r.Declared != "review" {
+			continue
+		}
+		// What it said still stands: asked while it shows something else
+		// (a turn running, a question on screen), it would be interrupted.
+		if r.Eff != r.Declared {
+			continue
+		}
+		if len(names) > 0 && !slices.Contains(names, r.Sandbox) && !slices.Contains(names, r.Workspace) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// actionRank is a step's place in the Inbox's order; one ws does not know
+// goes last, with "look".
+func actionRank(a string) int {
+	if i := slices.IndexFunc(inboxActions, func(x [2]string) bool { return x[0] == a }); i >= 0 {
+		return i
+	}
+	return len(inboxActions) - 1
+}
+
+// deskOnly reports whether a step needs the terminal: what is posted or
+// pushed is confirmed there, never from the phone.
+func deskOnly(step string) bool { return step == "post" || step == "push" }
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// phoneStep is what the phone says of a row's step: what to do about it
+// from there, or that it waits for the desk.
+func phoneStep(step, name string) string {
+	switch step {
+	case "post":
+		return "A review or replies are staged. Posting them takes your y at the desk: ws do " + name
+	case "push":
+		return "Work is ready to commit and push. That takes your y at the desk: ws do " + name
+	case "decide":
+		return "It waits for your answer: write it below."
+	case "fix":
+		return "Comments or failing CI on your pull request: Review round hands it to its session."
+	case "review":
+		return "A review nobody has started: Review round hands it to a session."
+	case "merge":
+		return "Ready to merge or approve: Open on GitHub."
+	case "ci":
+		return "Its CI needs you (approve its runs, or run a job again): Open on GitHub."
+	case "read":
+		return "It has something for you to read: see its last message below."
+	}
+	return ""
+}
+
+// actionHint is what Enter does for a step.
+func actionHint(a string) string {
+	return inboxActions[actionRank(a)][1]
+}
+
+// stagedIn reports whether a workspace holds something for `ws post`: a
+// staged review not yet created, or a file of replies.
+var stagedIn memo[bool]
+
+func hasStaged(dir string) bool {
+	return stagedIn.get(dir, 10*time.Second, func() bool {
+		if replies, _ := filepath.Glob(filepath.Join(dir, "replies*.md")); len(replies) > 0 {
+			return true
+		}
+		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
+		for _, d := range reviews {
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() && !exists(d, createdMark) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// stepOf is the user's step for a row that needs them: what its session
+// said (ws status --do), else what ws can work out, so the list is right
+// for sessions that have not said and for rows with none.
+func stepOf(r row, kids []row, root string) string {
+	switch {
+	case r.Kind == "reminder":
+		return "remind"
+	case r.Do != "":
+		return r.Do
+	case r.Eff == "asking" || r.State == "waiting" || r.Stage == "Claude has a question":
+		return "decide"
+	case r.Staged || slices.ContainsFunc(kids, func(k row) bool { return k.Staged }):
+		return "post"
+	case r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && root != "" && hasStaged(filepath.Join(root, r.Workspace)):
+		return "post"
+	case r.Raised:
+		// A project listed for its pull requests: the step is theirs, the
+		// most pressing first.
+		best := "look"
+		for _, k := range kids {
+			if k.Kind == "github" && needsUser(k.Level) {
+				if s := stepOf(k, nil, root); actionRank(s) < actionRank(best) {
+					best = s
+				}
+			}
+		}
+		return best
+	case r.Kind == "github" && (r.State == "ci-fail" || r.State == "reply"):
+		// On the user's own pull request: its session's to deal with.
+		return "fix"
+	case r.Kind == "github" && (r.Stage == "not started" || r.Stage == "nothing staged" || (r.Stage == "" && (r.State == "review" || r.State == "re-review"))):
+		return "review"
+	case r.Kind != "github" && (r.Eff == "blocked" || r.Eff == "review") && holdsWork(r.Workspace):
+		return "push"
+	}
+	return "look"
+}
+
+// leadIn matches what a session's line often starts with, naming again what
+// the row already names: "dapr/dapr#123: ", "PR 122 (codeql bump): ".
+var leadIn = regexp.MustCompile(`^(?:(?:[\w./-]*#\d+|PR \d+|\d{3,6})(?: \([^)]{0,40}\))?(?:,? (?:and )?)?)+:\s+`)
+
+// gist is a row's reason in a few words, for one line of the Inbox.
+func gist(r row, kids []row) string {
+	text := r.Line
+	// A project listed for its pull requests is listed for those, not for
+	// what its session said (as why has it).
+	if r.Note != "" || text == "" || r.Raised {
+		text = why(r, kids)
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	return leadIn.ReplaceAllString(text, "")
+}
+
+// inbox is the to-do list: the rows that need the user, one line each, in
+// the order to take them, each starting with the step it is.
 func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
@@ -294,33 +493,54 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		}
 	}
 	var top []int
-	nameW, tagW, ageW := 0, 0, 0
+	acts := map[int]string{}
+	nameW, tagW, ageW, actW := 0, 0, 0, 0
 	for i, r := range rs {
 		if (r.Parent != "" && leads[r.Parent]) || !needsUser(r.Level) {
 			continue
 		}
 		top = append(top, i)
+		acts[i] = stepOf(r, kidsOf(rs, r), s.root)
+		actW = max(actW, len(acts[i]))
 		nameW = max(nameW, len([]rune(r.Name())))
-		tagW = max(tagW, len([]rune(plainTag(tag(r, kidsOf(rs, r))))))
+		tagW = max(tagW, len([]rune(gist(r, kidsOf(rs, r)))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
 	}
+	// By step, then the one that has waited longest.
+	slices.SortStableFunc(top, func(a, b int) int {
+		if d := actionRank(acts[a]) - actionRank(acts[b]); d != 0 {
+			return d
+		}
+		return rs[a].since().Compare(rs[b].since())
+	})
 	numW := len(fmt.Sprint(len(top)))
+	nameW += actW + 2
 	if room := s.width - numW - 1 - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
 		tagW = min(tagW, max(18, room-nameW))
-		nameW = min(nameW, max(12, room-tagW))
+		nameW = min(nameW, max(actW+2+12, room-tagW))
 	}
 	put(-1, "")
 	if len(top) == 0 {
 		put(-1, s.paint(bold+green, "Nothing needs you."))
 	}
+	// On the phone nothing is posted or pushed (those take a y at a
+	// terminal), so there the list is in two: what can be done from it,
+	// then what waits for the desk.
+	if s.phone {
+		slices.SortStableFunc(top, func(a, b int) int {
+			return btoi(deskOnly(acts[a])) - btoi(deskOnly(acts[b]))
+		})
+	}
 	for n, i := range top {
-		kids := kidsOf(rs, rs[i])
-		put(i, s.rowLine(i, rs[i], rs[i].Name(), tag(rs[i], kids), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
-		reason := strings.Repeat(" ", numW+3) + why(rs[i], kids)
-		if s.width > 0 {
-			reason = short(reason, s.width)
+		if s.phone && (n == 0 || deskOnly(acts[i]) != deskOnly(acts[top[n-1]])) {
+			if deskOnly(acts[i]) {
+				put(-1, "AT THE DESK")
+			} else {
+				put(-1, "YOU CAN DO HERE")
+			}
 		}
-		put(i, s.paint(dim, reason))
+		label := fmt.Sprintf("%-*s  %s", actW, acts[i], rs[i].Name())
+		put(i, s.rowLine(i, rs[i], label, []seg{{gist(rs[i], kidsOf(rs, rs[i])), ""}}, fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
 	}
 	if rest := c[working] + c[quiet]; rest > 0 {
 		put(-1, "")

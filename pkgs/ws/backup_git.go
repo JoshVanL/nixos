@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,17 +42,104 @@ const (
 	untrackedMax = 32 << 20
 )
 
-// gitIn runs git in a clone. It never takes the index lock: a session may
-// be working in the clone at the same moment.
+// A clone belongs to its session: everything in it, its .git/config and
+// hooks included, is whatever the session (or what it was talked into)
+// wrote. Git run there obeys that configuration, and much of it names
+// programs to run: a file-system monitor for `git status`, filters for
+// `git diff`, hooks, the ssh command. Run on the host, git in a clone would
+// run a session's program outside its sandbox.
+//
+// So ws never does. Git in a clone runs in a jail of its own (jailedGit): no
+// network, no home, nothing of the host but the Nix store and the
+// workspace, read-only unless the caller needs to write. What a session
+// planted runs where the session already is.
+
+// jailProbe is whether bwrap is there to jail with, and works: looked up
+// once.
+var jailProbe = sync.OnceValues(func() (string, error) {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return "", nil // no sandboxes on this machine: nothing is jailed, and nothing is a session's
+	}
+	if out, err := exec.Command(bwrap, "--unshare-all", "--die-with-parent", "--dev", "/dev", "--ro-bind", "/nix/store", "/nix/store", "--", gitPath(), "--version").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git cannot be run in a sandbox, and is not run in a session's clone without one: %s", strings.TrimSpace(string(out)))
+	}
+	return bwrap, nil
+})
+
+func gitPath() string {
+	if p, err := exec.LookPath("git"); err == nil {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return real
+		}
+		return p
+	}
+	return "git"
+}
+
+// jailedGit is the command for git in a clone, in its jail. The clone's
+// workspace (its parent: a clone made as a worktree keeps its repository in
+// a sibling) is bound read-only, or writable when write is set; also are
+// bound read-only. Git never takes the index lock: a session may be working
+// in the clone at the same moment.
+func jailedGit(ctx context.Context, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
+	bwrap, err := jailProbe()
+	if err != nil {
+		return nil, err
+	}
+	env := []string{"GIT_OPTIONAL_LOCKS=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "HOME=/tmp", "PATH=" + filepath.Dir(gitPath())}
+	if bwrap == "" {
+		cmd := exec.CommandContext(ctx, gitPath(), append([]string{"-C", clone}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		return cmd, nil
+	}
+	workspace := filepath.Dir(clone)
+	bind := "--ro-bind"
+	if write {
+		bind = "--bind"
+	}
+	jail := []string{
+		"--unshare-all", "--die-with-parent", "--new-session",
+		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+		"--ro-bind", "/nix/store", "/nix/store",
+		bind, workspace, workspace,
+	}
+	for _, p := range also {
+		jail = append(jail, "--ro-bind", p, p)
+	}
+	jail = append(jail, "--clearenv")
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		jail = append(jail, "--setenv", k, v)
+	}
+	jail = append(jail, "--chdir", clone, "--", gitPath())
+	return exec.CommandContext(ctx, bwrap, append(jail, args...)...), nil
+}
+
+// gitIn runs git in a clone, jailed, and returns what it printed.
 func gitIn(clone string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", clone}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd, err := jailedGit(ctx, clone, false, nil, args...)
+	if err != nil {
+		return nil, err
+	}
 	return cmd.Output()
 }
 
-// gitTo runs git in a clone with its output written to a file.
+// gitWrite runs git in a clone, jailed, where it may change the clone:
+// for putting saved work back. also are further paths it may read.
+func gitWrite(clone string, also []string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd, err := jailedGit(ctx, clone, true, also, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.CombinedOutput()
+}
+
+// gitTo runs git in a clone, jailed, with its output written to a file.
 func gitTo(path, clone string, args ...string) error {
 	f, err := os.Create(path)
 	if err != nil {
@@ -59,8 +147,11 @@ func gitTo(path, clone string, args ...string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", clone}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd, err := jailedGit(ctx, clone, false, nil, args...)
+	if err != nil {
+		f.Close()
+		return err
+	}
 	cmd.Stdout = f
 	err = cmd.Run()
 	if cerr := f.Close(); err == nil {
@@ -191,8 +282,9 @@ func backupClone(clone, dst string) (wrote, has bool, err error) {
 	defer os.RemoveAll(tmp)
 
 	if len(strings.TrimSpace(string(unpushed))) > 0 {
-		if out, e := exec.Command("git", "-C", clone, "bundle", "create", "-q", filepath.Join(tmp, "unpushed.bundle"), "--branches", "HEAD", "--not", "--remotes").CombinedOutput(); e != nil {
-			return false, true, fmt.Errorf("git bundle: %s", strings.TrimSpace(string(out)))
+		// To its output, which is written here: the jail can write nowhere.
+		if e := gitTo(filepath.Join(tmp, "unpushed.bundle"), clone, "bundle", "create", "-q", "-", "--branches", "HEAD", "--not", "--remotes"); e != nil {
+			return false, true, fmt.Errorf("git bundle: %w", e)
 		}
 	}
 	if len(head) > 0 { // a clone with no commit yet has nothing to diff against
@@ -371,20 +463,23 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 		bundle := filepath.Join(from, "unpushed.bundle")
 		if exists("", bundle) {
 			// The saved commits may build on what another remote has (a
-			// branch pushed to a fork), which a fresh clone lacks.
-			for _, r := range also {
-				if _, err := gitIn(clone, "remote", "get-url", r[0]); err != nil {
-					_, _ = gitIn(clone, "remote", "add", r[0], r[1])
+			// branch pushed to a fork), which a fresh clone lacks. Those
+			// are the user's to fetch: git here has no network.
+			if out, err := gitWrite(clone, []string{from}, "fetch", "-q", bundle, "+refs/heads/*:refs/ws-backup/*"); err != nil {
+				var fetch []string
+				for _, r := range also {
+					fetch = append(fetch, fmt.Sprintf("git -C %s remote add %s %s; git -C %s fetch %s", clone, r[0], r[1], clone, r[0]))
 				}
-				_, _ = gitIn(clone, "fetch", "-q", r[0])
-			}
-			if out, err := exec.Command("git", "-C", clone, "fetch", "-q", bundle, "+refs/heads/*:refs/ws-backup/*").CombinedOutput(); err != nil {
-				notes = append(notes, fmt.Sprintf("%s: the saved commits could not be read (%s). They build on commits this clone lacks: fetch its other remotes, then run this again.%s",
-					c, oneLine(strings.TrimSpace(string(out))), beside()))
+				hint := "fetch its other remotes"
+				if len(fetch) > 0 {
+					hint = "fetch what they build on (" + strings.Join(fetch, "; ") + ")"
+				}
+				notes = append(notes, fmt.Sprintf("%s: the saved commits could not be read (%s). They build on commits this clone lacks: %s, then run this again.%s",
+					c, oneLine(strings.TrimSpace(string(out))), hint, beside()))
 				continue
 			}
 			// Commits made on no branch, when there were any.
-			_ = exec.Command("git", "-C", clone, "fetch", "-q", bundle, "+HEAD:refs/ws-backup/HEAD").Run()
+			_, _ = gitWrite(clone, []string{from}, "fetch", "-q", bundle, "+HEAD:refs/ws-backup/HEAD")
 			notes = append(notes, fmt.Sprintf("%s: unpushed commits are back, under refs/ws-backup/", c))
 		}
 		status, _ := gitIn(clone, "status", "--porcelain=v1")
@@ -393,17 +488,17 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 			saved := "refs/ws-backup/" + branch
 			if _, err := gitIn(clone, "rev-parse", "--verify", "-q", saved); err == nil {
 				if _, err := gitIn(clone, "rev-parse", "--verify", "-q", "refs/heads/"+branch); err != nil {
-					_, _ = gitIn(clone, "checkout", "-q", "-b", branch, saved)
-				} else if _, err := gitIn(clone, "checkout", "-q", branch); err == nil {
-					_, _ = gitIn(clone, "merge", "-q", "--ff-only", saved)
+					_, _ = gitWrite(clone, nil, "checkout", "-q", "-b", branch, saved)
+				} else if _, err := gitWrite(clone, nil, "checkout", "-q", branch); err == nil {
+					_, _ = gitWrite(clone, nil, "merge", "-q", "--ff-only", saved)
 				}
 			} else {
-				_, _ = gitIn(clone, "checkout", "-q", branch)
+				_, _ = gitWrite(clone, nil, "checkout", "-q", branch)
 			}
 		} else if clean && info["branch"] == "HEAD" {
 			// It was on no branch: back to the saved commit, on none.
 			if _, err := gitIn(clone, "rev-parse", "--verify", "-q", "refs/ws-backup/HEAD"); err == nil {
-				_, _ = gitIn(clone, "checkout", "-q", "--detach", "refs/ws-backup/HEAD")
+				_, _ = gitWrite(clone, nil, "checkout", "-q", "--detach", "refs/ws-backup/HEAD")
 			}
 		}
 		if !exists("", patch) && !exists("", files) {
@@ -417,7 +512,7 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 			continue
 		}
 		if exists("", patch) {
-			if out, err := exec.Command("git", "-C", clone, "apply", "--whitespace=nowarn", patch).CombinedOutput(); err != nil {
+			if out, err := gitWrite(clone, []string{from}, "apply", "--whitespace=nowarn", patch); err != nil {
 				_ = copyFile(patch, clone+".uncommitted.patch")
 				notes = append(notes, fmt.Sprintf("%s: the patch did not apply and was left beside it: %s", c, oneLine(strings.TrimSpace(string(out)))))
 				continue

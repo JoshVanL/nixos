@@ -60,6 +60,8 @@
       "Edit(~/sandbox/workspace/**)",
       "Bash(ws account add *)",
       "Bash(ws post *)",
+      "Bash(ws do *)",
+      "Bash(ws push *)",
       "Bash(ws post)",
       "Bash(ws web *)"
     ]
