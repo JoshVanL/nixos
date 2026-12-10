@@ -349,6 +349,94 @@ func TestMoveText(t *testing.T) {
 	}
 }
 
+// A pull request the user has reviewed, with nothing from its author since,
+// has nothing left for a staged review to say: the session's row is quiet,
+// and ws post asks before making a second review of the same commit.
+func TestAlreadyReviewed(t *testing.T) {
+	node := func(n int, reviews, comments, committed string) string {
+		return fmt.Sprintf(`{"url":"https://github.com/o/r/pull/%d","number":%d,"title":"t","repository":{"nameWithOwner":"o/r"},"author":{"login":"alice"},
+			"reviews":{"nodes":[%s]},"comments":{"nodes":[%s]},"commits":{"nodes":[{"commit":{"committedDate":%q}}]}}`, n, n, reviews, comments, committed)
+	}
+	mine := func(state, at string) string {
+		return fmt.Sprintf(`{"author":{"login":"JoshVanL"},"state":%q,"submittedAt":%q}`, state, at)
+	}
+	said := func(who, at string) string {
+		return fmt.Sprintf(`{"author":{"login":%q},"createdAt":%q}`, who, at)
+	}
+	var reviewed, none ghResult
+	body := `{"data":{"viewer":{"login":"joshvanl"},"search":{"nodes":[` + strings.Join([]string{
+		node(1, mine("APPROVED", "2026-12-10T12:00:00Z"), "", "2026-12-10T09:00:00Z"),                                           // reviewed last
+		node(2, mine("CHANGES_REQUESTED", "2026-12-10T12:00:00Z"), "", "2026-12-10T13:00:00Z"),                                  // pushed since
+		node(3, mine("COMMENTED", "2026-12-10T12:00:00Z"), said("alice", "2026-12-10T14:00:00Z"), "2026-12-10T09:00:00Z"),       // answered since
+		node(4, mine("PENDING", "0001-01-01T00:00:00Z"), "", "2026-12-10T09:00:00Z"),                                            // only a draft
+		node(5, mine("CHANGES_REQUESTED", "2026-12-10T12:00:00Z"), said("bob", "2026-12-10T14:00:00Z"), "2026-12-10T09:00:00Z"), // someone else spoke: still mine
+	}, ",") + `]}}}`
+	if err := json.Unmarshal([]byte(body), &reviewed); err != nil {
+		t.Fatal(err)
+	}
+	ps := pulses(none, none, reviewed)
+	for pr, want := range map[string]string{"o/r#1": "APPROVED", "o/r#2": "", "o/r#3": "", "o/r#4": "", "o/r#5": "CHANGES_REQUESTED"} {
+		if got := ps[pr].Reviewed; got != want {
+			t.Errorf("%s: reviewed %q, want %q", pr, got, want)
+		}
+	}
+	// One asked of the user again is not settled, whatever they said before.
+	if ps := pulses(reviewed, none, reviewed); ps["o/r#1"].Reviewed != "" {
+		t.Error("a pull request whose review was requested again counts as reviewed")
+	}
+
+	// In the list: a session with a review staged for #1 is quiet and says
+	// why; one that asks something, or names another step, is not.
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "r-pr-1", ReviewOf: "o/r#1", State: "idle", Eff: "review", Reviewed: "approved", Since: now},
+		{Kind: "session", Workspace: "merges", SaidPR: "o/r#1", State: "idle", Eff: "review", Do: "merge", Reviewed: "approved", Since: now},
+		{Kind: "session", Workspace: "asks", ReviewOf: "o/r#1", State: "waiting", Eff: "asking", Reviewed: "approved", Since: now},
+		{Kind: "session", Workspace: "r-pr-2", ReviewOf: "o/r#2", State: "idle", Eff: "review", Since: now},
+	}
+	classify(rs, state{}, now)
+	level := map[string]string{}
+	for _, r := range rs {
+		level[r.Workspace] = r.Level
+		if r.Workspace == "r-pr-1" && !strings.Contains(r.Note, "already reviewed this (approved)") {
+			t.Errorf("the quiet row does not say why: %q", r.Note)
+		}
+	}
+	if level["r-pr-1"] != quiet || level["merges"] == quiet || level["asks"] == quiet || level["r-pr-2"] == quiet {
+		t.Errorf("levels: %v", level)
+	}
+
+	// ws post: a review already given of the very commit the pull request
+	// is at.
+	rv := func(who, state, commit string, h int) prReview {
+		r := prReview{State: state, CommitID: commit, SubmittedAt: time.Date(2026, 12, 10, h, 0, 0, 0, time.UTC)}
+		r.User.Login = who
+		return r
+	}
+	all := []prReview{rv("JoshVanL", "CHANGES_REQUESTED", "old", 9), rv("joshvanl", "COMMENTED", "new", 10), rv("JoshVanL", "APPROVED", "new", 11),
+		rv("alice", "APPROVED", "new", 12), {State: "PENDING", CommitID: "new"}, rv("JoshVanL", "DISMISSED", "new", 13)}
+	if r, ok := reviewedAt(all, "JoshVanL", "new"); !ok || r.State != "APPROVED" {
+		t.Errorf("the review of the newest commit: %+v %v", r, ok)
+	}
+	if _, ok := reviewedAt(all[:1], "JoshVanL", "new"); ok {
+		t.Error("a review of an older commit counts for the newest")
+	}
+	if _, ok := reviewedAt(all[3:5], "JoshVanL", "new"); ok {
+		t.Error("someone else's review, or a draft, counts as the user's")
+	}
+
+	// Whatever the step, the pull request it is about is the one opened.
+	if got := stepPR("post", rs[0], nil); got != "o/r#1" {
+		t.Errorf("a review workspace's pull request: %q", got)
+	}
+	if got := stepPR("push", row{Kind: "session", Workspace: "w", SaidPR: "o/r#9"}, nil); got != "o/r#9" {
+		t.Errorf("the pull request a session named: %q", got)
+	}
+	if got := stepPR("decide", row{Kind: "session", Workspace: "w"}, nil); got != "" {
+		t.Errorf("a row about no pull request: %q", got)
+	}
+}
+
 func TestInbox(t *testing.T) {
 	at := func(h int) time.Time { return time.Date(2026, 12, 5, h, 0, 0, 0, time.UTC) }
 	type c = struct {

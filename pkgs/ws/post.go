@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // `ws post <pr>` posts what a session drafted for a pull request: replies to
@@ -210,6 +211,34 @@ func reviewSize(rv stagedReview) string {
 	}
 }
 
+// prReview is a review on a pull request, as GitHub lists them.
+type prReview struct {
+	ID          int64     `json:"id"`
+	State       string    `json:"state"` // PENDING, COMMENTED, APPROVED, CHANGES_REQUESTED, DISMISSED
+	Body        string    `json:"body"`
+	CommitID    string    `json:"commit_id"`
+	SubmittedAt time.Time `json:"submitted_at"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// reviewedAt is the user's newest submitted review of the commit a pull
+// request is at, if they have given one. A draft is none, nor is one that
+// was dismissed.
+func reviewedAt(reviews []prReview, me, head string) (prReview, bool) {
+	var newest prReview
+	for _, r := range reviews {
+		if head == "" || r.CommitID != head || !strings.EqualFold(r.User.Login, me) || r.State == "PENDING" || r.State == "DISMISSED" {
+			continue
+		}
+		if r.SubmittedAt.After(newest.SubmittedAt) {
+			newest = r
+		}
+	}
+	return newest, !newest.SubmittedAt.IsZero()
+}
+
 // quote indents text as a quotation, cut to n lines.
 func quote(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
@@ -262,7 +291,7 @@ func post(w world, name string) error {
 	// First, what the answers ahead will do: which are public at once, and
 	// which only make a draft.
 	if len(ds) > 0 || hasStaged {
-		fmt.Printf("%sFor %s:%s\n", bold, pr, reset)
+		fmt.Printf("%sFor %s:%s  %s\n", bold, pr, reset, link("https://github.com/"+repo+"/pull/"+num))
 		if len(ds) > 0 {
 			fmt.Printf("  %d replies or comments. Each is asked for by itself, and y posts it publicly at once.\n", len(ds))
 		}
@@ -327,20 +356,30 @@ func post(w world, name string) error {
 
 	// A review a session staged on GitHub (the draft-pr-review skill), which
 	// nobody else sees until it is submitted.
-	var reviews []struct {
-		ID    int64  `json:"id"`
-		State string `json:"state"`
-		Body  string `json:"body"`
-		User  struct {
-			Login string `json:"login"`
-		} `json:"user"`
-	}
+	var reviews []prReview
 	if err := ghJSON(&reviews, "repos/"+repo+"/pulls/"+num+"/reviews?per_page=100"); err != nil {
 		return err
 	}
 	pending := false
 	for _, r := range reviews {
 		pending = pending || (r.State == "PENDING" && strings.EqualFold(r.User.Login, me.Login))
+	}
+	// A review the user has already given of the very commit the pull
+	// request is at: a staged one would only say it again.
+	var head struct {
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if hasStaged && !pending && ghJSON(&head, "repos/"+repo+"/pulls/"+num) == nil {
+		if r, ok := reviewedAt(reviews, me.Login, head.Head.SHA); ok {
+			fmt.Printf("\n%sYou have already reviewed %s at its newest commit: %s, %s ago.%s\nA review is staged in %s all the same (%s). Its author has pushed nothing since yours.\n",
+				yellow, pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)), reset, filepath.Base(staged.Dir), reviewSize(staged))
+			if a := ask("Create a second review anyway? [y]es  [N]o: "); a != "y" && a != "yes" {
+				fmt.Println("Left as it is. To drop the staged one: remove " + staged.Dir)
+				hasStaged = false
+			}
+		}
 	}
 
 	// A review a session staged in the workspace: created as a draft, then

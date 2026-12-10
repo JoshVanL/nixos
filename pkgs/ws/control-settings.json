@@ -34,6 +34,8 @@
       "Bash(ws account use *)",
       "Bash(ws account save *)",
       "Bash(ws next *)",
+      "Bash(ws restate)",
+      "Bash(ws restate *)",
       "Bash(ws project new *)",
       "Bash(ws reload)",
       "Bash(ws reload *)",

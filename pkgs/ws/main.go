@@ -1400,6 +1400,9 @@ can see when it did not:
   read     the session, which has something for you to read
   look     the row, opened
 
+Whatever the step, the pull request it is about is opened in the browser
+too, so that what you post, push or decide is read against it.
+
 Nothing is posted or pushed without your y at this terminal.`,
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: holderNames,
@@ -1424,6 +1427,19 @@ Nothing is posted or pushed without your y at this terminal.`,
 				if r.NextStep != "" && (step == "read" || step == "look" || step == "merge" || step == "ci") {
 					fmt.Printf("%s: %s\n", r.Name(), r.NextStep)
 				}
+				// Whatever the step, the pull request it is about is put
+				// in front of the user: what is posted, pushed or decided
+				// is read against it. (A merge or ci step opens it itself.)
+				// Its address is printed in full, first, as a link to click:
+				// the browser may be on another screen, or not have opened.
+				if pr := stepPR(step, r, kidsOf(rs, r)); pr != "" {
+					if url, err := prURL(pr); err == nil {
+						fmt.Printf("%s%s%s  %s\n", bold, pr, reset, link(url))
+						if run[0] != "web" && exec.Command("xdg-open", url).Start() == nil {
+							fmt.Printf("%sOpened in the browser.%s\n", dim, reset)
+						}
+					}
+				}
 				cmd := exec.Command(self, run...)
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 				return cmd.Run()
@@ -1431,7 +1447,9 @@ Nothing is posted or pushed without your y at this terminal.`,
 		},
 		withFlags(func(c *cobra.Command) {
 			c.Flags().BoolP("dry-run", "n", false, "only list the sessions that would be asked")
-			c.Flags().Duration("every", 5*time.Second, "the pause between one session and the next")
+			// Spaced out: each is a turn for a session, and many starting
+			// at once have had their requests dropped.
+			c.Flags().Duration("every", 20*time.Second, "the pause between one session and the next")
 		}, &cobra.Command{
 			Use:   "restate [name...]",
 			Short: "Ask sessions whose status names no step to say it again with one",
@@ -1443,7 +1461,7 @@ step and Enter can carry it out.
 For sessions that said where they stand before ws knew steps; a session's
 turn that ends without one is asked by itself from then on. With names, only
 those sessions. Each is a short turn for the session: they are asked one
-after the other, a few seconds apart.`,
+after the other, 20 seconds apart (--every).`,
 			ValidArgsFunction: holderNames,
 			RunE: func(c *cobra.Command, args []string) error {
 				dry, _ := c.Flags().GetBool("dry-run")
@@ -2223,6 +2241,16 @@ func jobKey(root string, j job) string {
 	return resolve(filepath.Clean(j.Cwd))
 }
 
+// link is an address as a terminal shows a link: its text is the address in
+// full, which terminals that find links by their look also take, and on a
+// terminal it is marked as a hyperlink besides.
+func link(url string) string {
+	if !term(os.Stdout) {
+		return url
+	}
+	return "\033]8;;" + url + "\033\\" + blue + url + reset + "\033]8;;\033\\"
+}
+
 // withFlags returns a command with its flags set up, for one defined where
 // it is added.
 func withFlags(set func(*cobra.Command), c *cobra.Command) *cobra.Command {
@@ -2275,17 +2303,23 @@ type row struct {
 	// Projects: the project's row has Project set and the wave fields; its
 	// GitHub rows have Project and Parent, the name of the row they follow.
 	Project, Parent, Goal, Wave  string
-	WaveN, WavesDone, WavesTotal int       // WaveN is the first wave not ticked, from 1; 0 when all are
-	Lead                         bool      // the row the project's GitHub rows follow
-	Reminder                     string    // a reminder's row: its name
-	ReviewOf                     string    // a review workspace's row: the pull request it reviews
-	PRState                      string    // of ReviewOf, once it is over: "merged" or "closed"
-	LastText                     string    // a session: what Claude last said, for the preview
-	Stage                        string    // a pull request reviewed in its own workspace: how far that is
-	Drafted                      bool      // its review workspace holds a conversation, running or not
-	Staged                       bool      // its review workspace holds a staged review or replies for `ws post`
-	Raised                       bool      // its level was raised by one of its GitHub rows
-	RaisedSince                  time.Time // how long the rows that raised it have waited
+	WaveN, WavesDone, WavesTotal int    // WaveN is the first wave not ticked, from 1; 0 when all are
+	Lead                         bool   // the row the project's GitHub rows follow
+	Reminder                     string // a reminder's row: its name
+	ReviewOf                     string // a review workspace's row: the pull request it reviews
+	PRState                      string // of ReviewOf, once it is over: "merged" or "closed"
+	// The user has already reviewed the pull request this row reviews, and
+	// its author has not pushed or answered since: how ("approved",
+	// "changes requested", "commented") and when. A review a session has
+	// staged for it meanwhile has nothing left to say.
+	Reviewed    string
+	ReviewedAt  time.Time
+	LastText    string    // a session: what Claude last said, for the preview
+	Stage       string    // a pull request reviewed in its own workspace: how far that is
+	Drafted     bool      // its review workspace holds a conversation, running or not
+	Staged      bool      // its review workspace holds a staged review or replies for `ws post`
+	Raised      bool      // its level was raised by one of its GitHub rows
+	RaisedSince time.Time // how long the rows that raised it have waited
 }
 
 // reviewWorkspace reports whether ws is the workspace cdpr makes for
@@ -2535,6 +2569,13 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 
 	for i := range out {
 		out[i].PRState = strings.ToLower(gh.Closed[out[i].ReviewOf])
+		// The pull request it reviews, or the one its session named.
+		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
+			if p, ok := gh.Pulses[pr]; ok && pr != "" && p.Reviewed != "" {
+				out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
+				break
+			}
+		}
 	}
 	classify(out, st, now)
 	return out
@@ -2549,6 +2590,14 @@ func classify(rs []row, st state, now time.Time) {
 		// unless its session is mid-work or asking something.
 		if rs[i].PRState != "" && rs[i].State != "busy" && rs[i].State != "waiting" && rs[i].State != "blocked" && rs[i].Eff != "asking" && rs[i].Eff != "blocked" {
 			rs[i].Level = quiet
+		}
+		// A review staged for a pull request the user has reviewed since,
+		// with nothing new from its author: there is nothing to post. Not
+		// when the session asks something, is blocked, or names a step
+		// that is no posting of a review (a merge, a push, a decision).
+		if r := &rs[i]; r.Reviewed != "" && r.Kind != "github" && r.Eff == "review" && (r.Do == "" || r.Do == "post") && r.State != "busy" && r.State != "waiting" {
+			r.Level = quiet
+			r.Note = "you have already reviewed this (" + r.Reviewed + ") and its author has not pushed or answered since: nothing to post"
 		}
 		// The control session waiting at its prompt is not something to do.
 		if rs[i].Sandbox == controlName && rs[i].State != "waiting" {

@@ -41,7 +41,7 @@ var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "--refresh",
 	"log", "peek", "view", "diff", "project", "help", "progress",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "kill", "next",
-	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind",
+	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
 
 // doorAllows reports whether the door runs a command, and why not.
@@ -60,7 +60,7 @@ func doorAllows(args []string) (bool, string) {
 	// The dev window changes the machine itself, without permission
 	// prompts: the control session may look at it, never type into it,
 	// start it or stop it. Whatever stands before the name ("--", a flag).
-	if slices.Contains([]string{"send", "next", "kill", "start", "resume", "reload", "done", "snooze"}, first) && slices.Contains(args[1:], devName) {
+	if slices.Contains([]string{"send", "next", "kill", "start", "resume", "reload", "done", "snooze", "restate"}, first) && slices.Contains(args[1:], devName) {
 		return false, "the dev window is not the control session's to " + first
 	}
 	return true, ""

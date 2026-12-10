@@ -36,12 +36,17 @@ type prPulse struct {
 	OtherAt      time.Time `json:"other_at,omitzero"`   // newest word from someone else, no bot
 	OtherWho     string    `json:"other_who,omitempty"`
 	OtherOn      string    `json:"other_on,omitempty"` // COMMENTED, APPROVED, CHANGES_REQUESTED, ...
+	// The user has reviewed it, and its author has neither pushed nor
+	// answered since: there is nothing for another review to say. Reviewed
+	// is how (APPROVED, CHANGES_REQUESTED, COMMENTED) and ReviewedAt when.
+	Reviewed   string    `json:"reviewed,omitempty"`
+	ReviewedAt time.Time `json:"reviewed_at,omitzero"`
 }
 
 // pulses is where each pull request of the three inbox searches stands.
 func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 	out := map[string]prPulse{}
-	take := func(res ghResult, own bool) {
+	take := func(res ghResult, own, reviewedByUser bool) {
 		me := res.Data.Viewer.Login
 		for _, pr := range res.Data.Search.Nodes {
 			key := fmt.Sprintf("%s#%d", pr.Repository.NameWithOwner, pr.Number)
@@ -56,12 +61,29 @@ func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 			p.OtherAt, p.OtherWho, p.OtherOn = activity(pr, func(a ghActor) bool {
 				return !strings.EqualFold(a.Login, me) && !isBot(a)
 			})
+			// As the inbox has it for "re-review", the other way round:
+			// the user's review is the last word.
+			if reviewedByUser {
+				mineAt, _, how := activity(pr, func(a ghActor) bool { return strings.EqualFold(a.Login, me) })
+				authorAt, _, _ := activity(pr, func(a ghActor) bool { return strings.EqualFold(a.Login, pr.Author.Login) })
+				var committed time.Time
+				if n := pr.Commits.Nodes; len(n) > 0 {
+					committed = n[0].Commit.CommittedDate
+				}
+				if !mineAt.IsZero() && !committed.After(mineAt) && !authorAt.After(mineAt) {
+					if how == "" {
+						how = "COMMENTED"
+					}
+					p.Reviewed, p.ReviewedAt = how, mineAt
+				}
+			}
 			out[key] = p
 		}
 	}
-	take(mine, true)
-	take(requested, false)
-	take(reviewed, false)
+	take(mine, true, false)
+	// Before reviewed: one asked of the user again is not settled.
+	take(requested, false, false)
+	take(reviewed, false, true)
 	return out
 }
 

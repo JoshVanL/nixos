@@ -293,10 +293,10 @@ var inboxActions = [][2]string{
 	{"look", "open it"},
 }
 
-// doCommand is the ws command that carries out a step for a row, nil when
-// there is none (a reminder, or a row with nothing to open).
-func doCommand(step string, r row, kids []row) []string {
-	name, pr := target(r), r.PR
+// stepPR is the pull request a row's step is about: its own, the one it
+// reviews, or the one its session named; "" for a row about none.
+func stepPR(step string, r row, kids []row) string {
+	pr := r.PR
 	if pr == "" {
 		pr = r.ReviewOf
 	}
@@ -308,11 +308,17 @@ func doCommand(step string, r row, kids []row) []string {
 	if r.Raised {
 		for _, k := range kids {
 			if k.Kind == "github" && needsUser(k.Level) && stepOf(k, nil, "") == step {
-				pr = k.PR
-				break
+				return k.PR
 			}
 		}
 	}
+	return pr
+}
+
+// doCommand is the ws command that carries out a step for a row, nil when
+// there is none (a reminder, or a row with nothing to open).
+func doCommand(step string, r row, kids []row) []string {
+	name, pr := target(r), stepPR(step, r, kids)
 	switch {
 	case step == "post" && pr != "":
 		return []string{"post", pr}
