@@ -1550,6 +1550,11 @@ gave as your next step.`,
 						fmt.Printf("%sThe session was not told (%s): tell it, or its status stays as it was.%s\n", dim, e, reset)
 					}
 				}
+				// All of it pushed: the row leaves the list now, not when
+				// its session has said so.
+				if err == nil && len(pushed) == len(d.Push) {
+					setAside(statePath, name)
+				}
 				return err
 			},
 		},
@@ -2538,7 +2543,8 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 						return true
 					}
 				}
-				return len(findDrafts(dir, r.PR)) > 0
+				left, _ := pendingDrafts(dir, r.PR)
+				return len(left) > 0
 			})
 		}
 		out = append(out, r)

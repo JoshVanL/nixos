@@ -1678,6 +1678,102 @@ func TestBackup(t *testing.T) {
 	}
 }
 
+// What was posted is not offered again: not by ws post, and not by the
+// Inbox, though the file it was drafted in still holds it.
+func TestPostedIsRemembered(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replies := "https://github.com/o/r/pull/7#discussion_r11 (first)\nFixed in abc.\n\nhttps://github.com/o/r/pull/7\nThanks for the review!\n\nhttps://github.com/o/r/pull/8#discussion_r12\nAnother pull request's.\n"
+	if err := os.WriteFile(filepath.Join(dir, "replies-r-7.md"), []byte(replies), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	left, already := pendingDrafts(dir, "o/r#7")
+	if len(left) != 2 || already != 0 {
+		t.Fatalf("before anything is posted: %d left, %d already", len(left), already)
+	}
+	if !hasStagedNow(dir) {
+		t.Fatal("drafts to post are not seen")
+	}
+	// The thread's reply is posted; the comment on the pull request is not.
+	if err := markPosted(dir, left[0]); err != nil {
+		t.Fatal(err)
+	}
+	left, already = pendingDrafts(dir, "o/r#7")
+	if len(left) != 1 || already != 1 || left[0].Thread != 0 {
+		t.Fatalf("after one is posted: %+v, %d already", left, already)
+	}
+	// The same words to another thread, or changed words, are another draft.
+	other := left[0]
+	other.Thread = 99
+	if other.key() == left[0].key() {
+		t.Error("the same words in another place have the same key")
+	}
+	// Everything posted: nothing is left, for that pull request or any,
+	// and a session that still says "post" is no longer a post in the Inbox.
+	all, _ := pendingDrafts(dir, "")
+	if err := markPosted(dir, all...); err != nil {
+		t.Fatal(err)
+	}
+	if left, already := pendingDrafts(dir, ""); len(left) != 0 || already != 3 {
+		t.Fatalf("after all are posted: %d left, %d already", len(left), already)
+	}
+	if hasStagedNow(dir) {
+		t.Error("a workspace with everything posted still has something to post")
+	}
+	r := row{Kind: "session", Workspace: "proj", Sandbox: "proj", Eff: "review", Declared: "review", Do: "post"}
+	stagedIn.forget(dir)
+	if got := stepOf(r, nil, root); got == "post" {
+		t.Errorf("its step is still %q", got)
+	}
+	// A session's other steps are its own to say, and stay.
+	r.Do = "merge"
+	if got := stepOf(r, nil, root); got != "merge" {
+		t.Errorf("a merge became %q", got)
+	}
+}
+
+// A row whose step was carried out leaves the list at once, without the
+// watcher having looked again, and comes back by itself if it still needs
+// the user after a moment.
+func TestSetAside(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	root := t.TempDir()
+	w := world{root: root, statePath: filepath.Join(root, "state.json")}
+	now := time.Now()
+	writeSnapshot(snapshot{At: now, Rows: []row{
+		{Kind: "github", Level: yours, State: "reply", PR: "o/r#7", Since: now.Add(-time.Hour)},
+		{Kind: "session", SessionID: "a", Level: turn, State: "idle", Eff: "review", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now.Add(-time.Hour)},
+		{Kind: "session", SessionID: "b", Level: act, State: "idle", Eff: "blocked", Workspace: "other", Sandbox: "other", Since: now.Add(-time.Hour)},
+	}})
+	setAside(w.statePath, "o/r#7", "r-pr-7", "")
+	s, ok := w.latest(now)
+	if !ok {
+		t.Fatal("no snapshot")
+	}
+	level := map[string]string{}
+	for _, r := range s.Rows {
+		level[r.Name()] = r.Level
+	}
+	if level["o/r#7"] != quiet || level["r-pr-7"] != quiet || level["other"] != act {
+		t.Errorf("at once: %v", level)
+	}
+	// After the moment, what the rows really are shows again.
+	later := now.Add(settleFor + time.Second)
+	writeSnapshot(snapshot{At: later, Rows: []row{{Kind: "session", SessionID: "a", Level: turn, State: "idle", Eff: "review", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now}}})
+	if s, _ := w.latest(later); len(s.Rows) != 1 || s.Rows[0].Level != turn {
+		t.Errorf("after the moment: %+v", s.Rows)
+	}
+}
+
+// hasStagedNow is hasStaged without what it remembered.
+func hasStagedNow(dir string) bool {
+	stagedIn.forget(dir)
+	return hasStaged(dir)
+}
+
 // A status file is the session's to write: what in it ws does not know is
 // dropped, never trusted and never a crash.
 func TestStatusFileIsNotTrusted(t *testing.T) {

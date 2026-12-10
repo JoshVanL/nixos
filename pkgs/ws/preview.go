@@ -121,7 +121,7 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		if r.Workspace != "" {
 			field("Workspace", r.Workspace)
 			dir := filepath.Join(root, r.Workspace)
-			if n := drafts.get(dir+" "+r.PR, 10*time.Second, func() int { return len(findDrafts(dir, r.PR)) }); n > 0 {
+			if n := drafts.get(dir+" "+r.PR, 10*time.Second, func() int { left, _ := pendingDrafts(dir, r.PR); return len(left) }); n > 0 {
 				field("Drafted", fmt.Sprintf("%d replies ready to post: P", n))
 			}
 			if m := prRE.FindStringSubmatch(r.PR); m != nil {

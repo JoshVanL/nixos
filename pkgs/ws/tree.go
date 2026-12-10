@@ -414,7 +414,8 @@ var stagedIn memo[bool]
 
 func hasStaged(dir string) bool {
 	return stagedIn.get(dir, 10*time.Second, func() bool {
-		if replies, _ := filepath.Glob(filepath.Join(dir, "replies*.md")); len(replies) > 0 {
+		// Replies not yet posted: one posted stays in its file.
+		if left, _ := pendingDrafts(dir, ""); len(left) > 0 {
 			return true
 		}
 		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
@@ -431,11 +432,18 @@ func hasStaged(dir string) bool {
 // said (ws status --do), else what ws can work out, so the list is right
 // for sessions that have not said and for rows with none.
 func stepOf(r row, kids []row, root string) string {
+	// A session that said "post" before the user posted it all has nothing
+	// left to post, whatever its status still says: the step is worked out
+	// again, and is no posting.
+	said := r.Do
+	if said == "post" && root != "" && r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && !r.Staged && !hasStaged(filepath.Join(root, r.Workspace)) {
+		said = ""
+	}
 	switch {
 	case r.Kind == "reminder":
 		return "remind"
-	case r.Do != "":
-		return r.Do
+	case said != "":
+		return said
 	case r.Eff == "asking" || r.State == "waiting" || r.Stage == "Claude has a question":
 		return "decide"
 	case r.Staged || slices.ContainsFunc(kids, func(k row) bool { return k.Staged }):

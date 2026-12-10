@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,13 +119,68 @@ func findDrafts(dir, pr string) []draft {
 			return nil
 		}
 		for _, d := range parseDrafts(path, string(b)) {
-			if strings.EqualFold(d.PR, pr) {
+			if pr == "" || strings.EqualFold(d.PR, pr) {
 				out = append(out, d)
 			}
 		}
 		return nil
 	})
 	return out
+}
+
+// What has been posted is remembered per workspace, so that a reply is
+// offered once: the file it was drafted in stays as the session wrote it,
+// and would otherwise have ws post, and the Inbox, ask for it again.
+
+func postedPath(dir string) string { return filepath.Join(dir, ".ws", "posted.json") }
+
+// key names a draft by what it says and where it goes.
+func (d draft) key() string {
+	sum := sha256.Sum256([]byte(strings.ToLower(d.PR) + "\x00" + strconv.FormatInt(d.Thread, 10) + "\x00" + strings.TrimSpace(d.Body)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// loadPosted is the drafts of a workspace already posted, by key, with when.
+func loadPosted(dir string) map[string]int64 {
+	out := map[string]int64{}
+	if b, err := os.ReadFile(postedPath(dir)); err == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	return out
+}
+
+// markPosted records drafts as posted.
+func markPosted(dir string, ds ...draft) error {
+	if len(ds) == 0 {
+		return nil
+	}
+	posted := loadPosted(dir)
+	for _, d := range ds {
+		posted[d.key()] = time.Now().Unix()
+	}
+	b, _ := json.MarshalIndent(posted, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(postedPath(dir)), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", postedPath(dir), os.Getpid())
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, postedPath(dir))
+}
+
+// pendingDrafts is the drafts of a workspace for a pull request ("" for
+// any) that have not been posted, and how many have.
+func pendingDrafts(dir, pr string) (pending []draft, already int) {
+	posted := loadPosted(dir)
+	for _, d := range findDrafts(dir, pr) {
+		if _, ok := posted[d.key()]; ok {
+			already++
+			continue
+		}
+		pending = append(pending, d)
+	}
+	return pending, already
 }
 
 type reviewComment struct {
@@ -282,12 +340,28 @@ func post(w world, name string) error {
 	var ds []draft
 	var staged stagedReview
 	hasStaged := false
+	wsName, wsDir, already := "", "", 0
 	if dir, err := pathOf(w, pr); err == nil {
-		if ws := workspaceOf(w.root, dir); ws != "" {
-			ds = findDrafts(filepath.Join(w.root, ws), pr)
-			staged, hasStaged = findStagedReview(filepath.Join(w.root, ws), num)
+		if wsName = workspaceOf(w.root, dir); wsName != "" {
+			wsDir = filepath.Join(w.root, wsName)
+			// Without what was posted before: asked for once.
+			ds, already = pendingDrafts(wsDir, pr)
+			staged, hasStaged = findStagedReview(wsDir, num)
 		}
 	}
+	if already > 0 {
+		fmt.Printf("%s%d replies or comments drafted for %s are already posted, and not shown again.%s\n", dim, already, pr, reset)
+	}
+	// Once something was posted, its session is told, so that it says where
+	// things stand now and the row leaves the list.
+	defer func() {
+		if posted == 0 || wsName == "" {
+			return
+		}
+		home, _ := os.UserHomeDir()
+		text := fmt.Sprintf("[ws] The user posted %d of what you drafted for %s. Nothing of that is left to post. Say where this stands now with ws status.", posted, pr)
+		_ = send(w.root, w.sessionsDir, home, wsName, text)
+	}()
 	// First, what the answers ahead will do: which are public at once, and
 	// which only make a draft.
 	if len(ds) > 0 || hasStaged {
@@ -310,6 +384,31 @@ func post(w world, name string) error {
 			comments = append(comments, p...)
 		}
 		annotate(ds, comments, me.Login)
+		// A comment on the pull request itself has no thread to look in:
+		// it is already there when the user has said the very same.
+		if slices.ContainsFunc(ds, func(d draft) bool { return d.Thread == 0 }) {
+			var said [][]reviewComment
+			if err := ghJSON(&said, "--paginate", "--slurp", "repos/"+repo+"/issues/"+num+"/comments?per_page=100"); err != nil {
+				return err
+			}
+			for i := range ds {
+				for _, page := range said {
+					for _, c := range page {
+						if ds[i].Thread == 0 && strings.EqualFold(c.User.Login, me.Login) && strings.TrimSpace(c.Body) == strings.TrimSpace(ds[i].Body) {
+							ds[i].Skip = "this comment is already on the pull request"
+						}
+					}
+				}
+			}
+		}
+		// What is found there already is remembered, not shown again.
+		var there []draft
+		for _, d := range ds {
+			if strings.Contains(d.Skip, "already") {
+				there = append(there, d)
+			}
+		}
+		_ = markPosted(wsDir, there...)
 	}
 	for i, d := range ds {
 		fmt.Printf("\n%s[%d/%d] %s%s", bold, i+1, len(ds), pr, reset)
@@ -337,6 +436,11 @@ func post(w world, name string) error {
 				}
 				fmt.Println(green + "Posted." + reset)
 				posted++
+				// As it was drafted, whatever it was edited to here: the
+				// file still holds that, and must not offer it again.
+				if err := markPosted(wsDir, ds[i]); err != nil {
+					fmt.Printf("%sNot remembered as posted (%s): ws post may offer it again; answer n.%s\n", dim, err, reset)
+				}
 				break answer
 			case "n", "no", "":
 				break answer
@@ -441,14 +545,50 @@ func post(w world, name string) error {
 		}
 		fmt.Println(green + "Submitted." + reset)
 		posted++
+		pending = false
 	}
 
+	if len(ds) == 0 && !pending && !hasStaged && already > 0 {
+		fmt.Printf("Nothing left to post for %s: everything drafted for it is already posted.\n", pr)
+		setAside(w.statePath, pr, wsName)
+		return nil
+	}
 	if len(ds) == 0 && !pending && !hasStaged {
 		fmt.Printf("Nothing drafted for %s: no replies or staged review in its workspace, and no draft review on GitHub.\nHave its session draft them: ws open %s (R in the list asks it for a review)\n", pr, pr)
 		return nil
 	}
 	fmt.Printf("\n%d posted.\n", posted)
+	// With nothing left to post, its rows leave the list now, not when the
+	// session and GitHub have caught up.
+	if left, _ := pendingDrafts(wsDir, pr); wsDir != "" && len(left) == 0 && !hasStaged && !pending {
+		setAside(w.statePath, pr, wsName)
+	}
 	return nil
+}
+
+// settleFor is how long a row is put aside once what it asked of the user
+// is done: long enough for its session to say where it stands now, and for
+// GitHub to be read again. What it shows after that is the truth again, so
+// a row that still needs the user comes back by itself.
+const settleFor = 2 * time.Minute
+
+// setAside puts rows aside at once, by name, after their step was carried
+// out. The list applies it without waiting for the watcher.
+func setAside(statePath string, names ...string) {
+	st, err := loadState(statePath)
+	if err != nil {
+		return
+	}
+	if st.Snoozed == nil {
+		st.Snoozed = map[string]int64{}
+	}
+	until := time.Now().Add(settleFor).UnixMilli()
+	for _, n := range names {
+		if n != "" && st.Snoozed[n] < until {
+			st.Snoozed[n] = until
+		}
+	}
+	_ = st.save(statePath)
 }
 
 func indent(s string) string {
