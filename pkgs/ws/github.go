@@ -286,6 +286,18 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 			lastErr = err
 			continue
 		}
+		// Reviews asked of one of the user's teams, not of them by name,
+		// count as theirs when the author is one they named: the people
+		// they work with. Every team request would be a hundred pull
+		// requests of strangers. The inbox does not depend on this one.
+		if q := teamRequests(loadConfig().ReviewAuthors, since); q != "" {
+			var team ghResult
+			if err := ghSearch(tok, ghQuery, q, &team); err == nil {
+				results[0].Data.Search.Nodes = append(results[0].Data.Search.Nodes, team.Data.Search.Nodes...)
+			} else {
+				fmt.Fprintf(os.Stderr, "ws: reviews asked of your teams not read: %s\n", err)
+			}
+		}
 		// The inbox must not depend on this larger search: when it fails,
 		// the last list of own pull requests is kept.
 		var mine myResult
@@ -301,6 +313,24 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 		return inbox(results[0], results[1], results[2]), mine.prs(), pulses(results[0], results[1], results[2]), nil
 	}
 	return nil, nil, nil, lastErr
+}
+
+// teamRequests is the search for open pull requests by these authors that
+// ask the user or one of their teams for a review; "" with no authors. A
+// name that does not read as a login is left out: it goes into a query.
+func teamRequests(authors []string, since string) string {
+	q := "is:pr is:open archived:false review-requested:@me -user-review-requested:@me -author:@me updated:>=" + since
+	n := 0
+	for _, a := range authors {
+		if regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`).MatchString(a) {
+			q += " author:" + a
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return q
 }
 
 // ghSearch runs one GraphQL search with gh, as the token's owner ("" for
@@ -412,13 +442,24 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 	// Review requested from the user personally.
 	me := requested.Data.Viewer.Login
 	for _, pr := range requested.Data.Search.Nodes {
-		since, by := pr.UpdatedAt, pr.Author.Login
+		since, by, byName := pr.UpdatedAt, pr.Author.Login, false
 		for _, e := range pr.TimelineItems.Nodes {
 			if strings.EqualFold(e.RequestedReviewer.Login, me) {
+				since, by, byName = e.CreatedAt, e.Actor.Login, true
+			}
+		}
+		if byName {
+			add(pr, "review", "Review requested by @"+by, since)
+			continue
+		}
+		// Asked of a team the user is in (see teamRequests): since the
+		// newest request that names no person, which is a team's.
+		for _, e := range pr.TimelineItems.Nodes {
+			if e.RequestedReviewer.Login == "" && !e.CreatedAt.IsZero() {
 				since, by = e.CreatedAt, e.Actor.Login
 			}
 		}
-		add(pr, "review", "Review requested by @"+by, since)
+		add(pr, "review", "Review requested of your team by @"+by, since)
 	}
 
 	// The user's own pull requests: someone else spoke last, or CI fails.

@@ -438,6 +438,42 @@ func TestAlreadyReviewed(t *testing.T) {
 	}
 }
 
+// Reviews asked of the user's teams count for the authors they named, and
+// the search is built from those names only when they read as logins.
+func TestTeamRequests(t *testing.T) {
+	if q := teamRequests(nil, "2026-12-01"); q != "" {
+		t.Errorf("with no authors: %q", q)
+	}
+	q := teamRequests([]string{"javier-aliaga", "cicoyle", "bad name", "x author:evil", "-flag", ""}, "2026-12-01")
+	want := "is:pr is:open archived:false review-requested:@me -user-review-requested:@me -author:@me updated:>=2026-12-01 author:javier-aliaga author:cicoyle"
+	if q != want {
+		t.Errorf("got  %q\nwant %q", q, want)
+	}
+	if q := teamRequests([]string{"not a login"}, "2026-12-01"); q != "" {
+		t.Errorf("with no usable author: %q", q)
+	}
+
+	// In the inbox: a request by name says so; one of a team says that, and
+	// is timed by the request.
+	var requested, none ghResult
+	body := `{"data":{"viewer":{"login":"JoshVanL"},"search":{"nodes":[
+		{"url":"https://github.com/o/r/pull/1","number":1,"title":"mine by name","repository":{"nameWithOwner":"o/r"},"author":{"login":"alice"},"updatedAt":"2026-12-10T12:00:00Z",
+		 "timelineItems":{"nodes":[{"createdAt":"2026-12-09T09:00:00Z","actor":{"login":"alice"},"requestedReviewer":{"login":"joshvanl"}}]}},
+		{"url":"https://github.com/o/r/pull/2","number":2,"title":"the team's","repository":{"nameWithOwner":"o/r"},"author":{"login":"javier-aliaga"},"updatedAt":"2026-12-10T12:00:00Z",
+		 "timelineItems":{"nodes":[{"createdAt":"2026-12-09T16:57:45Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{}}]}}
+	]}}}`
+	if err := json.Unmarshal([]byte(body), &requested); err != nil {
+		t.Fatal(err)
+	}
+	items := inbox(requested, none, none)
+	if len(items) != 2 || items[0].Reason != "Review requested by @alice" || items[1].Reason != "Review requested of your team by @javier-aliaga" {
+		t.Fatalf("items: %+v", items)
+	}
+	if got := items[1].Since.UTC().Format(time.RFC3339); got != "2026-12-09T16:57:45Z" {
+		t.Errorf("a team's request is timed %s", got)
+	}
+}
+
 func TestInbox(t *testing.T) {
 	at := func(h int) time.Time { return time.Date(2026, 12, 5, h, 0, 0, 0, time.UTC) }
 	type c = struct {

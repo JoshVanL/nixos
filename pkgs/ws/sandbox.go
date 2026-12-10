@@ -27,6 +27,7 @@ type config struct {
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 	WakeSessions          bool                `json:"wakeSessions"`          // tell sessions when their pull requests change (events.go)
 	Phone                 phoneConfig         `json:"phone"`                 // the list and its notifications on the user's phone (serve.go, notify.go)
+	ReviewAuthors         []string            `json:"reviewAuthors"`         // GitHub logins whose pull requests count as asked of the user when a review is requested of one of their teams
 	Dev                   struct {
 		Dir string `json:"dir"` // where the dev window's Claude and shell run; "" for no dev window
 	} `json:"dev"`

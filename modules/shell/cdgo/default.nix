@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions;
+    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
     dev.dir = cfg.dev.dir;
     progress.summaryAt = cfg.progress.summaryAt;
     inherit (cfg.sandbox) tokens;
@@ -101,6 +101,20 @@ in {
         the author pushes, it conflicts or merges), so that the session does
         the next round by itself. `ws watch-prs off <workspace>` stops it for
         one workspace.
+      '';
+    };
+
+    reviewAuthors = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "octocat" ];
+      description = ''
+        GitHub logins of the people you work with. `ws` lists a pull request
+        to review when a review is requested of you by name. With these, one
+        of theirs also counts when the review is requested of a team you
+        are in, which is how most are asked for. Without the list every
+        team request would count: every pull request to the repositories
+        you maintain.
       '';
     };
 

@@ -31,6 +31,8 @@
       enable = true;
       agents.enable = true;
     };
+    # Whose pull requests are mine to review when one of my teams is asked.
+    shell.cdgo.reviewAuthors = [ "javier-aliaga" "cicoyle" "nelson-parente" ];
     # `ws dev`: Claude and a shell on this configuration, on the host.
     shell.cdgo.dev.dir = "/keep/etc/nixos";
     # The ws list and its notifications on the phone, over Tailscale.
