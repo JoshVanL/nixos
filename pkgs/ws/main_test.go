@@ -3356,6 +3356,25 @@ func TestInstructionsFingerprint(t *testing.T) {
 			base = next
 		}
 	}
+	// A program a hook runs moving in the Nix store (every build of it
+	// does that) is no change to what a session is told: no session is
+	// restarted for it. A different hook is.
+	hooks := func(cmd string) {
+		write(".claude/settings.json", `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"`+cmd+`"}]}]}}`)
+	}
+	hooks("/nix/store/860kd8imlshfvxm9b20m9s47zhmmsvpk-ws-0.1.0/bin/ws status --hook stop")
+	with := instructions(cfg, home)
+	if with == base {
+		t.Error("hooks are not part of the fingerprint")
+	}
+	hooks("/nix/store/px3zj435ajfg93j5zgcgysd57d6ysbcm-ws-0.1.0/bin/ws status --hook stop")
+	if instructions(cfg, home) != with {
+		t.Error("a rebuild of the hook's program changed the fingerprint")
+	}
+	hooks("/nix/store/px3zj435ajfg93j5zgcgysd57d6ysbcm-ws-0.1.0/bin/ws status --hook other")
+	if instructions(cfg, home) == with {
+		t.Error("a different hook left the fingerprint as it was")
+	}
 }
 
 // A workspace's CLAUDE.md follows the template while it is ws's own copy,

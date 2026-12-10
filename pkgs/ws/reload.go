@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,6 +18,10 @@ import (
 // it. Each sandbox remembers the instructions it started with; when those on
 // disk are different, the watcher restarts it, with its conversation carried
 // on, once it is idle and nothing else runs in it.
+
+// storePath matches a path's start in the Nix store, up to the name of what
+// is there: the part that differs from one build to the next.
+var storePath = regexp.MustCompile(`/nix/store/[0-9a-z]{32}-`)
 
 // instructions is a fingerprint of what a session is told at its start: the
 // global CLAUDE.md, the CLAUDE.md new workspaces get, and every skill.
@@ -35,7 +40,10 @@ func instructions(cfg config, home string) string {
 	}
 	if b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json")); err == nil && json.Unmarshal(b, &settings) == nil {
 		if h := strings.TrimSpace(string(settings.Hooks)); h != "" && h != "{}" && h != "null" {
-			add("hooks", settings.Hooks)
+			// Without where a program sits in the Nix store: that changes
+			// with every build of it, which is no change to what a session
+			// is told, and would have every session restarted for it.
+			add("hooks", storePath.ReplaceAll(settings.Hooks, []byte("/nix/store/")))
 		}
 	}
 	skills := filepath.Join(home, ".claude", "skills")

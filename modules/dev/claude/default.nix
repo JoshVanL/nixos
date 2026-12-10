@@ -40,9 +40,14 @@ let
   # prompt marks the start of a turn, and a turn that ends without the
   # session having said where it stands is sent back once to do so. Outside a
   # sandbox the command does nothing.
+  wsBin = "/etc/profiles/per-user/${config.me.username}/bin/ws";
   statusHooks = optionalAttrs (cfg.statusHooks && config.me.shell.cdgo.enable) {
-    UserPromptSubmit = [ { hooks = [ { type = "command"; command = "${pkgs.ws}/bin/ws status --hook prompt"; timeout = 10; } ]; } ];
-    Stop = [ { hooks = [ { type = "command"; command = "${pkgs.ws}/bin/ws status --hook stop"; timeout = 10; } ]; } ];
+    # By the user's profile, not by ws's own path in the store: that one
+    # changes with every build of ws, and a session is restarted when the
+    # hooks it started under differ from those on disk. Every rebuild would
+    # restart every session.
+    UserPromptSubmit = [ { hooks = [ { type = "command"; command = "${wsBin} status --hook prompt"; timeout = 10; } ]; } ];
+    Stop = [ { hooks = [ { type = "command"; command = "${wsBin} status --hook stop"; timeout = 10; } ]; } ];
   };
 
   claudeSettings = pkgs.writeText "claude-settings.json" (builtins.toJSON {
