@@ -2031,6 +2031,66 @@ func TestToPostLooksInTheReviewWorkspace(t *testing.T) {
 	}
 }
 
+// A clone made without file contents, holding a pull request fetched from a
+// remote it does not track: its commits cannot be bundled whole, and the
+// backup must not fail for it on every pass.
+func TestBackupOfAPartialClone(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	for k, v := range map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"} {
+		t.Setenv(k, v)
+	}
+	base := t.TempDir()
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir, "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	origin, fork, work := filepath.Join(base, "origin.git"), filepath.Join(base, "fork.git"), filepath.Join(base, "work")
+	git(base, "init", "-q", "--bare", origin)
+	git(origin, "config", "uploadpack.allowFilter", "true")
+	git(base, "clone", "-q", origin, work)
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "add", ".")
+	git(work, "commit", "-q", "-m", "first")
+	git(work, "push", "-q", "origin", "HEAD:main")
+	// Someone's fork, a commit ahead.
+	git(base, "clone", "-q", "--bare", origin, fork)
+	git(fork, "config", "uploadpack.allowFilter", "true")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\ntheirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "commit", "-q", "-am", "theirs")
+	git(work, "push", "-q", fork, "HEAD:pr")
+
+	clone := filepath.Join(base, "ws", "proj", "repo")
+	if err := os.MkdirAll(filepath.Dir(clone), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(base, "clone", "-q", "--filter=blob:none", "file://"+origin, clone)
+	git(clone, "fetch", "-q", "--filter=blob:none", "file://"+fork, "pr:refs/heads/pr")
+	if err := os.RemoveAll(fork); err != nil { // not to be reached again
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(base, "backup")
+	wrote, has, err := backupClone(clone, dst)
+	if err != nil || !wrote || !has {
+		t.Fatalf("backupClone: wrote=%v has=%v err=%v", wrote, has, err)
+	}
+	if fi, err := os.Stat(filepath.Join(dst, "unpushed.bundle")); err != nil || fi.Size() == 0 {
+		t.Errorf("no bundle: %v", err)
+	}
+	if !exists(dst, "unpushed.partial.txt") {
+		t.Error("nothing says the bundle is without file contents")
+	}
+}
+
 func TestPushOddCases(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")

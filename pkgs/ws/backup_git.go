@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -153,10 +155,15 @@ func gitTo(path, clone string, args ...string) error {
 		f.Close()
 		return err
 	}
-	cmd.Stdout = f
+	var said bytes.Buffer
+	cmd.Stdout, cmd.Stderr = f, &said
 	err = cmd.Run()
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err != nil && said.Len() > 0 {
+		// With what git said: "exit status 1" alone explains nothing.
+		err = fmt.Errorf("%w: %s", err, short(oneLine(plain(said.String())), 300))
 	}
 	return err
 }
@@ -284,8 +291,19 @@ func backupClone(clone, dst string) (wrote, has bool, err error) {
 
 	if len(strings.TrimSpace(string(unpushed))) > 0 {
 		// To its output, which is written here: the jail can write nowhere.
-		if e := gitTo(filepath.Join(tmp, "unpushed.bundle"), clone, "bundle", "create", "-q", "-", "--branches", "HEAD", "--not", "--remotes"); e != nil {
-			return false, true, fmt.Errorf("git bundle: %w", e)
+		bundle := []string{"bundle", "create", "-q", "-", "--branches", "HEAD", "--not", "--remotes"}
+		if e := gitTo(filepath.Join(tmp, "unpushed.bundle"), clone, bundle...); e != nil {
+			// A clone made without file contents (a pull request fetched
+			// to be read) lacks those of commits it only fetched, and git
+			// here has no network to get them. Such commits are someone's
+			// pull request, on GitHub: they are saved without their file
+			// contents, which is all this clone has of them. Work done
+			// here always has its own.
+			if e2 := gitTo(filepath.Join(tmp, "unpushed.bundle"), clone, append(slices.Clone(bundle), "--filter=blob:none")...); e2 != nil {
+				return false, true, fmt.Errorf("git bundle: %w (and without file contents: %v)", e, e2)
+			}
+			note := "unpushed.bundle holds these commits without their file contents: this clone never had them\n(it was made with --filter, and they were fetched from a remote it does not track).\nThey are on GitHub. Fetch it into a clone made with --filter=blob:none.\n\n" + e.Error() + "\n"
+			_ = os.WriteFile(filepath.Join(tmp, "unpushed.partial.txt"), []byte(note), 0o644)
 		}
 	}
 	if len(head) > 0 { // a clone with no commit yet has nothing to diff against
