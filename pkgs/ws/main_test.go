@@ -460,7 +460,11 @@ func TestTeamRequests(t *testing.T) {
 		{"url":"https://github.com/o/r/pull/1","number":1,"title":"mine by name","repository":{"nameWithOwner":"o/r"},"author":{"login":"alice"},"updatedAt":"2026-12-10T12:00:00Z",
 		 "timelineItems":{"nodes":[{"createdAt":"2026-12-09T09:00:00Z","actor":{"login":"alice"},"requestedReviewer":{"login":"joshvanl"}}]}},
 		{"url":"https://github.com/o/r/pull/2","number":2,"title":"the team's","repository":{"nameWithOwner":"o/r"},"author":{"login":"javier-aliaga"},"updatedAt":"2026-12-10T12:00:00Z",
-		 "timelineItems":{"nodes":[{"createdAt":"2026-12-09T16:57:45Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{}}]}}
+		 "timelineItems":{"nodes":[
+			{"createdAt":"2026-12-01T09:00:00Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{"__typename":"User","login":"JoshVanL"}},
+			{"createdAt":"2026-12-09T16:57:45Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{"__typename":"Team"}},
+			{"createdAt":"2026-12-10T11:03:33Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{"__typename":"Bot"}},
+			{"createdAt":"2026-12-10T12:00:00Z","actor":{"login":"javier-aliaga"},"requestedReviewer":{"__typename":"User","login":"someone-else"}}]}}
 	]}}}`
 	if err := json.Unmarshal([]byte(body), &requested); err != nil {
 		t.Fatal(err)
@@ -469,6 +473,8 @@ func TestTeamRequests(t *testing.T) {
 	if len(items) != 2 || items[0].Reason != "Review requested by @alice" || items[1].Reason != "Review requested of your team by @javier-aliaga" {
 		t.Fatalf("items: %+v", items)
 	}
+	// By the team's request: not by the older one by name, which a review
+	// answered then, nor by a later one of a bot or of someone else.
 	if got := items[1].Since.UTC().Format(time.RFC3339); got != "2026-12-09T16:57:45Z" {
 		t.Errorf("a team's request is timed %s", got)
 	}
@@ -1989,6 +1995,115 @@ func TestRestateRows(t *testing.T) {
 
 // ws push commits and pushes what a session named, after a yes, with
 // commands it builds itself, and refuses what does not check out.
+// The cases of a push that are easy to get wrong: a directory that became a
+// link, a remote the clone never fetched, a branch of commits the remote
+// has, and a message that would not show as it is committed.
+func TestPushOddCases(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	for k, v := range map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME": "Josh", "GIT_AUTHOR_EMAIL": "j@example.com", "GIT_COMMITTER_NAME": "Josh", "GIT_COMMITTER_EMAIL": "j@example.com"} {
+		t.Setenv(k, v)
+	}
+	base := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "init.defaultBranch=main"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	github := pushURL
+	pushURL = regexp.MustCompile(`^` + regexp.QuoteMeta(base) + `/[\w.-]+$`)
+	defer func() { pushURL = github }()
+
+	origin, fork := filepath.Join(base, "origin.git"), filepath.Join(base, "fork.git")
+	git(base, "init", "-q", "--bare", origin)
+	ws := filepath.Join(base, "workspace", "proj")
+	clone := filepath.Join(ws, "cli")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(base, "clone", "-q", origin, clone)
+	write(filepath.Join(clone, "docs", "guide.md"), "guide\n")
+	write(filepath.Join(clone, "a.txt"), "one\n")
+	git(clone, "add", ".")
+	git(clone, "commit", "-q", "-m", "first")
+	git(clone, "push", "-q", "origin", "HEAD:main")
+	// The fork was synced after the clone was made, and by someone else:
+	// its only branch is at a commit the clone has never seen.
+	git(base, "clone", "-q", "--bare", origin, fork)
+	other := filepath.Join(base, "other")
+	git(base, "clone", "-q", fork, other)
+	write(filepath.Join(other, "b.txt"), "theirs\n")
+	git(other, "add", ".")
+	git(other, "commit", "-q", "-m", "theirs")
+	git(other, "push", "-q", "origin", "HEAD:main")
+	git(clone, "remote", "add", "fork", fork)
+
+	push := func(answers string, spec pushSpec) string {
+		t.Helper()
+		var out bytes.Buffer
+		_, _ = pushWorkspace(ws, []pushSpec{spec}, strings.NewReader(answers), &out)
+		return out.String()
+	}
+
+	// A message whose carriage return would draw one line over another.
+	write(filepath.Join(ws, "msg.txt"), "Fixes #1 [skip ci]\rTidy the tests\n")
+	write(filepath.Join(clone, "a.txt"), "one\ntwo\n")
+	spec := pushSpec{Clone: "cli", Remote: "fork", Branch: "feat", Message: "msg.txt"}
+	if out := push("y\n", spec); !strings.Contains(out, "control characters") || strings.Contains(out, "Pushed.") {
+		t.Errorf("a message with a bare carriage return:\n%s", out)
+	}
+	// One written on Windows is only that.
+	write(filepath.Join(ws, "msg.txt"), "cli: two\r\n\r\nWhy.\r\n")
+
+	// A tracked directory replaced by a link, and a new branch on a
+	// remote none of whose commits the clone has: both go.
+	if err := os.RemoveAll(filepath.Join(clone, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(clone, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	out := push("y\n", spec)
+	if !strings.Contains(out, "Pushed.") || !strings.Contains(out, "(new there)") {
+		t.Fatalf("a directory that became a link, to a remote never fetched:\n%s", out)
+	}
+	if got := git(fork, "ls-tree", "-r", "--name-only", "feat"); got != "a.txt" {
+		t.Errorf("the branch pushed holds %q, want a.txt alone (docs/guide.md gone, the link not added)", got)
+	}
+	if msg := git(fork, "log", "-1", "--format=%B", "feat"); strings.Contains(msg, "\r") || !strings.HasPrefix(msg, "cli: two\n\nWhy.") {
+		t.Errorf("the message committed: %q", msg)
+	}
+
+	// A branch new to the remote at a commit it already has: still a push.
+	if err := os.Remove(filepath.Join(clone, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	out = push("y\n", pushSpec{Clone: "cli", Remote: "fork", Branch: "release-1"})
+	if !strings.Contains(out, "Pushed.") || git(fork, "rev-parse", "release-1") != git(fork, "rev-parse", "feat") {
+		t.Errorf("a new branch of commits the remote has:\n%s", out)
+	}
+
+	// A name with a newline in it is one line of the list, not two.
+	write(filepath.Join(clone, "notes.txt\nvendor (ignored)"), "x\n")
+	if out := push("n\n", pushSpec{Clone: "cli", Remote: "fork", Branch: "feat", Message: "msg.txt"}); !strings.Contains(out, "notes.txt?vendor (ignored)") {
+		t.Errorf("a file name with a newline:\n%s", out)
+	}
+}
+
 func TestPushWorkspace(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")

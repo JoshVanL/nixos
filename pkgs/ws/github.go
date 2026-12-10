@@ -111,7 +111,7 @@ const ghQuery = `query($q: String!) {
       repository { nameWithOwner }
       author { login __typename }
       timelineItems(last: 20, itemTypes: [REVIEW_REQUESTED_EVENT]) {
-        nodes { ... on ReviewRequestedEvent { createdAt actor { login __typename } requestedReviewer { ... on User { login } } } }
+        nodes { ... on ReviewRequestedEvent { createdAt actor { login __typename } requestedReviewer { __typename ... on User { login } } } }
       }
       reviews(last: 20) { nodes { author { login __typename } state submittedAt } }
       comments(last: 20) { nodes { author { login __typename } createdAt } }
@@ -442,24 +442,24 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 	// Review requested from the user personally.
 	me := requested.Data.Viewer.Login
 	for _, pr := range requested.Data.Search.Nodes {
-		since, by, byName := pr.UpdatedAt, pr.Author.Login, false
+		// The newest request that is the user's: of them by name, or of a
+		// team (see teamRequests). An older one by name was answered by
+		// the review they gave then, and must not date a new one of their
+		// team; one of another person, or of a bot, is not theirs at all.
+		since, reason := pr.UpdatedAt, "Review requested by @"+pr.Author.Login
+		var newest time.Time
 		for _, e := range pr.TimelineItems.Nodes {
-			if strings.EqualFold(e.RequestedReviewer.Login, me) {
-				since, by, byName = e.CreatedAt, e.Actor.Login, true
+			byName, team := strings.EqualFold(e.RequestedReviewer.Login, me), e.RequestedReviewer.Typename == "Team"
+			if (!byName && !team) || e.CreatedAt.Before(newest) {
+				continue
+			}
+			newest, since = e.CreatedAt, e.CreatedAt
+			reason = "Review requested by @" + e.Actor.Login
+			if team {
+				reason = "Review requested of your team by @" + e.Actor.Login
 			}
 		}
-		if byName {
-			add(pr, "review", "Review requested by @"+by, since)
-			continue
-		}
-		// Asked of a team the user is in (see teamRequests): since the
-		// newest request that names no person, which is a team's.
-		for _, e := range pr.TimelineItems.Nodes {
-			if e.RequestedReviewer.Login == "" && !e.CreatedAt.IsZero() {
-				since, by = e.CreatedAt, e.Actor.Login
-			}
-		}
-		add(pr, "review", "Review requested of your team by @"+by, since)
+		add(pr, "review", reason, since)
 	}
 
 	// The user's own pull requests: someone else spoke last, or CI fails.

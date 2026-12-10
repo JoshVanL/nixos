@@ -1515,12 +1515,15 @@ What is committed is what was there when ws looked and showed it to you, and
 the message is the text shown, whatever the session writes meanwhile. What
 the remote already has is asked of the remote. Never a force push: when the
 remote branch has moved on or the clone was rebased, ws says so and stops.
-New files are listed and left out unless you answer a. A clone with a
-repository inside it (a submodule) is not pushed by ws: do that by hand.
+New files are listed and left out unless you answer a; they are read when you
+first answer d or a, and what d showed of them is what a commits. A clone
+with a repository inside it (a submodule) is not pushed by ws: do that by
+hand.
 
 d shows what y would send: the uncommitted changes, each of the branch's own
 commits, and for a merge what the merge itself changed; then the total
-against the remote branch, which counts everything.
+against the remote branch, which counts everything. It is shown without
+colour, so that nothing in a file can hide part of a line.
 
 Afterwards the session is told what was pushed, and how to line its clone up
 with it. When the session named nothing to push, this says so and what it

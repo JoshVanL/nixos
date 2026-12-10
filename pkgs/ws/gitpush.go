@@ -235,16 +235,32 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		return w, fmt.Errorf("%q is not a valid branch name", p.Branch)
 	}
 	if p.Message != "" {
-		path := filepath.Join(workspace, p.Message)
-		// With every link followed: a link in the workspace may point at
-		// any file of the user's, which would then be published.
-		if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() || !under(path, workspace) {
-			return w, fmt.Errorf("the message file %s is missing, not a plain file, or not inside the workspace", p.Message)
+		// Opened once, through a root: a link in the workspace may point
+		// at any file of the user's, which would then be published, and
+		// one checked by name could be swapped for such a link before it
+		// is read.
+		root, e := os.OpenRoot(workspace)
+		if e != nil {
+			return w, e
 		}
-		if w.Text, err = os.ReadFile(path); err != nil || len(bytes.TrimSpace(w.Text)) == 0 || len(w.Text) > 64<<10 {
-			return w, fmt.Errorf("the message file %s is empty, too long or cannot be read", p.Message)
+		f, e := root.Open(p.Message)
+		root.Close()
+		if e != nil {
+			return w, fmt.Errorf("the message file %s is missing, or not inside the workspace", p.Message)
 		}
-		if control(string(w.Text), "\n\t\r") {
+		fi, e := f.Stat()
+		if e == nil && fi.Mode().IsRegular() {
+			w.Text, e = io.ReadAll(io.LimitReader(f, 64<<10+1))
+		}
+		f.Close()
+		if e != nil || !fi.Mode().IsRegular() || len(bytes.TrimSpace(w.Text)) == 0 || len(w.Text) > 64<<10 {
+			return w, fmt.Errorf("the message file %s is not a plain file, is empty, too long or cannot be read", p.Message)
+		}
+		// Shown as text and committed as text: nothing in it that a
+		// terminal would act on. A carriage return alone is such a thing:
+		// what follows it is drawn over what stood before it.
+		w.Text = bytes.ReplaceAll(w.Text, []byte("\r\n"), []byte("\n"))
+		if control(string(w.Text), "\n\t") {
 			return w, fmt.Errorf("the message file %s has control characters in it, which a commit message has no use for", p.Message)
 		}
 	}
@@ -284,7 +300,9 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if e != nil {
 		return w, fmt.Errorf("%s: git status: %w", p.Clone, e)
 	}
-	var paths []string // every path a change touches, as git names it
+	// Every path a change touches, as git names it: those to take as they
+	// are now, and those that are gone.
+	var paths, gone []string
 	entries := strings.Split(string(status), "\x00")
 	for i := 0; i < len(entries); i++ {
 		entry := entries[i]
@@ -297,10 +315,18 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 			w.Untracked = append(w.Untracked, entry[3:])
 		default:
 			w.Changed = append(w.Changed, entry[3:])
-			paths = append(paths, entry[3:])
+			if entry[0] == 'D' || entry[1] == 'D' {
+				gone = append(gone, entry[3:])
+			} else {
+				paths = append(paths, entry[3:])
+			}
 			if entry[0] == 'R' || entry[0] == 'C' {
 				i++ // the name it had before follows as an entry of its own
-				if i < len(entries) {
+				switch {
+				case i >= len(entries):
+				case entry[0] == 'R':
+					gone = append(gone, entries[i])
+				default:
 					paths = append(paths, entries[i])
 				}
 			}
@@ -311,19 +337,21 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	}
 	// Staged now, by name, into ws's own index: what is shown and what is
 	// committed are this, whatever is written in the clone from here on.
-	stage := func(names []string) (string, error) {
-		if _, e := w.out(strings.Join(names, "\x00")+"\x00", "update-index", "--add", "--remove", "-z", "--stdin"); e != nil {
-			return "", fmt.Errorf("%s: staging its changes: %w", p.Clone, e)
-		}
-		return w.out("", "write-tree")
-	}
-	if len(paths) > 0 {
-		if w.tree, err = stage(paths); err != nil {
+	// What is gone is removed without a look at the files: git refuses to
+	// look for one below a link, which is what a directory replaced by a
+	// link leaves of the files it held.
+	if len(gone) > 0 {
+		if err = w.stage(gone, "--force-remove"); err != nil {
 			return w, err
 		}
 	}
-	if len(w.Untracked) > 0 && w.Text != nil {
-		if w.treeNew, err = stage(w.Untracked); err != nil {
+	if len(paths) > 0 {
+		if err = w.stage(paths, "--add", "--remove"); err != nil {
+			return w, err
+		}
+	}
+	if len(w.Changed) > 0 {
+		if w.tree, err = w.out("", "write-tree"); err != nil {
 			return w, err
 		}
 	}
@@ -352,6 +380,16 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		for _, l := range strings.Split(have, "\n") {
 			if f := strings.Fields(l); len(f) >= 2 && f[1] == "commit" {
 				known = append(known, f[0])
+			}
+		}
+	}
+	if tip == "" && len(tips) > 0 && len(known) == 0 {
+		// A branch new to a remote the clone has not fetched of late (a
+		// fork synced since): its main branch is fetched, into ws's own
+		// repository and not the clone, to have something to compare with.
+		if w.git("fetch", "-q", "--no-tags", w.URL, "HEAD").Run() == nil {
+			if sha, e := w.out("", "rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}"); e == nil && sha != "" {
+				known = []string{sha}
 			}
 		}
 	}
@@ -397,6 +435,45 @@ func nonEmptyLines(b []byte) []string {
 		}
 	}
 	return out
+}
+
+// stage brings these paths of the clone into ws's own index.
+func (w pushWork) stage(names []string, how ...string) error {
+	cmd := w.git(append(append([]string{"update-index"}, how...), "-z", "--stdin")...)
+	cmd.Stdin = strings.NewReader(strings.Join(names, "\x00") + "\x00")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: staging its changes: %w: %s", w.Clone, err, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// stageNew stages the new files on top of the changes, once: when they are
+// first asked for, to be shown or committed. Not before: they can be large
+// (a built binary, test output), and most pushes leave them out. What was
+// shown of them is what a then commits.
+func (w *pushWork) stageNew() error {
+	if w.treeNew != "" || !w.canNew() {
+		return nil
+	}
+	err := w.stage(w.Untracked, "--add")
+	if err == nil {
+		w.treeNew, err = w.out("", "write-tree")
+	}
+	return err
+}
+
+// canNew reports whether the new files can be committed too: there are
+// some, and a message to commit them with.
+func (w pushWork) canNew() bool { return len(w.Untracked) > 0 && w.Text != nil }
+
+// names is file names a session chose, one to a line, safe to print: no
+// name can make a line of its own.
+func names(list []string) string {
+	clean := make([]string, len(list))
+	for i, n := range list {
+		clean[i] = strings.NewReplacer("\n", "?", "\t", "?").Replace(plain(n))
+	}
+	return strings.Join(clean, "\n")
 }
 
 // commits is the tree a yes would commit: the tracked changes, or those
@@ -465,10 +542,11 @@ func (w pushWork) lineUp(sha string) bool {
 }
 
 // showDiff shows what a yes would send. Through a pager on a terminal: it
-// can be long, and the pager lets nothing but colours through.
+// can be long. Without colour, so that the pager can show every control
+// character as text: colour codes are enough to hide part of a line.
 func (w pushWork) showDiff(out io.Writer, withNew bool) {
 	show := func(args ...string) {
-		cmd := w.git(append([]string{"-c", "core.pager=less -FRX", "--paginate"}, args...)...)
+		cmd := w.git(append([]string{"-c", "core.pager=less -FX", "-c", "color.ui=never", "--paginate"}, args...)...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, out, out
 		_ = cmd.Run()
 	}
@@ -532,8 +610,8 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 		done := func() bool {
 			defer w.cleanup()
 			commits := w.tree != ""
-			withNew := w.treeNew != ""
-			if !commits && w.AheadAll == 0 && len(w.Untracked) == 0 {
+			withNew := w.canNew()
+			if !commits && w.AheadAll == 0 && len(w.Untracked) == 0 && !w.NewBranch {
 				fmt.Fprintln(out, "Nothing to push: it has no changes, and the remote branch has every commit.")
 				return true
 			}
@@ -553,16 +631,21 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 				fmt.Fprintf(out, "Uncommitted, to be committed (%d files):\n%s\n", len(w.Changed), indent(plain(stat)))
 			}
 			if len(w.Untracked) > 0 {
-				fmt.Fprintf(out, "%sNew files, left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(plain(strings.Join(w.Untracked, "\n"))))
+				fmt.Fprintf(out, "%sNew files, left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(names(w.Untracked)))
 			}
 			if len(w.Nested) > 0 {
-				fmt.Fprintf(out, "%sRepositories inside the clone, never added:%s\n%s\n", yellow, reset, indent(plain(strings.Join(w.Nested, "\n"))))
+				fmt.Fprintf(out, "%sRepositories inside the clone, never added:%s\n%s\n", yellow, reset, indent(names(w.Nested)))
 			}
 			// Shown whenever a commit may be made, also one of only new files.
 			if w.Text != nil && (commits || withNew) {
 				fmt.Fprintf(out, "The commit message (%s), to which your sign-off is added:\n%s\n", plain(w.Message), indent(strings.TrimRight(string(w.Text), "\n")))
 			}
-			plainYes := commits || w.AheadAll > 0 // y alone has something to send
+			// y alone has something to send: a commit to make, commits the
+			// remote lacks, or a branch it lacks (of commits it has).
+			plainYes := commits || w.AheadAll > 0 || w.NewBranch
+			if w.NewBranch && !commits && w.AheadAll == 0 {
+				fmt.Fprintln(out, "The branch is new there, at a commit the remote already has.")
+			}
 			var options []string
 			if plainYes {
 				options = append(options, "[y]es")
@@ -579,7 +662,14 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			for {
 				switch a := ask(fmt.Sprintf("Commit and push %s? %s: ", plain(spec.Clone), strings.Join(options, "  "))); {
 				case (a == "y" || a == "yes") && plainYes, a == "a" && withNew:
-					sha, err := w.send(a == "a", out)
+					var sha string
+					err := error(nil)
+					if a == "a" {
+						err = w.stageNew()
+					}
+					if err == nil {
+						sha, err = w.send(a == "a", out)
+					}
 					if err != nil {
 						fmt.Fprintf(out, "%sFailed: %s. Nothing after it was run.%s\n", red, err, reset)
 						failed++
@@ -594,6 +684,9 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 					pushed = append(pushed, note)
 					return true
 				case a == "d" || a == "diff":
+					if err := w.stageNew(); err != nil {
+						fmt.Fprintf(out, "%sThe new files could not be read, and are not shown: %s%s\n", red, plain(err.Error()), reset)
+					}
 					w.showDiff(out, withNew)
 				case a == "n" || a == "no" || a == "":
 					fmt.Fprintln(out, "Skipped.")

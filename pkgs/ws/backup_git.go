@@ -550,5 +550,10 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 		}
 		notes = append(notes, fmt.Sprintf("%s: uncommitted changes applied, %d new files put back", c, n))
 	}
+	// Printed to the user's terminal, and made of names a session chose
+	// and of what git said of its files: one line each, as plain text.
+	for i, n := range notes {
+		notes[i] = oneLine(plain(n))
+	}
 	return notes
 }
