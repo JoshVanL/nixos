@@ -3,10 +3,12 @@ module github.com/joshvanl/catalyst-cron
 go 1.26.10
 
 require (
-	github.com/dapr/durabletask-go v0.16.0
+	github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac
 	github.com/dapr/go-sdk v1.16.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.10.2
+	google.golang.org/grpc v1.83.2
+	google.golang.org/protobuf v1.36.12
 )
 
 require (
@@ -29,7 +31,5 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260803160001-6ac0973c030d // indirect
-	google.golang.org/grpc v1.83.2 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

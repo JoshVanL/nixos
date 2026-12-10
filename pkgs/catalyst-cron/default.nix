@@ -9,7 +9,7 @@
   version = "0.1.0";
 
   src = ./.;
-  vendorHash = "sha256-8hE+FQ1M/uYKZ+afKJobJmxwr6mO3qu9CwN+29Yu3JM=";
+  vendorHash = "sha256-EbdTnnoDOsCw9XPG4/2SGmNgrViY9FVceLINtpa8dfo=";
 
   nativeBuildInputs = [ installShellFiles ];
   postInstall = ''
@@ -18,7 +18,7 @@
   '';
 
   meta = with lib; {
-    description = "Run systemd units on a cron schedule using Dapr workflows on Diagrid Catalyst";
+    description = "Run systemd units on a cron schedule using workflow schedules on Diagrid Catalyst";
     mainProgram = "catalyst-cron";
   };
 }

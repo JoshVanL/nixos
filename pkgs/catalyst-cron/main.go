@@ -1,6 +1,7 @@
 // catalyst-cron runs systemd units, or workflows of other Catalyst App IDs, on
-// a cron schedule, using Dapr workflows hosted on Diagrid Catalyst in place of
-// systemd timers.
+// a cron schedule, in place of systemd timers. Each job is a workflow
+// schedule on Diagrid Catalyst, which keeps the time; this program keeps the
+// schedules those of its configuration, and is the worker that runs them.
 package main
 
 import (
@@ -21,6 +22,8 @@ import (
 	"github.com/dapr/durabletask-go/workflow"
 	"github.com/dapr/go-sdk/client"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/joshvanl/catalyst-cron/internal/job"
 	"github.com/joshvanl/catalyst-cron/internal/workflows"
@@ -29,7 +32,7 @@ import (
 func main() {
 	root := &cobra.Command{
 		Use:          "catalyst-cron",
-		Short:        "Run systemd units on a cron schedule using Dapr workflows on Diagrid Catalyst",
+		Short:        "Run systemd units on a cron schedule using workflow schedules on Diagrid Catalyst",
 		SilenceUsage: true,
 	}
 	config := root.PersistentFlags().String("config", "/etc/catalyst-cron/jobs.json", "path to JSON list of jobs")
@@ -69,18 +72,46 @@ func serveCmd(config *string) *cobra.Command {
 				return err
 			}
 
-			for _, j := range jobs {
-				id, err := instanceID(j.Name)
+			host, err := os.Hostname()
+			if err != nil {
+				return err
+			}
+			legacy := func(name string) string { return host + "-" + name }
+			err = workflows.Sync(ctx, wf, jobs, legacy)
+			if !errors.Is(err, workflows.ErrNoSchedules) {
 				if err != nil {
 					return err
 				}
-				if err := workflows.Ensure(ctx, wf, id, j); err != nil {
+				<-ctx.Done()
+				return nil
+			}
+
+			// A runtime from before workflow schedules: the jobs keep
+			// running the way they did, on Schedule instances of ours.
+			log.Printf("%v: scheduling each job with a Schedule workflow instance, as before", err)
+			for _, j := range jobs {
+				if err := workflows.Ensure(ctx, wf, legacy(j.Name), j); err != nil {
 					return fmt.Errorf("job %s: %w", j.Name, err)
 				}
 			}
-
-			<-ctx.Done()
-			return nil
+			// Asked again from time to time: the day the runtime has
+			// schedules, the jobs move to them and the instances are ended.
+			// Left side by side, each job would be run by both.
+			for {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(10 * time.Minute):
+				}
+				switch err := workflows.Sync(ctx, wf, jobs, legacy); {
+				case err == nil:
+					log.Printf("the runtime has workflow schedules now: every job is on one")
+					<-ctx.Done()
+					return nil
+				case !errors.Is(err, workflows.ErrNoSchedules):
+					log.Printf("moving the jobs to workflow schedules: %v (tried again in 10 minutes)", err)
+				}
+			}
 		},
 	}
 	cmd.Flags().StringVar(&notifyUser, "notify-user", "", "user to show failures and results to as desktop notifications")
@@ -88,9 +119,10 @@ func serveCmd(config *string) *cobra.Command {
 }
 
 func runCmd(config, envFile *string) *cobra.Command {
+	var force bool
 	cmd := &cobra.Command{
 		Use:   "run <job>",
-		Short: "Run a job now, ahead of its next cron time",
+		Short: "Run a job now, besides its cron times",
 		Args:  cobra.ExactArgs(1),
 		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 			jobs, err := job.Load(*config)
@@ -104,6 +136,7 @@ func runCmd(config, envFile *string) *cobra.Command {
 			return names, cobra.ShellCompDirectiveNoFileComp
 		},
 	}
+	cmd.Flags().BoolVar(&force, "force", false, "start a run even while one of the job is still going")
 
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		jobs, err := job.Load(*config)
@@ -117,15 +150,35 @@ func runCmd(config, envFile *string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		id, err := instanceID(args[0])
-		if err != nil {
-			return err
+		// Not beside a run still going: two of the same job at once would
+		// work on the same thing (a bump's checkout, a backup).
+		if got, err := wf.GetWorkflowSchedule(cmd.Context(), args[0]); err == nil && !force {
+			if run := got.GetSchedule().GetStatus().GetLastRun(); run != nil && run.RuntimeStatus != nil &&
+				(run.GetRuntimeStatus() == workflow.StatusRunning || run.GetRuntimeStatus() == workflow.StatusPending) {
+				return fmt.Errorf("%s is running now (%s); wait for it, or start another beside it with --force", args[0], run.GetInstanceId())
+			}
 		}
-		if err := wf.RaiseEvent(cmd.Context(), id, workflows.RunNowEvent); err != nil {
-			return err
+		// A run now, which leaves the next scheduled one where it was.
+		res, err := wf.TriggerWorkflowSchedule(cmd.Context(), args[0])
+		switch status.Code(err) {
+		case codes.OK:
+			log.Printf("%s: run started as %s, see catalyst-cron list for how it goes", args[0], res.GetInstanceId())
+			return nil
+		case codes.NotFound:
+			return fmt.Errorf("%s has no workflow schedule: is the catalyst-cron service running? (journalctl -u catalyst-cron)", args[0])
+		case codes.Unimplemented:
+			// A runtime from before workflow schedules.
+			id, err := instanceID(args[0])
+			if err != nil {
+				return err
+			}
+			if err := wf.RaiseEvent(cmd.Context(), id, workflows.RunNowEvent); err != nil {
+				return err
+			}
+			log.Printf("%s: run requested, see its custom status for how it went", id)
+			return nil
 		}
-		log.Printf("%s: run requested, see its custom status for how it went", id)
-		return nil
+		return err
 	}
 	return cmd
 }
@@ -155,12 +208,22 @@ func listCmd(config, envFile *string) *cobra.Command {
 				fmt.Fprintln(w, "JOB\tNEXT\tLAST\tSTATUS")
 			}
 			for _, j := range jobs {
-				id, err := instanceID(j.Name)
-				if err != nil {
-					return err
+				var next, last, state, result string
+				res, err := wf.GetWorkflowSchedule(cmd.Context(), j.Name)
+				if status.Code(err) == codes.Unimplemented {
+					// A runtime from before workflow schedules.
+					id, ierr := instanceID(j.Name)
+					if ierr != nil {
+						return ierr
+					}
+					md, merr := wf.FetchWorkflowMetadata(cmd.Context(), id, workflow.WithFetchPayloads(true))
+					next, last, state = schedule(j, md, merr)
+					if wide {
+						result = lastResult(cmd.Context(), wf, j, md)
+					}
+				} else {
+					next, last, state, result = scheduled(j, res.GetSchedule(), err)
 				}
-				md, err := wf.FetchWorkflowMetadata(cmd.Context(), id, workflow.WithFetchPayloads(true))
-				next, last, state := schedule(j, md, err)
 				if !wide {
 					fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", j.Name, next, last, state)
 					continue
@@ -169,8 +232,7 @@ func listCmd(config, envFile *string) *cobra.Command {
 				if j.Workflow != "" {
 					runs = fmt.Sprintf("%s/%s(%s)", j.AppID, j.Workflow, j.Input)
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.Name, j.Cron, runs, next, last, state,
-					truncate(lastResult(cmd.Context(), wf, j, md), 80))
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.Name, j.Cron, runs, next, last, state, truncate(result, 80))
 			}
 			return w.Flush()
 		},
@@ -182,8 +244,75 @@ func listCmd(config, envFile *string) *cobra.Command {
 // timeFormat is short and local: the year and zone are rarely news.
 const timeFormat = "Mon 02 Jan 15:04"
 
+// scheduled is when a job runs next, when it last ran, how that went or how
+// its workflow schedule stands, and what the last run reported: why it
+// failed, or a workflow job's summary.
+func scheduled(j job.Job, s *workflow.WorkflowSchedule, err error) (next, last, state, result string) {
+	next, last, state = "-", "-", "-"
+	switch {
+	case status.Code(err) == codes.NotFound:
+		return "-", "-", "not scheduled", ""
+	case err != nil:
+		return "-", "-", "error: " + err.Error(), ""
+	}
+	// The service has not caught up with the configuration: said after
+	// how the last run went, whatever that is.
+	if s.GetSchedule() != j.Schedule() {
+		defer func() {
+			behind := "still scheduled as " + s.GetSchedule() + " (is the service running?)"
+			if state == "-" {
+				state = behind
+			} else {
+				state += "; " + behind
+			}
+		}()
+	}
+	st := s.GetStatus()
+	if t := st.GetNextRunTime(); t != nil {
+		next = t.AsTime().Local().Format(timeFormat)
+	}
+	if t := st.GetLastRunTime(); t != nil {
+		last = t.AsTime().Local().Format(timeFormat)
+	}
+	if st.GetState() != workflow.WorkflowScheduleStateActive {
+		state = "schedule " + strings.ToLower(strings.TrimPrefix(st.GetState().String(), "WORKFLOW_SCHEDULE_STATE_"))
+		if msg := workflows.FirstLine(st.GetFailureMessage().GetValue()); msg != "" {
+			state += ": " + msg
+		}
+		return next, last, state, ""
+	}
+	run := st.GetLastRun()
+	if run == nil {
+		return next, last, state, ""
+	}
+	took := ""
+	if a, b := run.GetCreatedTimestamp(), run.GetLastUpdatedTimestamp(); a != nil && b != nil {
+		took = " " + b.AsTime().Sub(a.AsTime()).Round(time.Second).String()
+	}
+	// A run that could not be read (purged since, or the read failed) has
+	// no status, which must not be taken for the first of them, running.
+	if run.RuntimeStatus == nil {
+		return next, last, "unknown (its run can no longer be read)", ""
+	}
+	switch run.GetRuntimeStatus() {
+	case workflow.StatusCompleted:
+		state = "ok" + took
+		var res workflows.WorkflowResult
+		if j.Workflow != "" && json.Unmarshal([]byte(run.GetOutput().GetValue()), &res) == nil {
+			result = workflows.FirstLine(res.Summary)
+		}
+	case workflow.StatusRunning, workflow.StatusPending:
+		state = "running"
+	default:
+		state = "failed" + took
+		result = workflows.FirstLine(run.GetFailureDetails().GetErrorMessage())
+	}
+	return next, last, state, result
+}
+
 // schedule is when a job runs next, when it last ran, and how that went or
-// what its Schedule instance is doing.
+// what its Schedule instance is doing. For a runtime from before workflow
+// schedules.
 func schedule(j job.Job, md *workflow.WorkflowMetadata, err error) (next, last, state string) {
 	switch {
 	case errors.Is(err, api.ErrInstanceNotFound):

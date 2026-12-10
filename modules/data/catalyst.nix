@@ -12,6 +12,8 @@ let
     inherit (job) cron;
   } // filterAttrs (_: v: v != null) {
     inherit (job) unit user workflow appId input;
+    # The zone each cron spec is in: a workflow schedule's is UTC unless told.
+    timeZone = config.time.timeZone;
   } // optionalAttrs (agents.enable && job.unit != null) {
     doctor = agents.appId;
   }) cfg.jobs));
@@ -25,7 +27,7 @@ let
 
 in {
   options.me.data.catalyst = {
-    enable = mkEnableOption "schedule jobs with Dapr workflows on Diagrid Catalyst, in place of systemd timers";
+    enable = mkEnableOption "schedule jobs with workflow schedules on Diagrid Catalyst, in place of systemd timers";
 
     appId = mkOption {
       type = types.str;
@@ -137,6 +139,19 @@ in {
 
   config = mkIf cfg.enable (mkMerge [
     {
+      # Each job is a workflow schedule on Catalyst, named after it, and a
+      # schedule's name is at most 30 letters, digits and "-". Caught here,
+      # not when the service starts.
+      assertions = mapAttrsToList (name: _: {
+        assertion = builtins.match "[A-Za-z0-9-]{1,30}" name != null && !(hasPrefix "dapr-internal-schedule-" name);
+        message = "me.data.catalyst.jobs.${name}: a job's name is 1 to 30 letters, digits and '-', not starting with dapr-internal-schedule- (it names its workflow schedule on Catalyst); this one has ${toString (stringLength name)} characters.";
+      }) cfg.jobs ++ [{
+        # Without it the cron specs would be read as UTC, not as this
+        # machine's local time, which is what they are written in.
+        assertion = config.time.timeZone != null;
+        message = "me.data.catalyst: time.timeZone must be set: each job's cron spec is in it.";
+      }];
+
       # For `catalyst-cron run`, and its completion of job names.
       environment.systemPackages = [ pkgs.catalyst-cron ];
       environment.etc = {
