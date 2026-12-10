@@ -210,7 +210,9 @@ func keyAction(key string, r row) action {
 		outside = "a reminder: d when it is done, z to be reminded again in an hour"
 	}
 	switch key {
-	case "enter":
+	// o is enter everywhere, and in the Inbox, where enter does the row's
+	// step, the way to the session itself: to talk to it.
+	case "enter", "o":
 		if name == "" {
 			return action{note: outside}
 		}
@@ -743,8 +745,11 @@ const uiKeys = "tab, 1-9 view   space preview  / filter   s sessions only   a qu
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
                  request its Claude session, prepared if there is none.
-                 Ctrl+\ in a sandbox comes back here.
-  t              a shell on the host in the row's directory (a pull request:
+                 Ctrl+\ in a sandbox comes back here. In the Inbox, enter
+                 does the row's step instead (see tab below).
+  o              open the row's Claude session, to talk to it: what enter
+                 does outside the Inbox, and the way to the session in it
+  t           a shell on the host in the row's directory (a pull request:
                  its clone), for diffs, commits and pushes; exit comes back
   n              ask the row's session for your exact next steps (ws next)
   v, f           view the pull request with comments and checks; its diff
@@ -838,6 +843,10 @@ func (m ui) View() string {
 			// request named only opens the session.
 			if run := doCommand(step, r, kidsOf(m.rs, r)); run != nil && run[0] == "open" && step != "decide" && step != "read" && step != "look" {
 				status = "Enter: open the session (it named no pull request for its " + step + ")"
+			}
+			// Where Enter does something else, how to reach the session.
+			if run := doCommand(step, r, kidsOf(m.rs, r)); target(r) != "" && (run == nil || run[0] != "open") {
+				status += "   ·   o: talk to its Claude session"
 			}
 		}
 	}
