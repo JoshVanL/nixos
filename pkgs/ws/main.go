@@ -1511,9 +1511,16 @@ A clone is its session's: its git configuration and hooks could name programs
 to run. So ws does not run git there with them. It commits and pushes from a
 repository of its own that borrows the clone's files and history and none of
 its settings, to the address shown, which must be a repository on GitHub.
-The message committed is the text shown. Never a force push: when the remote
-branch has moved on or the clone was rebased, ws says so and stops. New
-files are listed and left out unless you answer a.
+What is committed is what was there when ws looked and showed it to you, and
+the message is the text shown, whatever the session writes meanwhile. What
+the remote already has is asked of the remote. Never a force push: when the
+remote branch has moved on or the clone was rebased, ws says so and stops.
+New files are listed and left out unless you answer a. A clone with a
+repository inside it (a submodule) is not pushed by ws: do that by hand.
+
+d shows what y would send: the uncommitted changes, each of the branch's own
+commits, and for a merge what the merge itself changed; then the total
+against the remote branch, which counts everything.
 
 Afterwards the session is told what was pushed, and how to line its clone up
 with it. When the session named nothing to push, this says so and what it
@@ -2576,11 +2583,22 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 	for i := range out {
 		out[i].PRState = strings.ToLower(gh.Closed[out[i].ReviewOf])
 		// The pull request it reviews, or the one its session named.
+		// Only a review the user gave after the session said its piece: one
+		// from before is what the session's work follows on from. And never
+		// while replies it drafted are still unposted: those are not said
+		// by the review, and the user posting some of them is itself the
+		// newest thing they did there.
 		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
-			if p, ok := gh.Pulses[pr]; ok && pr != "" && p.Reviewed != "" {
-				out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
-				break
+			p, ok := gh.Pulses[pr]
+			if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(out[i].DeclaredAt) || out[i].Workspace == "" || filepath.IsAbs(out[i].Workspace) {
+				continue
 			}
+			dir := filepath.Join(root, out[i].Workspace)
+			if drafts.get(dir+" *", 10*time.Second, func() int { left, _ := pendingDrafts(dir, ""); return len(left) }) > 0 {
+				continue
+			}
+			out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
+			break
 		}
 	}
 	classify(out, st, now)

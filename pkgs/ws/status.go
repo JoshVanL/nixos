@@ -74,8 +74,15 @@ func loadDeclared(dir string) (declared, bool) {
 	if err != nil || json.Unmarshal(b, &d) != nil {
 		return declared{}, false
 	}
-	// The file is the session's to write: a step ws does not know is no
-	// step, and a push that does not read as one is none.
+	// The file is the session's to write. Its words are shown in the list
+	// and on the screens where the user confirms things: never with a
+	// control character, which could redraw what is shown there.
+	d.Line, d.Next = strings.Join(strings.Fields(plain(d.Line)), " "), strings.TrimSpace(plain(d.Next))
+	if control(d.On, "") || control(d.PR, "") || control(d.State, "") {
+		return declared{}, false
+	}
+	// A step ws does not know is no step, and a push that does not read
+	// as one is none.
 	if !knownAction(d.Do) {
 		d.Do, d.Push = "", nil
 	}

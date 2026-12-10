@@ -464,7 +464,7 @@ func post(w world, name string) error {
 	if err := ghJSON(&reviews, "repos/"+repo+"/pulls/"+num+"/reviews?per_page=100"); err != nil {
 		return err
 	}
-	pending := false
+	pending, declined := false, false
 	for _, r := range reviews {
 		pending = pending || (r.State == "PENDING" && strings.EqualFold(r.User.Login, me.Login))
 	}
@@ -481,7 +481,7 @@ func post(w world, name string) error {
 				yellow, pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)), reset, filepath.Base(staged.Dir), reviewSize(staged))
 			if a := ask("Create a second review anyway? [y]es  [N]o: "); a != "y" && a != "yes" {
 				fmt.Println("Left as it is. To drop the staged one: remove " + staged.Dir)
-				hasStaged = false
+				declined = true
 			}
 		}
 	}
@@ -489,6 +489,7 @@ func post(w world, name string) error {
 	// A review a session staged in the workspace: created as a draft, then
 	// read and submitted by the user in the browser.
 	switch {
+	case declined: // the user said not to: it stays staged, and is not made
 	case hasStaged && pending:
 		fmt.Printf("\n%sA review is staged in %s, but you already have a draft review on %s and GitHub allows one.%s\nSubmit or discard that one first (below, or in the browser).\n", yellow, filepath.Base(staged.Dir), pr, reset)
 	case hasStaged:

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -330,18 +331,26 @@ func backupClone(clone, dst string) (wrote, has bool, err error) {
 // tar at path: each up to backupMax, all together up to untrackedMax. No
 // file is written when none qualifies.
 func tarFiles(path, dir string, names []string) error {
+	// Through a root: a name is the session's, and a directory in its way
+	// may be a link out of the clone, to a file of the user's that would
+	// then be saved, and uploaded, as the session's.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	var tw *tar.Writer
 	var f *os.File
 	total := int64(0)
 	for _, name := range names {
-		if name == "" {
+		if name == "" || !filepath.IsLocal(name) {
 			continue
 		}
-		fi, err := os.Lstat(filepath.Join(dir, name))
+		fi, err := root.Lstat(name)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > backupMax || total+fi.Size() > untrackedMax {
 			continue
 		}
-		in, err := os.Open(filepath.Join(dir, name))
+		in, err := root.Open(name)
 		if err != nil {
 			continue
 		}
@@ -368,7 +377,7 @@ func tarFiles(path, dir string, names []string) error {
 	if tw == nil {
 		return nil
 	}
-	err := tw.Close()
+	err = tw.Close()
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -383,6 +392,14 @@ func untarNew(path, dir string) (int, error) {
 		return 0, err
 	}
 	defer f.Close()
+	// Through a root: a directory on a file's way may be a link out of the
+	// clone (one the saved commit itself put there), and the file would
+	// be written wherever it leads.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
 	tr := tar.NewReader(f)
 	n := 0
 	for {
@@ -397,16 +414,14 @@ func untarNew(path, dir string) (int, error) {
 		if !filepath.IsLocal(hdr.Name) || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		dst := filepath.Join(dir, hdr.Name)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return n, err
+		if parent := filepath.Dir(hdr.Name); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				continue // its place leads out of the clone, or is a file
+			}
 		}
-		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(hdr.Mode).Perm())
-		if os.IsExist(err) {
-			continue
-		}
+		out, err := root.OpenFile(hdr.Name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(hdr.Mode).Perm())
 		if err != nil {
-			return n, err
+			continue // already there, or its place leads out of the clone
 		}
 		_, err = io.Copy(out, tr)
 		if cerr := out.Close(); err == nil {
@@ -456,8 +471,15 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 			}
 			return " Its uncommitted changes were left beside it: " + strings.Join(left, ", ") + "."
 		}
+		// An address or a name is repeated only when it is plainly one: what
+		// was saved came from the session's clone, and the user may paste
+		// what is printed here into a shell.
 		if !exists(clone, ".git") {
-			notes = append(notes, fmt.Sprintf("%s: not there. Clone it first (git clone %s %s), then run this again", c, info["remote"], clone))
+			how := "its address was not saved as a repository on GitHub: see HEAD.txt in " + from
+			if pushURL.MatchString(info["remote"]) {
+				how = "git clone " + shellQuote(info["remote"]) + " " + shellQuote(clone)
+			}
+			notes = append(notes, fmt.Sprintf("%s: not there. Clone it first (%s), then run this again", plain(c), how))
 			continue
 		}
 		bundle := filepath.Join(from, "unpushed.bundle")
@@ -466,16 +488,20 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 			// branch pushed to a fork), which a fresh clone lacks. Those
 			// are the user's to fetch: git here has no network.
 			if out, err := gitWrite(clone, []string{from}, "fetch", "-q", bundle, "+refs/heads/*:refs/ws-backup/*"); err != nil {
+				// In the session's sandbox, not on the host: git in the
+				// clone obeys the clone's own configuration.
 				var fetch []string
 				for _, r := range also {
-					fetch = append(fetch, fmt.Sprintf("git -C %s remote add %s %s; git -C %s fetch %s", clone, r[0], r[1], clone, r[0]))
+					if regexp.MustCompile(`^[\w.-]+$`).MatchString(r[0]) && pushURL.MatchString(r[1]) {
+						fetch = append(fetch, fmt.Sprintf("git remote add %s %s; git fetch %s", shellQuote(r[0]), shellQuote(r[1]), shellQuote(r[0])))
+					}
 				}
-				hint := "fetch its other remotes"
+				hint := "have its session fetch the clone's other remotes"
 				if len(fetch) > 0 {
-					hint = "fetch what they build on (" + strings.Join(fetch, "; ") + ")"
+					hint = "have its session fetch what they build on, or run in the clone from a shell in its sandbox (ws open, never on the host): " + strings.Join(fetch, "; ")
 				}
-				notes = append(notes, fmt.Sprintf("%s: the saved commits could not be read (%s). They build on commits this clone lacks: %s, then run this again.%s",
-					c, oneLine(strings.TrimSpace(string(out))), hint, beside()))
+				notes = append(notes, fmt.Sprintf("%s: the saved commits could not be read (%s). They build on commits this clone lacks: %s. Then run this again.%s",
+					plain(c), plain(oneLine(strings.TrimSpace(string(out)))), hint, beside()))
 				continue
 			}
 			// Commits made on no branch, when there were any.

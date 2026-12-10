@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -19,7 +20,7 @@ import (
 //
 // This runs on the host with the user's credentials, on a clone that is a
 // session's: its files, its .git/config and its hooks are whatever the
-// session wrote. Two rules follow, and everything here keeps them:
+// session wrote. These rules follow, and everything here keeps them:
 //
 //   - The session says what to push as data (a pushSpec in its status),
 //     never as a command, and every part is checked.
@@ -28,10 +29,14 @@ import (
 //     repository of ws's own, made for the occasion, that borrows the
 //     clone's objects and working files and nothing else of it. What is read
 //     from the clone itself (its HEAD, its remote's address) is read in the
-//     jail (backup_git.go).
-//
-// And the user is shown what their y will do: the address pushed to, the
-// commits, the diff, the message, as the very bytes that are then used.
+//     jail (backup_git.go). A clone with a repository nested in it is
+//     refused: git would step into that one with its configuration.
+//   - What is shown is what is sent. The changes are staged once, into
+//     ws's own index, before anything is asked; the diff shown is of that,
+//     and the commit is of that, whatever the session writes meanwhile. The
+//     message is read once. What the remote already has is asked of the
+//     remote. And nothing a session wrote reaches the terminal with a
+//     control character in it.
 
 // pushSpec is one clone's work to commit and push.
 type pushSpec struct {
@@ -43,13 +48,32 @@ type pushSpec struct {
 
 const pushForm = "--push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file>]"
 
+// control reports whether s has a control character other than those
+// allowed: what could move a terminal's cursor or rewrite what it shows.
+func control(s string, allowed string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return (r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0)) && !strings.ContainsRune(allowed, r)
+	})
+}
+
+// plain is text a session wrote, made safe to print: its control characters
+// (but newlines and tabs) shown as "?".
+func plain(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 // validate checks the fields as written, before anything on disk is looked
-// at: each must be a plain name, with nothing in it that git or a path
-// could read as more than that.
+// at: each must be a plain name, with nothing in it that git, a path or a
+// terminal could read as more than that.
 func (p pushSpec) validate() error {
 	for name, v := range map[string]string{"clone": p.Clone, "remote": p.Remote, "branch": p.Branch, "message": p.Message} {
-		if strings.ContainsAny(v, ",=\x00\n\r \t") || strings.HasPrefix(v, "-") {
-			return fmt.Errorf("--push: %s %q must be a plain name (no spaces, commas, = or leading -)", name, v)
+		if strings.ContainsAny(v, ",= ") || control(v, "") || strings.HasPrefix(v, "-") {
+			return fmt.Errorf("--push: %s %q must be a plain name (no spaces, commas, =, control characters or leading -)", name, v)
 		}
 	}
 	switch {
@@ -111,6 +135,12 @@ func under(path, dir string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// emptyTree is the tree with nothing in it, which every repository knows.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// aheadShown is how many of the commits the remote lacks are listed.
+const aheadShown = 30
+
 // pushWork is a pushSpec checked against what is on disk, with what there
 // is to send and the repository of ws's own to send it from.
 type pushWork struct {
@@ -119,11 +149,18 @@ type pushWork struct {
 	URL       string   // where the remote is: what is pushed to
 	Text      []byte   // the commit message, read once
 	Changed   []string // tracked files with uncommitted changes
-	Untracked []string
-	Ahead     []string // commits the remote branch lacks, newest first, a line each
-	NewBranch bool     // the remote has no such branch yet (or could not be asked)
+	Untracked []string // new files, not ignored
+	Nested    []string // repositories inside the clone: never added
+	Ahead     []string // commits the remote branch lacks, newest first, a line each, at most aheadShown
+	AheadAll  int      // how many it lacks in all
+	NewBranch bool     // the remote has no such branch yet
 	gitDir    string   // ws's own repository
 	was       string   // the commit the clone is at
+	base      string   // what the remote has of this branch's history: its tip, or where a new branch leaves the remote's others
+	lacks     []string // the revisions that name the commits the remote lacks
+	// What a yes commits, staged when the clone was checked: its tracked
+	// changes, and those with the new files besides. "" for nothing.
+	tree, treeNew string
 }
 
 // git is a git command in ws's own repository, on the clone's working
@@ -133,11 +170,21 @@ func (w pushWork) git(args ...string) *exec.Cmd {
 	base := []string{
 		"--git-dir=" + w.gitDir, "--work-tree=" + w.Dir,
 		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-		"-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=user", "-c", "core.pager=cat",
+		"-c", "diff.ignoreSubmodules=all", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=user", "-c", "core.pager=cat",
 	}
 	cmd := exec.Command(gitPath(), append(base, args...)...)
 	cmd.Dir = w.Dir
 	return cmd
+}
+
+// out runs a git command of w.git and returns what it printed, trimmed.
+func (w pushWork) out(stdin string, args ...string) (string, error) {
+	cmd := w.git(args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	b, err := cmd.Output()
+	return strings.TrimSpace(string(b)), err
 }
 
 // pushRan records the git commands run to commit and push, for the tests
@@ -145,9 +192,9 @@ func (w pushWork) git(args ...string) *exec.Cmd {
 var pushRan [][]string
 
 // check validates a pushSpec against its workspace, makes the repository
-// to work from, and reads what there is to commit and push. Every refusal
-// is here, before anything is asked. The caller removes the repository
-// (cleanup).
+// to work from, stages what would be committed, and asks the remote what
+// it has. Every refusal is here, before anything is asked of the user. The
+// caller removes the repository (cleanup).
 func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if err := p.validate(); err != nil {
 		return w, err
@@ -164,14 +211,16 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	}
 	objects := filepath.Join(strings.TrimSpace(string(common)), "objects")
 	if !under(objects, workspace) {
-		return w, fmt.Errorf("%s keeps its repository outside the workspace (%s)", p.Clone, objects)
+		return w, fmt.Errorf("%s keeps its repository outside the workspace", p.Clone)
 	}
 	head, err := gitIn(w.Dir, "rev-parse", "-q", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return w, fmt.Errorf("%s has no commit yet", p.Clone)
 	}
-	sha := strings.TrimSpace(string(head))
-	w.was = sha
+	w.was = strings.TrimSpace(string(head))
+	if !regexp.MustCompile(`^[0-9a-f]{40,64}$`).MatchString(w.was) {
+		return w, fmt.Errorf("%s: its HEAD does not read as a commit", p.Clone)
+	}
 	url, _ := gitIn(w.Dir, "config", "--get", "remote."+p.Remote+".pushurl")
 	if len(bytes.TrimSpace(url)) == 0 {
 		if url, err = gitIn(w.Dir, "config", "--get", "remote."+p.Remote+".url"); err != nil {
@@ -180,7 +229,7 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	}
 	w.URL = strings.TrimSpace(string(url))
 	if !pushURL.MatchString(w.URL) {
-		return w, fmt.Errorf("%s: remote %q is at %q, which is not a repository on GitHub: ws does not push there", p.Clone, p.Remote, w.URL)
+		return w, fmt.Errorf("%s: remote %q is at %q, which is not a repository on GitHub: ws does not push there", p.Clone, p.Remote, plain(w.URL))
 	}
 	if err := exec.Command(gitPath(), "check-ref-format", "--branch", p.Branch).Run(); err != nil {
 		return w, fmt.Errorf("%q is not a valid branch name", p.Branch)
@@ -194,6 +243,9 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		}
 		if w.Text, err = os.ReadFile(path); err != nil || len(bytes.TrimSpace(w.Text)) == 0 || len(w.Text) > 64<<10 {
 			return w, fmt.Errorf("the message file %s is empty, too long or cannot be read", p.Message)
+		}
+		if control(string(w.Text), "\n\t\r") {
+			return w, fmt.Errorf("the message file %s has control characters in it, which a commit message has no use for", p.Message)
 		}
 	}
 
@@ -212,45 +264,122 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if err = os.WriteFile(filepath.Join(w.gitDir, "objects", "info", "alternates"), []byte(objects+"\n"), 0o644); err != nil {
 		return w, err
 	}
-	for _, args := range [][]string{{"update-ref", "refs/heads/ws-push", sha}, {"symbolic-ref", "HEAD", "refs/heads/ws-push"}, {"read-tree", "HEAD"}} {
+	for _, args := range [][]string{{"update-ref", "refs/heads/ws-push", w.was}, {"symbolic-ref", "HEAD", "refs/heads/ws-push"}, {"read-tree", "HEAD"}} {
 		if out, e := w.git(args...).CombinedOutput(); e != nil {
-			return w, fmt.Errorf("%s: git %s: %s", p.Clone, args[0], strings.TrimSpace(string(out)))
+			return w, fmt.Errorf("%s: git %s: %s", p.Clone, args[0], plain(strings.TrimSpace(string(out))))
+		}
+	}
+	// A repository inside the clone, as a submodule: git would run in it
+	// with its own configuration to see what changed there.
+	tree, e := w.out("", "ls-tree", "-r", "HEAD")
+	if e != nil {
+		return w, fmt.Errorf("%s: git ls-tree: %w", p.Clone, e)
+	}
+	for _, l := range strings.Split(tree, "\n") {
+		if strings.HasPrefix(l, "160000 ") {
+			return w, fmt.Errorf("%s has a repository inside it (a submodule): ws does not commit or push such a clone; do it by hand from a shell there", p.Clone)
 		}
 	}
 	status, e := w.git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all").Output()
 	if e != nil {
 		return w, fmt.Errorf("%s: git status: %w", p.Clone, e)
 	}
+	var paths []string // every path a change touches, as git names it
 	entries := strings.Split(string(status), "\x00")
 	for i := 0; i < len(entries); i++ {
 		entry := entries[i]
 		switch {
 		case len(entry) < 4:
+		case strings.HasPrefix(entry, "??") && strings.HasSuffix(entry, "/"):
+			// A directory listed whole is a repository of its own.
+			w.Nested = append(w.Nested, entry[3:])
 		case strings.HasPrefix(entry, "??"):
 			w.Untracked = append(w.Untracked, entry[3:])
 		default:
 			w.Changed = append(w.Changed, entry[3:])
+			paths = append(paths, entry[3:])
 			if entry[0] == 'R' || entry[0] == 'C' {
 				i++ // the name it had before follows as an entry of its own
+				if i < len(entries) {
+					paths = append(paths, entries[i])
+				}
 			}
 		}
 	}
 	if len(w.Changed) > 0 && w.Text == nil {
 		return w, fmt.Errorf("%s has uncommitted changes and the session named no commit message file (message=<file>)", p.Clone)
 	}
-	// What the remote branch has: asked of the remote itself, not of what
-	// the clone remembers of it.
-	if w.git("fetch", "-q", "--no-tags", w.URL, "refs/heads/"+p.Branch).Run() != nil {
+	// Staged now, by name, into ws's own index: what is shown and what is
+	// committed are this, whatever is written in the clone from here on.
+	stage := func(names []string) (string, error) {
+		if _, e := w.out(strings.Join(names, "\x00")+"\x00", "update-index", "--add", "--remove", "-z", "--stdin"); e != nil {
+			return "", fmt.Errorf("%s: staging its changes: %w", p.Clone, e)
+		}
+		return w.out("", "write-tree")
+	}
+	if len(paths) > 0 {
+		if w.tree, err = stage(paths); err != nil {
+			return w, err
+		}
+	}
+	if len(w.Untracked) > 0 && w.Text != nil {
+		if w.treeNew, err = stage(w.Untracked); err != nil {
+			return w, err
+		}
+	}
+
+	// What the remote has, asked of the remote itself, not of what the
+	// clone remembers of it.
+	heads, e := w.out("", "ls-remote", "--heads", w.URL)
+	if e != nil {
+		return w, fmt.Errorf("%s: %s could not be asked what it has (%w): nothing is pushed blind", p.Clone, p.Remote, e)
+	}
+	tip, tips := "", []string{}
+	for _, l := range strings.Split(heads, "\n") {
+		sha, ref, ok := strings.Cut(l, "\t")
+		if !ok || !regexp.MustCompile(`^[0-9a-f]{40,64}$`).MatchString(sha) {
+			continue
+		}
+		tips = append(tips, sha)
+		if ref == "refs/heads/"+p.Branch {
+			tip = sha
+		}
+	}
+	// Those of its commits this clone has too.
+	var known []string
+	if len(tips) > 0 {
+		have, _ := w.out(strings.Join(tips, "\n")+"\n", "cat-file", "--batch-check")
+		for _, l := range strings.Split(have, "\n") {
+			if f := strings.Fields(l); len(f) >= 2 && f[1] == "commit" {
+				known = append(known, f[0])
+			}
+		}
+	}
+	never := fmt.Sprintf("%s: %s %s has commits this clone does not build on (it was rebased, or the branch moved on). ws never forces a push: merge the remote branch in, or push by hand from a shell there", p.Clone, p.Remote, p.Branch)
+	switch {
+	case tip != "":
+		if !strings.Contains(strings.Join(known, " "), tip) || w.git("merge-base", "--is-ancestor", tip, "HEAD").Run() != nil {
+			return w, fmt.Errorf("%s", never)
+		}
+		w.base, w.lacks = tip, []string{tip + "..HEAD"}
+	case len(tips) == 0:
+		// A repository with nothing in it yet: all of it is new there.
+		w.NewBranch, w.base, w.lacks = true, emptyTree, []string{"HEAD"}
+	case len(known) == 0:
+		return w, fmt.Errorf("%s: none of the branches of %s is in this clone's history, so ws cannot show what a push would add there; push by hand from a shell in the clone", p.Clone, p.Remote)
+	default:
+		// A branch new to the remote: what it adds is what none of the
+		// remote's own branches has.
 		w.NewBranch = true
-		out, _ := w.git("log", "--oneline", "-n", "10", "HEAD").Output()
-		w.Ahead = nonEmptyLines(out)
-		return w, nil
+		if w.base, e = w.out("", append([]string{"merge-base", "HEAD"}, known...)...); e != nil || w.base == "" {
+			return w, fmt.Errorf("%s: this clone's history shares nothing with the branches of %s; push by hand from a shell in the clone", p.Clone, p.Remote)
+		}
+		w.lacks = append([]string{"HEAD", "--not"}, known...)
 	}
-	if w.git("merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD").Run() != nil {
-		return w, fmt.Errorf("%s: %s %s has commits this clone does not build on (it was rebased, or the branch moved on). ws never forces a push: merge the remote branch in, or push by hand from a shell there", p.Clone, p.Remote, p.Branch)
-	}
-	out, _ := w.git("log", "--oneline", "-n", "30", "FETCH_HEAD..HEAD").Output()
-	w.Ahead = nonEmptyLines(out)
+	count, _ := w.out("", append([]string{"rev-list", "--count"}, w.lacks...)...)
+	w.AheadAll, _ = strconv.Atoi(count)
+	list, _ := w.out("", append([]string{"log", "--oneline", "-n", strconv.Itoa(aheadShown)}, w.lacks...)...)
+	w.Ahead = nonEmptyLines([]byte(plain(list)))
 	return w, nil
 }
 
@@ -270,13 +399,22 @@ func nonEmptyLines(b []byte) []string {
 	return out
 }
 
-// send commits what is uncommitted (with the new files too when asked) and
+// commits is the tree a yes would commit: the tracked changes, or those
+// and the new files; "" when there is nothing to commit.
+func (w pushWork) commits(withNew bool) string {
+	if withNew && w.treeNew != "" {
+		return w.treeNew
+	}
+	return w.tree
+}
+
+// send commits what was staged (with the new files too when asked) and
 // pushes the branch. It returns the commit pushed.
-func (w pushWork) send(addUntracked bool, out io.Writer) (sha string, err error) {
+func (w pushWork) send(withNew bool, out io.Writer) (sha string, err error) {
 	run := func(stdin []byte, args ...string) error {
 		cmd := w.git(args...)
 		pushRan = append(pushRan, cmd.Args)
-		fmt.Fprintf(out, "%s$ git %s%s\n", dim, strings.Join(args, " "), reset)
+		fmt.Fprintf(out, "%s$ git %s%s\n", dim, plain(strings.Join(args, " ")), reset)
 		cmd.Stdout, cmd.Stderr = out, out
 		if stdin != nil {
 			cmd.Stdin = bytes.NewReader(stdin)
@@ -285,25 +423,22 @@ func (w pushWork) send(addUntracked bool, out io.Writer) (sha string, err error)
 		}
 		return cmd.Run()
 	}
-	if len(w.Changed) > 0 || (addUntracked && len(w.Untracked) > 0) {
-		stage := "-u" // what is tracked
-		if addUntracked {
-			stage = "-A"
+	if tree := w.commits(withNew); tree != "" {
+		// The index becomes exactly what was staged and shown; the
+		// working files are not read again.
+		if err := run(nil, "read-tree", tree); err != nil {
+			return "", fmt.Errorf("git read-tree: %w", err)
 		}
-		if err := run(nil, "add", stage, "--ignore-errors", "."); err != nil {
-			return "", fmt.Errorf("git add: %w", err)
-		}
-		// The message that was shown, as bytes: not read again from a file
-		// that may have changed since.
-		if err := run(w.Text, "commit", "-q", "-s", "--no-verify", "-F", "-"); err != nil {
+		// The message that was shown, as bytes, kept as it is but for
+		// blank lines at its ends: a line starting with # is part of it.
+		if err := run(w.Text, "commit", "-q", "-s", "--no-verify", "--cleanup=whitespace", "-F", "-"); err != nil {
 			return "", fmt.Errorf("git commit: %w", err)
 		}
 	}
 	if err := run(nil, "push", "--no-verify", w.URL, "HEAD:refs/heads/"+w.Branch); err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
-	head, _ := w.git("rev-parse", "HEAD").Output()
-	return strings.TrimSpace(string(head)), nil
+	return w.out("", "rev-parse", "HEAD")
 }
 
 // lineUp gives the clone the commit that was made for it, so that its
@@ -329,6 +464,47 @@ func (w pushWork) lineUp(sha string) bool {
 	return err == nil
 }
 
+// showDiff shows what a yes would send. Through a pager on a terminal: it
+// can be long, and the pager lets nothing but colours through.
+func (w pushWork) showDiff(out io.Writer, withNew bool) {
+	show := func(args ...string) {
+		cmd := w.git(append([]string{"-c", "core.pager=less -FRX", "--paginate"}, args...)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, out, out
+		_ = cmd.Run()
+	}
+	const safe = "--no-ext-diff"
+	after := "HEAD"
+	if w.tree != "" {
+		after = w.tree
+		fmt.Fprintf(out, "%sUncommitted, as y commits it:%s\n", bold, reset)
+		show("diff", safe, "--no-textconv", "HEAD", w.tree)
+	}
+	if withNew && w.treeNew != "" {
+		fmt.Fprintf(out, "%sThe new files, which only a commits besides:%s\n", bold, reset)
+		show("diff", safe, "--no-textconv", after, w.treeNew)
+	}
+	if w.AheadAll > 0 {
+		// Along the branch's own line: each of its commits, and for a
+		// merge what the merge itself changed beyond bringing the other
+		// branch in (a conflict's resolution, or anything slipped in).
+		// What the other branch brought is that branch's, and is counted
+		// in the total below, not shown commit by commit.
+		own, _ := w.out("", append([]string{"rev-list", "--count", "--first-parent"}, w.lacks...)...)
+		fmt.Fprintf(out, "%sCommits the remote lacks, along this branch (%s of %d; the rest came in through merges):%s\n", bold, own, w.AheadAll, reset)
+		show(append([]string{"log", "-p", "--stat", "--first-parent", "--diff-merges=remerge", safe, "--no-textconv"}, w.lacks...)...)
+	}
+	if after == "HEAD" && w.AheadAll == 0 {
+		if !withNew || w.treeNew == "" {
+			fmt.Fprintln(out, "Nothing to show: no uncommitted changes and no commits the remote lacks.")
+		}
+		return
+	}
+	// The whole of it, merges and all: nothing reaches the branch that is
+	// not counted here.
+	fmt.Fprintf(out, "%sIn all, against what %s has of this branch now:%s\n", bold, plain(w.Remote), reset)
+	show("diff", "--stat", "--stat-count=40", safe, "--no-textconv", w.base, after)
+}
+
 // pushWorkspace walks the user through a workspace's pushes: shows each,
 // asks, and commits and pushes on yes. It returns what was pushed, for
 // telling the session, and an error when one could not be.
@@ -346,61 +522,63 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 		}
 	}()
 	for i, spec := range specs {
-		fmt.Fprintf(out, "\n%s[%d/%d] %s%s -> %s %s\n", bold, i+1, len(specs), spec.Clone, reset, spec.Remote, spec.Branch)
+		fmt.Fprintf(out, "\n%s[%d/%d] %s%s -> %s %s\n", bold, i+1, len(specs), plain(spec.Clone), reset, plain(spec.Remote), plain(spec.Branch))
 		w, err := spec.check(workspace)
 		if err != nil {
-			fmt.Fprintf(out, "%sNot pushed: %s%s\n", red, err, reset)
+			fmt.Fprintf(out, "%sNot pushed: %s%s\n", red, plain(err.Error()), reset)
 			failed++
 			continue
 		}
 		done := func() bool {
 			defer w.cleanup()
-			commits := len(w.Changed) > 0
-			if !commits && len(w.Ahead) == 0 && len(w.Untracked) == 0 {
+			commits := w.tree != ""
+			withNew := w.treeNew != ""
+			if !commits && w.AheadAll == 0 && len(w.Untracked) == 0 {
 				fmt.Fprintln(out, "Nothing to push: it has no changes, and the remote branch has every commit.")
 				return true
 			}
 			fmt.Fprintf(out, "To: %s%s%s, branch %s", bold, w.URL, reset, w.Branch)
 			if w.NewBranch {
-				fmt.Fprint(out, " (new there, or the remote could not be asked)")
+				fmt.Fprint(out, " (new there)")
 			}
 			fmt.Fprintln(out)
-			if len(w.Ahead) > 0 {
-				what := fmt.Sprintf("Commits the remote lacks (%d)", len(w.Ahead))
-				if w.NewBranch {
-					what = "Its newest commits"
+			if w.AheadAll > 0 {
+				fmt.Fprintf(out, "Commits the remote lacks (%d):\n%s\n", w.AheadAll, indent(strings.Join(w.Ahead, "\n")))
+				if more := w.AheadAll - len(w.Ahead); more > 0 {
+					fmt.Fprintf(out, "    %sand %d more, all of which are pushed: d shows what they change%s\n", yellow, more, reset)
 				}
-				fmt.Fprintf(out, "%s:\n%s\n", what, indent(strings.Join(w.Ahead, "\n")))
 			}
 			if commits {
-				stat, _ := w.git("diff", "HEAD", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all").Output()
-				fmt.Fprintf(out, "Uncommitted, to be committed (%d files):\n%s\n", len(w.Changed), indent(strings.TrimRight(string(stat), "\n")))
+				stat, _ := w.out("", "diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD", w.tree)
+				fmt.Fprintf(out, "Uncommitted, to be committed (%d files):\n%s\n", len(w.Changed), indent(plain(stat)))
 			}
 			if len(w.Untracked) > 0 {
-				fmt.Fprintf(out, "%sNew files, left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(strings.Join(w.Untracked, "\n")))
+				fmt.Fprintf(out, "%sNew files, left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(plain(strings.Join(w.Untracked, "\n"))))
+			}
+			if len(w.Nested) > 0 {
+				fmt.Fprintf(out, "%sRepositories inside the clone, never added:%s\n%s\n", yellow, reset, indent(plain(strings.Join(w.Nested, "\n"))))
 			}
 			// Shown whenever a commit may be made, also one of only new files.
-			if w.Text != nil && (commits || len(w.Untracked) > 0) {
-				fmt.Fprintf(out, "The commit message (%s), to which your sign-off is added:\n%s\n", w.Message, indent(strings.TrimRight(string(w.Text), "\n")))
+			if w.Text != nil && (commits || withNew) {
+				fmt.Fprintf(out, "The commit message (%s), to which your sign-off is added:\n%s\n", plain(w.Message), indent(strings.TrimRight(string(w.Text), "\n")))
 			}
-			withNew := len(w.Untracked) > 0 && w.Text != nil
-			plain := commits || len(w.Ahead) > 0 // y alone has something to send
+			plainYes := commits || w.AheadAll > 0 // y alone has something to send
 			var options []string
-			if plain {
+			if plainYes {
 				options = append(options, "[y]es")
 			}
 			if withNew {
 				options = append(options, "[a] yes, with the new files")
 			}
-			if !plain && !withNew {
+			if !plainYes && !withNew {
 				fmt.Fprintln(out, "Nothing to push but new files, and the session named no commit message for them.")
 				failed++
 				return true
 			}
 			options = append(options, "[d]iff", "[n]o", "[q]uit")
 			for {
-				switch a := ask(fmt.Sprintf("Commit and push %s? %s: ", spec.Clone, strings.Join(options, "  "))); {
-				case (a == "y" || a == "yes") && plain, a == "a" && withNew:
+				switch a := ask(fmt.Sprintf("Commit and push %s? %s: ", plain(spec.Clone), strings.Join(options, "  "))); {
+				case (a == "y" || a == "yes") && plainYes, a == "a" && withNew:
 					sha, err := w.send(a == "a", out)
 					if err != nil {
 						fmt.Fprintf(out, "%sFailed: %s. Nothing after it was run.%s\n", red, err, reset)
@@ -416,15 +594,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 					pushed = append(pushed, note)
 					return true
 				case a == "d" || a == "diff":
-					// The new files too, as they would be committed; the
-					// index is ws's own and is put back.
-					if withNew {
-						_ = w.git("add", "-A", "--intent-to-add", ".").Run()
-					}
-					d := w.git("diff", "HEAD", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
-					d.Stdout, d.Stderr = out, out
-					_ = d.Run()
-					_ = w.git("read-tree", "HEAD").Run()
+					w.showDiff(out, withNew)
 				case a == "n" || a == "no" || a == "":
 					fmt.Fprintln(out, "Skipped.")
 					return true

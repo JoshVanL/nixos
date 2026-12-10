@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -1814,6 +1815,66 @@ func TestStatusFileIsNotTrusted(t *testing.T) {
 	}
 }
 
+// Saving and restoring a clone's new files never follows a link out of the
+// clone: not to read a file of the user's into the backup, and not to write
+// one of the session's anywhere else.
+func TestTarStaysInTheClone(t *testing.T) {
+	base := t.TempDir()
+	clone, outside := filepath.Join(base, "clone"), filepath.Join(base, "outside")
+	for _, d := range []string{clone, outside, filepath.Join(clone, "real")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, s := range map[string]string{filepath.Join(outside, "secret"): "the user's\n", filepath.Join(clone, "real", "f.txt"): "work\n"} {
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory in the clone that is a link to somewhere else.
+	if err := os.Symlink(outside, filepath.Join(clone, "d")); err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(base, "untracked.tar")
+	if err := tarFiles(saved, clone, []string{"real/f.txt", "d/secret", "../outside/secret"}); err != nil {
+		t.Fatal(err)
+	}
+	// Restored into a fresh clone that has the same link.
+	fresh := filepath.Join(base, "fresh")
+	if err := os.MkdirAll(fresh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := untarNew(saved, fresh); err != nil || n != 1 {
+		t.Fatalf("restored %d files: %v", n, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(fresh, "real", "f.txt")); string(b) != "work\n" {
+		t.Errorf("the clone's own file: %q", b)
+	}
+	if exists(fresh, "d") || exists(fresh, "secret") {
+		t.Error("a file from outside the clone was saved and restored")
+	}
+
+	// A tar naming a path through a link is written nowhere but the clone.
+	planted := filepath.Join(base, "planted.tar")
+	f, err := os.Create(planted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	for _, name := range []string{"d/x.service", "../escaped", "ok.txt"} {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: 2, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("x\n"))
+	}
+	tw.Close()
+	f.Close()
+	if n, _ := untarNew(planted, clone); n != 1 || !exists(clone, "ok.txt") {
+		t.Errorf("restored %d files, want only ok.txt", n)
+	}
+	if exists(outside, "x.service") || exists(base, "escaped") {
+		t.Error("a file was written outside the clone")
+	}
+}
+
 // Git in a session's clone runs in a jail: a program the clone's
 // configuration names cannot reach anything of the host's.
 func TestGitJail(t *testing.T) {
@@ -2034,6 +2095,24 @@ func TestPushWorkspace(t *testing.T) {
 	if out, pushed := push("y\n", spec); len(pushed) != 0 || !strings.Contains(out, "Nothing to push") {
 		t.Errorf("with nothing to push: %v\n%s", pushed, out)
 	}
+	// Work the session's clone already holds as a commit, with nothing
+	// uncommitted: d shows what that commit changes, not an empty diff.
+	// (The test's own git here, with what was planted switched off.)
+	off := []string{"-c", "core.fsmonitor=false", "-c", "filter.evil.clean=cat", "-c", "filter.evil.smudge=cat", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"}
+	write(filepath.Join(clone, "a.txt"), "one\nfixed\nagain\ncommitted already\n")
+	git(clone, append(off, "commit", "-q", "-a", "-m", "already a commit")...)
+	out, pushed = push("d\nn\n", spec)
+	for _, want := range []string{"Commits the remote lacks (1)", "already a commit", "+committed already"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("d on a commit lacks %q:\n%s", want, out)
+		}
+	}
+	if len(pushed) != 0 {
+		t.Errorf("pushed after n: %v", pushed)
+	}
+	if _, pushed := push("y\n", spec); len(pushed) != 1 {
+		t.Fatalf("the commit was not pushed: %v", pushed)
+	}
 	if exists("", planted) {
 		t.Fatal("a program the clone's configuration named was run on the host")
 	}
@@ -2089,6 +2168,80 @@ func TestPushWorkspace(t *testing.T) {
 	}
 	if exists("", planted) {
 		t.Fatal("a program the clone's configuration named was run on the host")
+	}
+
+	// What is committed is what was there when the clone was looked at and
+	// shown, not what a session wrote between that and the yes.
+	spec2 := pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"}
+	write(filepath.Join(clone, "a.txt"), "as it was shown\n")
+	looked, err := spec2.check(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(clone, "a.txt"), "slipped in after the look\n")
+	write(filepath.Join(clone, "late.txt"), "so was this\n")
+	sent, err := looked.send(true, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !looked.lineUp(sent) {
+		t.Fatal("the clone was not given the commit")
+	}
+	looked.cleanup()
+	if got := git(origin, "show", "raced:a.txt"); got != "as it was shown" {
+		t.Errorf("what was committed after a write in between: %q", got)
+	}
+	if files := git(origin, "ls-tree", "-r", "--name-only", "raced"); strings.Contains(files, "late.txt") {
+		t.Errorf("a file written after the look was committed: %q", files)
+	}
+	// A branch new to the remote: every commit none of its branches has
+	// is counted, however many, not only the newest shown.
+	if !looked.NewBranch || looked.AheadAll < 1 {
+		t.Errorf("a new branch: new %v, lacks %d", looked.NewBranch, looked.AheadAll)
+	}
+
+	// Text a session wrote never reaches the terminal with a control
+	// character in it, and a message file with one is refused.
+	git(clone, append(off, "checkout", "-q", "--", ".")...)
+	os.Remove(filepath.Join(clone, "late.txt"))
+	write(filepath.Join(clone, "a.txt"), "changed once more\n")
+	write(filepath.Join(clone, "evil\x1b[2Jname.txt"), "x\n")
+	out, _ = push("n\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"})
+	if strings.Contains(out, "\x1b[2J") || !strings.Contains(out, "evil?[2Jname.txt") {
+		t.Errorf("a file name with an escape sequence was printed raw:\n%q", out)
+	}
+	os.Remove(filepath.Join(clone, "evil\x1b[2Jname.txt"))
+	write(filepath.Join(ws, "escape.commit.txt"), "fix\n\n\x1b[6A\x1b[2KTo: somewhere else\n")
+	if out, pushed := push("y\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "escape.commit.txt"}); len(pushed) != 0 || !strings.Contains(out, "control characters") {
+		t.Errorf("a message with escape sequences: pushed %v\n%q", pushed, out)
+	}
+	if err := (pushSpec{Clone: "cli", Remote: "fo\x1brk", Branch: "b"}).validate(); err == nil {
+		t.Error("a remote name with a control character is accepted")
+	}
+
+	// A repository inside the clone is never stepped into: one that is
+	// tracked (a submodule) makes the clone refused, and one that is only
+	// there is listed and left out, with its planted program not run.
+	nested := filepath.Join(clone, "inner")
+	git(base, "init", "-q", nested)
+	write(filepath.Join(nested, "f.txt"), "x\n")
+	git(nested, "config", "filter.evil.clean", evil)
+	write(filepath.Join(nested, ".gitattributes"), "* filter=evil\n")
+	out, pushed = push("d\na\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"})
+	if !strings.Contains(out, "Repositories inside the clone, never added") || exists("", planted) {
+		t.Errorf("a repository inside the clone: planted ran %v\n%s", exists("", planted), out)
+	}
+	if files := git(origin, "ls-tree", "-r", "--name-only", "raced"); strings.Contains(files, "inner") {
+		t.Errorf("the inner repository was committed: %q", files)
+	}
+	git(nested, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "filter.evil.clean=cat", "commit", "-q", "--allow-empty", "-m", "inner")
+	git(clone, append(off, "-c", "protocol.file.allow=always", "update-index", "--add", "--cacheinfo", "160000,"+git(nested, "rev-parse", "HEAD")+",inner")...)
+	git(clone, append(off, "commit", "-q", "-m", "a submodule")...)
+	if out, pushed := push("y\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"}); len(pushed) != 0 || !strings.Contains(out, "a repository inside it") {
+		t.Errorf("a clone with a submodule: pushed %v\n%s", pushed, out)
+	}
+	if exists("", planted) {
+		t.Fatal("a program an inner repository's configuration named was run on the host")
 	}
 
 	// The real rule for where ws pushes.

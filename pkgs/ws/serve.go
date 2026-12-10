@@ -482,7 +482,7 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		// Beside the request: for a pull request with no session yet this
 		// clones a repository and starts a sandbox, far longer than a phone
 		// waits for an answer. The row's page says how it went.
-		if v, running := s.reviewing.Load(pr); running && v.(handover).Err == "" && time.Since(v.(handover).At) < 10*time.Minute {
+		if v, running := s.reviewing.Load(pr); running && !v.(handover).Done && time.Since(v.(handover).At) < 10*time.Minute {
 			note = "Still handing " + pr + " to a session."
 			break
 		}
