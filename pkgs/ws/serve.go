@@ -88,6 +88,35 @@ type server struct {
 	// run executes a ws command and returns what it printed; replaced in
 	// tests.
 	run func(args ...string) (string, error)
+	// Pull requests being handed to a session from the page ("Review
+	// round"), and how the last hand-over of each went: by pull request,
+	// a handover.
+	reviewing sync.Map
+}
+
+// handover is a "Review round" started from the page.
+type handover struct {
+	At   time.Time
+	Done bool
+	Said string // what ws review answered
+	Err  string // why it did not work
+}
+
+// text is how a hand-over stands, for the row's page; "" once it is old.
+func (h handover) text(now time.Time) string {
+	switch {
+	case !h.Done && now.Sub(h.At) < 10*time.Minute:
+		return "being handed to a session (started " + ago(now.Sub(h.At)) + " ago)"
+	case !h.Done:
+		return "handing it to a session has not finished after " + ago(now.Sub(h.At)) + ": look at the desk"
+	case now.Sub(h.At) > 30*time.Minute:
+		return ""
+	case h.Err != "":
+		return "did not work: " + h.Err
+	case h.Said != "":
+		return h.Said
+	}
+	return "handed to its session"
 }
 
 func (s *server) rows(now time.Time) ([]row, []projectView, []string) {
@@ -340,6 +369,12 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	add("Title", r.Title)
 	add("Project", r.Project)
 	add("Reviews", r.ReviewOf)
+	for _, pr := range []string{r.PR, r.ReviewOf, r.SaidPR} {
+		if v, ok := s.reviewing.Load(pr); ok && pr != "" {
+			add("Review round", v.(handover).text(now))
+			break
+		}
+	}
 	add("Woken for", r.Woken)
 	add("ws sees", r.Note)
 	if r.Workspace != "" {
@@ -444,8 +479,25 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		out, err = s.run("snooze", r.Name(), "1h")
 		note, back = r.Name()+" snoozed for an hour.", "/"
 	case a == "review" && pr != "":
-		out, err = s.run("review", pr)
-		note = lastLine(out)
+		// Beside the request: for a pull request with no session yet this
+		// clones a repository and starts a sandbox, far longer than a phone
+		// waits for an answer. The row's page says how it went.
+		if v, running := s.reviewing.Load(pr); running && v.(handover).Err == "" && time.Since(v.(handover).At) < 10*time.Minute {
+			note = "Still handing " + pr + " to a session."
+			break
+		}
+		s.reviewing.Store(pr, handover{At: time.Now()})
+		go func() {
+			out, err := s.run("review", pr)
+			h := handover{At: time.Now(), Done: true, Said: lastLine(out)}
+			if err != nil {
+				if h.Err = whyFailed([]string{"review", pr}, out); h.Err == "" {
+					h.Err = err.Error()
+				}
+			}
+			s.reviewing.Store(pr, h)
+		}()
+		note = "Handing " + pr + " to a session. That can take a minute or two; this page says when it has it."
 	case a == "next" && r.Sandbox != "":
 		out, err = s.run("next", "--background", r.Sandbox)
 		note = "Asked " + r.Sandbox + " for your next steps. Its answer shows here when it has written it."
@@ -454,7 +506,7 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if err != nil {
-		note = "Did not work: " + lastLine(out)
+		note = "Did not work: " + whyFailed([]string{req.FormValue("a"), r.Name()}, out)
 	}
 	sep := "?"
 	if strings.Contains(back, "?") {
@@ -485,6 +537,23 @@ func parkedName(r row) string {
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// whyFailed is the end of what a failed command printed: its last lines,
+// since the very last is often only "exit status 1" and the reason stands
+// above it. All of it goes to the service's log.
+func whyFailed(args []string, out string) string {
+	fmt.Fprintf(os.Stderr, "ws serve: ws %s failed:\n%s\n", strings.Join(args, " "), strings.TrimSpace(out))
+	var lines []string
+	for _, l := range strings.Split(ansiStrip.ReplaceAllString(out, ""), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	return strings.Join(lines, " | ")
 }
 
 // phoneCookie holds the token in a browser that has opened the login link.

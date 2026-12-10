@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
+	"html"
 	"io"
 	"maps"
 	"math/big"
@@ -4159,6 +4160,24 @@ func TestServe(t *testing.T) {
 	if code, body := get("/manifest.json"); code != 200 || !strings.Contains(body, `"start_url":"/login?t=tok"`) {
 		t.Fatalf("the manifest: %d %s", code, body)
 	}
+	// Every card of every view leads to a page that is that row's, whole.
+	cardLink := regexp.MustCompile(`<a class="card[^>]*href="(/row\?k=[^"]+)"`)
+	for _, v := range phoneViews {
+		code, body := get("/?v=" + v[0])
+		if code != 200 || !strings.Contains(body, "</html>") {
+			t.Fatalf("the %s view: %d, whole: %v", v[1], code, strings.Contains(body, "</html>"))
+		}
+		for _, m := range cardLink.FindAllStringSubmatch(body, -1) {
+			href := html.UnescapeString(m[1])
+			code, page := get(href)
+			if code != 200 || !strings.Contains(page, "</html>") || !strings.Contains(page, "<h1>") {
+				t.Errorf("%s view: tapping %s gives %d, a whole page: %v\n%s", v[1], href, code, strings.Contains(page, "</html>"), short(page, 300))
+			}
+		}
+		if v[0] == "inbox" && len(cardLink.FindAllString(body, -1)) < 3 {
+			t.Errorf("the Inbox has no cards to tap:\n%s", body)
+		}
+	}
 	post := func(form url.Values) (int, string) {
 		req := httptest.NewRequest("POST", "/do", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -4201,7 +4220,17 @@ func TestServe(t *testing.T) {
 	ran = nil
 	post(url.Values{"token": {"tok"}, "a": {"snooze"}, "k": {"proj"}}) // by name, as a notification's button gives it
 	post(url.Values{"token": {"tok"}, "a": {"key"}, "k": {"s:q"}, "key": {"2"}})
-	post(url.Values{"token": {"tok"}, "a": {"review"}, "k": {"github:o/r#9"}})
+	// A review round is handed over beside the request (it can take
+	// minutes), which answers at once; the row's page says how it went.
+	if _, loc := post(url.Values{"token": {"tok"}, "a": {"review"}, "k": {"github:o/r#9"}}); !strings.Contains(loc, "Handing") {
+		t.Errorf("a review round did not answer at once: %q", loc)
+	}
+	for end := time.Now().Add(2 * time.Second); len(ran) < 3 && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	}
+	time.Sleep(20 * time.Millisecond) // its result recorded
+	if code, page := get("/row?k=" + url.QueryEscape("github:o/r#9")); !strings.Contains(page, "<dt>Review round</dt><dd>screen of ") {
+		t.Errorf("the row's page (%d) does not say how the review round went:\n%s", code, page)
+	}
 	want := [][]string{{"snooze", "proj", "1h"}, {"__key", "asks", "2"}, {"review", "o/r#9"}}
 	if !slices.EqualFunc(ran, want, slices.Equal[[]string]) {
 		t.Errorf("actions ran %v, want %v", ran, want)
