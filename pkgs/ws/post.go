@@ -132,6 +132,30 @@ func findDrafts(dir, pr string) []draft {
 // offered once: the file it was drafted in stays as the session wrote it,
 // and would otherwise have ws post, and the Inbox, ask for it again.
 
+// toPost finds what is drafted for a pull request: in the workspaces it
+// belongs to, then in the one made to review it alone. A project that names
+// it in a wave is where it belongs, and yet its review is written in the
+// other. The first that holds something to post is taken; else the first.
+func toPost(root, pr string, places []string) (name, dir string, ds []draft, already int, staged stagedReview, hasStaged bool) {
+	num := prRE.FindStringSubmatch(pr)[3]
+	for _, n := range append(places, prWorkspace(root, ghItem{PR: pr}, nil)) {
+		if n == "" || n == name {
+			continue
+		}
+		at := filepath.Join(root, n)
+		// Without what was posted before: asked for once.
+		d, was := pendingDrafts(at, pr)
+		rv, ok := findStagedReview(at, num)
+		if has := len(d) > 0 || ok; has || name == "" {
+			name, dir, ds, already, staged, hasStaged = n, at, d, was, rv, ok
+			if has {
+				break
+			}
+		}
+	}
+	return
+}
+
 func postedPath(dir string) string { return filepath.Join(dir, ".ws", "posted.json") }
 
 // key names a draft by what it says and where it goes.
@@ -337,18 +361,11 @@ func post(w world, name string) error {
 	posted := 0
 
 	// Replies and comments a session drafted in the workspace.
-	var ds []draft
-	var staged stagedReview
-	hasStaged := false
-	wsName, wsDir, already := "", "", 0
+	var places []string
 	if dir, err := pathOf(w, pr); err == nil {
-		if wsName = workspaceOf(w.root, dir); wsName != "" {
-			wsDir = filepath.Join(w.root, wsName)
-			// Without what was posted before: asked for once.
-			ds, already = pendingDrafts(wsDir, pr)
-			staged, hasStaged = findStagedReview(wsDir, num)
-		}
+		places = append(places, workspaceOf(w.root, dir))
 	}
+	wsName, wsDir, ds, already, staged, hasStaged := toPost(w.root, pr, places)
 	if already > 0 {
 		fmt.Printf("%s%d replies or comments drafted for %s are already posted, and not shown again.%s\n", dim, already, pr, reset)
 	}
@@ -555,7 +572,31 @@ func post(w world, name string) error {
 		return nil
 	}
 	if len(ds) == 0 && !pending && !hasStaged {
-		fmt.Printf("Nothing drafted for %s: no replies or staged review in its workspace, and no draft review on GitHub.\nHave its session draft them: ws open %s (R in the list asks it for a review)\n", pr, pr)
+		// Said with where it looked and how the pull request stands: "nothing"
+		// alone reads as ws not finding what the user knows was written.
+		where := "it has no workspace"
+		if wsName != "" {
+			where = "looked in " + wsDir
+		}
+		var is struct {
+			Merged bool   `json:"merged"`
+			State  string `json:"state"`
+		}
+		_ = ghJSON(&is, "repos/"+repo+"/pulls/"+num)
+		fmt.Printf("Nothing drafted for %s: no replies or staged review (a pr%s-review directory) in its workspace, and no draft review on GitHub (%s).\n", pr, num, where)
+		for _, r := range reviews {
+			if strings.EqualFold(r.User.Login, me.Login) && !r.SubmittedAt.IsZero() {
+				fmt.Printf("Your last review of it: %s, %s ago.\n", strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)))
+			}
+		}
+		switch {
+		case is.Merged:
+			fmt.Printf("It has merged. A review can still be added to it: have its session stage what is left (ws open %s).\n", pr)
+		case is.State == "closed":
+			fmt.Println("It was closed without merging.")
+		default:
+			fmt.Printf("Have its session draft them: ws open %s (R in the list asks it for a review)\n", pr)
+		}
 		return nil
 	}
 	fmt.Printf("\n%d posted.\n", posted)

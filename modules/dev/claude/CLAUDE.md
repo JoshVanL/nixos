@@ -56,7 +56,7 @@ When more than one applies, give the one he should do first, and the rest in `--
 - **It now conflicts with its base branch:** merge the base branch in locally, resolve the conflicts and conclude the merge with `git merge --continue`. Never rebase: that needs a forced push, which `ws` does not do. Status `blocked --do push --push ...` (no `message`: the merge is already a commit).
 - **CI passed, or it was approved, with nothing left to do:** status `blocked "ready to merge" --do merge --pr ...`, or `waiting --on reviewer` if a review is still missing.
 - **New commits or replies on a pull request Josh reviews:** re-review it with the `actionable-pr-review` skill (reading only: no builds, no tests), which stages the result. Status `review --do post --pr ...`.
-- **It merged or was closed:** tidy up, tick its wave in `PROJECT.md` if there is one, and either start the next wave's work or set status `done`.
+- **It merged or was closed:** tidy up, tick its wave in `PROJECT.md` if there is one, and either start the next wave's work or set status `done`. Never remove a staged review or drafted replies that Josh has not posted: a merged pull request still takes them. Leave them where they are and keep status `review --do post`, saying it merged.
 
 To be left alone, a workspace can be taken out of this with `ws watch-prs off <workspace>`; that is Josh's call, not yours.
 

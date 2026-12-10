@@ -1998,6 +1998,39 @@ func TestRestateRows(t *testing.T) {
 // The cases of a push that are easy to get wrong: a directory that became a
 // link, a remote the clone never fetched, a branch of commits the remote
 // has, and a message that would not show as it is committed.
+// A pull request a project names in a wave is reviewed in a workspace of
+// its own: what is staged there is found, though the project owns it.
+func TestToPostLooksInTheReviewWorkspace(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, s string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const pr = "dapr/durabletask-go#170"
+	write("project/PROJECT.md", "# goal\n\n## Waves\n- [ ] 1. it: "+pr+"\n")
+	if name, _, ds, _, _, staged := toPost(root, pr, []string{"project"}); name != "project" || staged || len(ds) > 0 {
+		t.Fatalf("with nothing staged: %q %v %d", name, staged, len(ds))
+	}
+	write("durabletask-go-pr-170/pr170-review/body.md", "Thanks.\n")
+	write("durabletask-go-pr-170/pr170-review/01-a.md", "a.go:3\n\nA comment.\n")
+	write("durabletask-go-pr-170/pr170-review/NOTES.md", "# Notes\n\nNot posted.\n")
+	name, dir, _, _, rv, staged := toPost(root, pr, []string{"project"})
+	if name != "durabletask-go-pr-170" || dir != filepath.Join(root, name) || !staged || len(rv.Comments) != 1 || rv.Body != "Thanks." {
+		t.Fatalf("the review in its own workspace: %q %v %+v", name, staged, rv)
+	}
+	// What the project itself drafted comes first.
+	write("project/replies.md", "https://github.com/dapr/durabletask-go/pull/170\nA reply.\n")
+	if name, _, ds, _, _, _ := toPost(root, pr, []string{"project"}); name != "project" || len(ds) != 1 {
+		t.Fatalf("the project's own replies: %q %d", name, len(ds))
+	}
+}
+
 func TestPushOddCases(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")

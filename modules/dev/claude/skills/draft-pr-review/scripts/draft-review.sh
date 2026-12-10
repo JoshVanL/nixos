@@ -57,6 +57,9 @@ count=0
 
 for f in "$DIR"/*.md; do
   [[ "$(basename "$f")" == "body.md" ]] && continue
+  # The reviewer's notes for the user (actionable-pr-review writes them
+  # here): never posted, and no comment.
+  [[ "$(basename "$f")" == "NOTES.md" ]] && continue
   target=$(head -n1 "$f")
   path=${target%:*}
   line=${target##*:}
