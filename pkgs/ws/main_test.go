@@ -3389,12 +3389,25 @@ func TestWithPRTitle(t *testing.T) {
 		"dapr-pr-7":   "Fix actor timeouts\nCI failing", // the session reviewing it
 		"other":       "CI failing",
 	} {
-		if got := withPRTitle(title, "CI failing", rs); got != want {
+		if got := withPRTitle(title, "CI failing", rs, ghCache{}); got != want {
 			t.Errorf("%s: %q", title, got)
 		}
 	}
-	if got := withPRTitle("dapr/dapr#7", "Review requested: Fix actor timeouts", rs); strings.Count(got, "Fix actor") != 1 {
+	if got := withPRTitle("dapr/dapr#7", "Review requested: Fix actor timeouts", rs, ghCache{}); strings.Count(got, "Fix actor") != 1 {
 		t.Errorf("title said twice: %q", got)
+	}
+	// A session working on its own pull request, which is in no row: the
+	// title comes from the one it named, and its step stays.
+	rs = []row{{Kind: "session", Workspace: "wf-retention", Sandbox: "wf-retention", SaidPR: "dapr/dapr#9"}}
+	gh := ghCache{Mine: []myPR{{PR: "dapr/dapr#9", Title: "Workflow retention"}}}
+	for _, title := range []string{"wf-retention", "wf-retention (some name)"} {
+		if got := withPRTitle(title, "blocked: ready to merge", rs, gh); got != "Workflow retention\nblocked: ready to merge" {
+			t.Errorf("%s: %q", title, got)
+		}
+	}
+	// A background job beside the session in the terminal is not shown there.
+	if in := shown([]session{{PID: 45, Kind: "interactive"}, {PID: 68920, Kind: "bg"}}); len(in) != 1 || in[0].PID != 45 {
+		t.Errorf("shown: %+v", in)
 	}
 }
 

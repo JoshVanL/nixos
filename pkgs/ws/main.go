@@ -2018,6 +2018,7 @@ type session struct {
 	SessionID string `json:"sessionId"`
 	Cwd       string `json:"cwd"`
 	Name      string `json:"name"`
+	Kind      string `json:"kind"`   // interactive, or bg: a background job, which no terminal shows
 	Status    string `json:"status"` // idle, busy, waiting, or shell: idle with a background shell running
 	PidDomain string `json:"pidDomain"`
 	ProcStart string `json:"procStart"`

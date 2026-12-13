@@ -213,16 +213,48 @@ func popup(note string) (urgency, title, body string) {
 	return "normal", "ws", note
 }
 
-// withPRTitle puts a pull request's title first in a notification about it
-// or about the session reviewing it: "dapr/dapr#10152" or "dapr-pr-10152"
-// alone does not say what the change is.
-func withPRTitle(title, body string, rs []row) string {
+// withPRTitle puts a pull request's title first in a notification about it,
+// or about the session working on or reviewing it: "dapr/dapr#10152" or a
+// workspace's name alone does not say what the change is. The session's
+// pull request is the one it reviews, or the one it named with its status.
+func withPRTitle(title, body string, rs []row, gh ghCache) string {
+	titles := map[string]string{}
+	add := func(pr, t string) {
+		if t != "" {
+			titles[pr] = t
+		}
+	}
+	for _, p := range gh.Mine {
+		add(p.PR, p.Title)
+	}
+	for _, it := range gh.Items {
+		add(it.PR, it.Title)
+	}
 	for _, r := range rs {
-		if r.Kind == "github" && r.Title != "" && (r.Name() == title || (r.Workspace == title && reviewWorkspace(r.Workspace, r.PR))) {
-			if strings.Contains(body, r.Title) {
-				return body
+		if r.Kind == "github" {
+			add(r.PR, r.Title)
+		}
+	}
+	for _, r := range rs {
+		named := r.Name() == title
+		switch {
+		case r.Kind == "github":
+			// Only a review workspace: a project's has several pull requests.
+			named = named || (r.Workspace == title && reviewWorkspace(r.Workspace, r.PR))
+		case r.Workspace != "":
+			// "workspace (session name)" is how step names a session.
+			named = named || r.Workspace == title || strings.HasPrefix(title, r.Workspace+" (")
+		}
+		if !named {
+			continue
+		}
+		for _, pr := range []string{r.PR, r.ReviewOf, r.SaidPR} {
+			if t := titles[pr]; pr != "" && t != "" {
+				if strings.Contains(body, t) {
+					return body
+				}
+				return short(t, 70) + "\n" + body
 			}
-			return short(r.Title, 70) + "\n" + body
 		}
 	}
 	return body
@@ -432,7 +464,7 @@ func watch(w world, home string) {
 		for _, note := range notes {
 			// Best effort: a missing notification daemon must not stop the bar.
 			urgency, title, body := popup(note)
-			body = withPRTitle(title, body, rs)
+			body = withPRTitle(title, body, rs, gh)
 			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()
 			// And to the phone, beside the loop: the network may be slow.
 			if idle, known := desktopIdle(); toPhone(cfg.Phone, urgency, idle, known) {

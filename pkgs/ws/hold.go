@@ -568,6 +568,12 @@ func pane(name string) string {
 	return "=" + name + ":.0"
 }
 
+// shown is the sessions a terminal can show: not the background jobs, which
+// run beside the one in the terminal without one of their own.
+func shown(in []session) []session {
+	return slices.DeleteFunc(slices.Clone(in), func(s session) bool { return s.Kind == "bg" })
+}
+
 // send types text into the Claude Code session running in a holder and
 // submits it, as if the user had typed it there.
 //
@@ -580,7 +586,7 @@ func send(root, sessionsDir, home, name, text string) error {
 		return err
 	}
 	name = h.Name // the name given may have been the workspace's
-	in := sessionsIn(h, sessionsDir)
+	in := shown(sessionsIn(h, sessionsDir))
 	switch {
 	case len(in) == 0:
 		if _, ok := claudeSandboxes()[h.NS]; ok {
