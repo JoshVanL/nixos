@@ -371,3 +371,34 @@ func TestProjectFromInside(t *testing.T) {
 		t.Errorf("esc: in %q, on %q", m.inProject, m.sel)
 	}
 }
+
+// A project made for a batch of pull requests names them as its first
+// wave, so their workspaces are its tasks from the start.
+func TestNewProjectWithPulls(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	for _, d := range []string{"round", "docs-pr-1719"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	if err := newProject(root, "round", "Review Marc's docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := setManagers(w, []string{"round"}, true); err != nil {
+		t.Fatal(err)
+	}
+	p := readProjects(root)["round"]
+	if len(p.Waves) != 1 || len(p.Waves[0].PRs) != 2 {
+		t.Fatalf("waves: %+v", p.Waves)
+	}
+	st, _ := loadState(w.statePath)
+	if got := tasksOf(root, p, st); !slices.Equal(got, []string{"docs-pr-1719"}) {
+		t.Errorf("tasks: %v", got)
+	}
+	// Control is then sent to the manager for them.
+	if ok, why := controlDoorAllows(w)(strings.Fields("prep diagridio/docs#1730")); ok || !strings.Contains(why, "ws send round") {
+		t.Errorf("control prep of a pull request of the project: %v %s", ok, why)
+	}
+}

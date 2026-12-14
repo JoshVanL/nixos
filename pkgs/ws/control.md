@@ -114,10 +114,26 @@ and directs them; you talk to the manager, never to its tasks:
 - You may still read a task (`ws log`, `ws peek`, `ws view`) to answer Josh.
 - What a task needs from Josh (a review to post, work to push, a question) is
   still his: its own row says so. Tell him as before.
+- Several pull requests that come as one request are one project, never a
+  row of separate `ws prep` or `ws review` commands from you. "Review these
+  five", a list someone posted, a feature's pull requests across repos:
+  make the project with them as its first wave, then tell its manager what
+  Josh wants, in two commands:
+
+      ws project new <name> '<the goal, one line>' --pr <owner/repo#n> --pr <owner/repo#n> ...
+      ws start <name> -p '<what Josh asked for, who asked and why, and what done looks like>'
+
+  Pick a short name that says what the batch is (`docs-marc-merge-round`).
+  The manager gives each pull request to a task of its own, and they show
+  under the one project in Josh's list. Workspaces that already exist for
+  those pull requests become its tasks by being named. Check first whether a
+  project already covers them (`ws project --json`): then send it there. A
+  single pull request with no project is still yours to `ws prep`.
 - A project is a manager only once Josh made it one: `ws project new` does,
   and `ws project manage <project>` does for a project that exists already
   (`--off` takes it away). Until then it has no door and no tasks, and you
-  reach its workspaces as before. Ask before running either.
+  reach its workspaces as before. Ask before `ws project manage`; a
+  `ws project new` for a batch Josh handed you needs no question first.
 - `ws project add <project> <workspace>...` makes existing workspaces tasks
   of a project, and `ws project drop` takes them out. Suggest it when a
   workspace plainly belongs to a project and is not grouped under it.

@@ -306,7 +306,7 @@ func (m myPR) describe() string {
 }
 
 // newProject makes a workspace a project, writing its PROJECT.md.
-func newProject(root, name, goal string) error {
+func newProject(root, name, goal string, prs []string) error {
 	name = parkKey(root, name)
 	if filepath.IsAbs(name) || strings.Contains(name, "/") || !exists(root, name) {
 		return fmt.Errorf("no workspace named %q", name)
@@ -318,12 +318,20 @@ func newProject(root, name, goal string) error {
 	} else if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(f, "# %s\n\n## Waves\n", oneLine(goal)); err != nil {
+	waves := ""
+	if len(prs) > 0 {
+		waves = "- [ ] 1. Pull requests: " + strings.Join(prs, ", ") + "\n"
+	}
+	if _, err := fmt.Fprintf(f, "# %s\n\n## Waves\n%s", oneLine(goal), waves); err != nil {
 		f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	if len(prs) > 0 {
+		fmt.Fprintf(os.Stderr, "wrote %s\nIts session is the manager: say what is wanted, and it gives each pull request to a task:\n  ws start %s -p '...'\n", path, name)
+		return nil
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s\nHave its session plan the waves (this reaches the sandbox already running there, or starts it):\n"+
 		"  ws start %s -p 'Plan this project in PROJECT.md: under \"## Waves\", one \"- [ ] N. name: owner/repo#123\" line per wave of pull requests, in order. Add each pull request to its wave when you open it, tick the wave when all of them have merged, and keep the file current.'\n", path, name)

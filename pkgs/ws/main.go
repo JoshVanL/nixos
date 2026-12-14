@@ -760,18 +760,40 @@ you now after 7.`,
 		},
 	}
 	projectCmd.Flags().Bool("json", false, "print as JSON, for scripts and the control Claude")
-	projectCmd.AddCommand(&cobra.Command{
-		Use:               "new <workspace> <goal>",
-		Short:             "Make a workspace a project: write its PROJECT.md with the goal",
+	newCmd := &cobra.Command{
+		Use:   "new <workspace> <goal>",
+		Short: "Make a workspace a project: write its PROJECT.md with the goal",
+		Long: `Make a workspace a project, and its session the project's manager. The
+workspace is made when it is not there yet. With --pr, the pull requests
+given are its first wave, and their workspaces its tasks: for a batch of
+pull requests that belong together (a list someone asked to have reviewed).
+
+  ws project new docs-round 'Review the docs pull requests Marc asked for' --pr diagridio/docs#1719 --pr diagridio/docs#1730`,
 		Args:              cobra.MinimumNArgs(2),
 		ValidArgsFunction: workspaceNames,
-		RunE: func(_ *cobra.Command, args []string) error {
-			if err := newProject(root, args[0], strings.Join(args[1:], " ")); err != nil {
+		RunE: func(c *cobra.Command, args []string) error {
+			var prs []string
+			given, _ := c.Flags().GetStringArray("pr")
+			for _, g := range given {
+				pr, ok := prKey(g)
+				if !ok {
+					return fmt.Errorf("%q is not a pull request (owner/repo#123 or its link)", g)
+				}
+				prs = append(prs, pr)
+			}
+			if name := strings.TrimRight(args[0], "/"); !exists(root, name) {
+				if _, err := workspace(cfg, root, name, nil); err != nil {
+					return err
+				}
+			}
+			if err := newProject(root, args[0], strings.Join(args[1:], " "), prs); err != nil {
 				return err
 			}
 			return setManagers(w, args[:1], true)
 		},
-	})
+	}
+	newCmd.Flags().StringArray("pr", nil, "a pull request of its first wave (owner/repo#123 or its link); give it once for each")
+	projectCmd.AddCommand(newCmd)
 	// Whether a project's session is its manager. Said here, on the host:
 	// a PROJECT.md alone, which a session can write, opens no door.
 	manage := &cobra.Command{
