@@ -369,6 +369,15 @@ func post(w world, name string) error {
 	if already > 0 {
 		fmt.Printf("%s%d replies or comments drafted for %s are already posted, and not shown again.%s\n", dim, already, pr, reset)
 	}
+	// The way across to the session that drafted this: to have it changed,
+	// not only refused. What is left is offered again by the next ws post.
+	talk := func() error {
+		fmt.Printf("\n%d posted. Opening the session (Ctrl+\\ leaves it); run ws post %s again for what is left.\n", posted, pr)
+		if wsName != "" {
+			return openName(w, wsName)
+		}
+		return openName(w, pr)
+	}
 	// Once something was posted, its session is told, so that it says where
 	// things stand now and the row leaves the list.
 	defer func() {
@@ -439,7 +448,9 @@ func post(w world, name string) error {
 		}
 	answer:
 		for {
-			switch ask("Post this publicly now as @" + me.Login + "? [y]es  [n]o  [e]dit  [q]uit: ") {
+			switch ask("Post this publicly now as @" + me.Login + "? [y]es  [n]o  [e]dit  [o]pen session  [q]uit: ") {
+			case "o", "open":
+				return talk()
 			case "y", "yes":
 				var err error
 				if d.Thread != 0 {
@@ -496,7 +507,11 @@ func post(w world, name string) error {
 		if r, ok := reviewedAt(reviews, me.Login, head.Head.SHA); ok {
 			fmt.Printf("\n%sYou have already reviewed %s at its newest commit: %s, %s ago.%s\nA review is staged in %s all the same (%s). Its author has pushed nothing since yours.\n",
 				yellow, pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)), reset, filepath.Base(staged.Dir), reviewSize(staged))
-			if a := ask("Create a second review anyway? [y]es  [N]o: "); a != "y" && a != "yes" {
+			a := ask("Create a second review anyway? [y]es  [N]o  [o]pen session: ")
+			if a == "o" || a == "open" {
+				return talk()
+			}
+			if a != "y" && a != "yes" {
 				fmt.Println("Left as it is. To drop the staged one: remove " + staged.Dir)
 				declined = true
 			}
@@ -521,7 +536,11 @@ func post(w world, name string) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		if a := ask("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o: "); a == "y" || a == "yes" {
+		a := ask("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o  [o]pen session: ")
+		if a == "o" || a == "open" {
+			return talk()
+		}
+		if a == "y" || a == "yes" {
 			if err := staged.create(repo, num); err != nil {
 				fmt.Printf("%sNot created: %s%s\n", red, err, reset)
 			} else {
@@ -553,7 +572,11 @@ func post(w world, name string) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		event := map[string]string{"c": "COMMENT", "a": "APPROVE", "r": "REQUEST_CHANGES"}[ask("\nSubmit it as @"+me.Login+"? [c]omment  [a]pprove  [r]equest changes  [n]o: ")]
+		a := ask("\nSubmit it as @" + me.Login + "? [c]omment  [a]pprove  [r]equest changes  [n]o  [o]pen session: ")
+		if a == "o" || a == "open" {
+			return talk()
+		}
+		event := map[string]string{"c": "COMMENT", "a": "APPROVE", "r": "REQUEST_CHANGES"}[a]
 		if event == "" {
 			continue
 		}
