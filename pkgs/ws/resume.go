@@ -48,10 +48,11 @@ func noteRunning(statePath string, hs []holder, rs []row) {
 	list := slices.Clone(old)
 	list = slices.DeleteFunc(list, func(r running) bool {
 		_, err := os.Stat(r.Dir)
-		return os.IsNotExist(err)
+		// One with no directory is not a workspace: "." always exists.
+		return !filepath.IsAbs(r.Dir) || os.IsNotExist(err)
 	})
 	for _, h := range hs {
-		if hostHolder(h.Name) {
+		if hostHolder(h.Name) || h.Dir == "" {
 			continue
 		}
 		dir, session := filepath.Clean(h.Dir), ""

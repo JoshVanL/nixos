@@ -1286,7 +1286,7 @@ func TestReviewsAndResume(t *testing.T) {
 	// settings of this machine's: its backup's age is not what is tested.
 	t.Setenv("WS_CONFIG", filepath.Join(home, "no-config.json"))
 	statePath := filepath.Join(home, "sandbox", ".ws", "state.json")
-	hs := []holder{{Name: "dapr-pr-1", Dir: filepath.Join(root, "dapr-pr-1")}, {Name: "control", Dir: "/c"}}
+	hs := []holder{{Name: "dapr-pr-1", Dir: filepath.Join(root, "dapr-pr-1")}, {Name: "control", Dir: "/c"}, {Name: "_"}}
 	noteRunning(statePath, hs, []row{{Sandbox: "dapr-pr-1", SessionID: "s1"}})
 	noteRunning(statePath, nil, nil) // a logout: nothing running
 	got := stopped(statePath, nil)
