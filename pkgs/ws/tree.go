@@ -489,6 +489,34 @@ func gist(r row, kids []row) string {
 	return leadIn.ReplaceAllString(text, "")
 }
 
+// projectFor is the project a row's work is part of, for a row that is not
+// the project's own: a task of it, a pull request its waves name, or a
+// pull request reviewed by one of its tasks.
+func projectFor(r row, kids []row) string {
+	switch {
+	case r.TaskOf != "":
+		return r.TaskOf
+	case r.Project != "" && r.Project != r.Name():
+		return r.Project
+	}
+	for _, k := range kids {
+		if k.TaskOf != "" {
+			return k.TaskOf
+		}
+	}
+	return ""
+}
+
+// inboxSegs is what an Inbox line says after the name: the project the
+// work is part of, then where it stands.
+func inboxSegs(r row, kids []row) []seg {
+	segs := []seg{{gist(r, kids), ""}}
+	if p := projectFor(r, kids); p != "" {
+		segs = append([]seg{{p, magenta}}, segs...)
+	}
+	return segs
+}
+
 // inbox is the to-do list: the rows that need the user, one line each, in
 // the order to take them, each starting with the step it is.
 func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
@@ -517,7 +545,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		acts[i] = stepOf(r, kidsOf(rs, r), s.root)
 		actW = max(actW, len(acts[i]))
 		nameW = max(nameW, len([]rune(r.Name())))
-		tagW = max(tagW, len([]rune(gist(r, kidsOf(rs, r)))))
+		tagW = max(tagW, len([]rune(plainTag(inboxSegs(r, kidsOf(rs, r))))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
 	}
 	// By step, then the one that has waited longest.
@@ -554,7 +582,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 			}
 		}
 		label := fmt.Sprintf("%-*s  %s", actW, acts[i], rs[i].Name())
-		put(i, s.rowLine(i, rs[i], label, []seg{{gist(rs[i], kidsOf(rs, rs[i])), ""}}, fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
+		put(i, s.rowLine(i, rs[i], label, inboxSegs(rs[i], kidsOf(rs, rs[i])), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
 	}
 	if rest := c[working] + c[quiet]; rest > 0 {
 		put(-1, "")

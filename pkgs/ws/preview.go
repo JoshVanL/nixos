@@ -108,8 +108,8 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 				field("State", m.describe())
 			}
 		}
-		if r.Project != "" {
-			field("Project", r.Project)
+		if p := projectFor(r, kids); p != "" {
+			field("Project", p)
 		}
 		if r.Stage != "" {
 			stage := r.Stage
@@ -171,8 +171,8 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 			}
 		}
 		// A task: whose it is. Its manager directs it.
-		if r.TaskOf != "" {
-			field("Project", r.TaskOf+" (its manager directs this task)")
+		if p := projectFor(r, kids); p != "" {
+			field("Project", p+" (its manager directs this task)")
 		}
 		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
 		// Where the session itself says it stands, and what ws adds.

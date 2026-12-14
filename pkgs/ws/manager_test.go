@@ -223,3 +223,56 @@ func TestManager(t *testing.T) {
 		t.Error("research is still a task after ws project drop")
 	}
 }
+
+// The Inbox says which project each line's work is part of.
+func TestInboxProject(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "dapr-pr-1", State: "idle", Level: act, Since: now, Line: "review staged", TaskOf: "fairness"},
+		{Kind: "session", Workspace: "alone", State: "idle", Level: act, Since: now, Line: "a question"},
+		{Kind: "github", PR: "dapr/dapr#2", Level: act, Since: now, Project: "fairness", Reason: "review requested"},
+	}
+	lines, _ := screen{now: now, width: 120}.inbox(rs, nil)
+	page := strings.Join(lines, "\n")
+	for _, l := range lines {
+		named := strings.Contains(l, "fairness")
+		switch {
+		case strings.Contains(l, "dapr-pr-1"), strings.Contains(l, "dapr/dapr#2"):
+			if !named {
+				t.Errorf("no project on: %q\n%s", l, page)
+			}
+		case strings.Contains(l, "alone") && named:
+			t.Errorf("a project on a row of none: %q", l)
+		}
+	}
+	if !strings.Contains(page, "dapr-pr-1") || !strings.Contains(page, "dapr/dapr#2") {
+		t.Fatalf("rows missing:\n%s", page)
+	}
+	t.Log("\n" + page)
+}
+
+// z takes a row off the Inbox at once, and it stays off when the list is
+// read again before ws snooze has recorded it.
+func TestSnoozeAtOnce(t *testing.T) {
+	now := time.Now()
+	rs := []row{{Kind: "session", Workspace: "a", State: "idle", Level: act, Since: now}, {Kind: "session", Workspace: "b", State: "idle", Level: act, Since: now}}
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "inbox", rs: rs}
+	m.render()
+	m.sel = "a"
+	m.render()
+	next, _ := m.key("z")
+	m = next.(ui)
+	if page := strings.Join(m.lines, "\n"); strings.Contains(page, "look  a") || !strings.Contains(page, "look  b") {
+		t.Fatalf("after z:\n%s", page)
+	}
+	// The snapshot read a moment later does not know of it yet.
+	next, _ = m.Update(rowsMsg{rs: rs, now: now})
+	m = next.(ui)
+	if m.rs[0].Level != quiet || m.rs[1].Level != act {
+		t.Errorf("read again: %v %v", m.rs[0].Level, m.rs[1].Level)
+	}
+	// Later the rows are as ws reads them.
+	if got := m.snooze(rs, now.Add(time.Minute)); got[0].Level != act {
+		t.Error("a snooze from the list outlived its short while")
+	}
+}

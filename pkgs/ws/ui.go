@@ -33,23 +33,26 @@ type ui struct {
 	warn    []string // workspaces left with two sandboxes
 	now     time.Time
 
-	sel        string // key of the selected row, which survives a refresh
-	top        int    // first line shown
-	width      int
-	height     int
-	all        bool   // list QUIET rows
-	view       string // which list: see screen.view
-	sessions   bool   // only workspaces and sessions that need the user
-	filter     string
-	filtering  bool   // typing the filter
-	help       bool   // the keys are shown
-	note       string // the result of the last action
-	lastDone   string // for undo
-	lines      []string
-	rowOf      []int    // per line, index into shown, or -1
-	order      []string // keys of the selectable rows, as last listed
-	shown      []row
-	noPreview  bool // the preview pane is hidden
+	sel       string // key of the selected row, which survives a refresh
+	top       int    // first line shown
+	width     int
+	height    int
+	all       bool   // list QUIET rows
+	view      string // which list: see screen.view
+	sessions  bool   // only workspaces and sessions that need the user
+	filter    string
+	filtering bool   // typing the filter
+	help      bool   // the keys are shown
+	note      string // the result of the last action
+	lastDone  string // for undo
+	lines     []string
+	rowOf     []int    // per line, index into shown, or -1
+	order     []string // keys of the selectable rows, as last listed
+	shown     []row
+	noPreview bool // the preview pane is hidden
+	// Rows snoozed with z, until when: shown so at once, and kept so
+	// while ws snooze, which looks the row up first, is still running.
+	snoozed    map[string]time.Time
 	refreshing bool
 	reviewing  map[string]bool // pull requests with a `ws review` under way
 	loading    bool            // a load is under way; the next tick waits for it
@@ -257,6 +260,27 @@ func keyAction(key string, r row) action {
 	return action{}
 }
 
+// snooze shows the rows snoozed from this list as snoozed, for the short
+// while until what ws reads says so itself. After that the rows are left
+// as read, so that a snooze taken back elsewhere shows.
+func (m ui) snooze(rs []row, now time.Time) []row {
+	if len(m.snoozed) == 0 {
+		return rs
+	}
+	rs = slices.Clone(rs)
+	for i, r := range rs {
+		until, ok := m.snoozed[r.Name()]
+		if ok && r.SnoozedUntil.IsZero() && now.Before(until.Add(snoozeShown-time.Hour)) {
+			rs[i].Level, rs[i].SnoozedUntil = quiet, until
+		}
+	}
+	return rs
+}
+
+// snoozeShown is how long a snooze from the list is shown before ws has
+// recorded it.
+const snoozeShown = 20 * time.Second
+
 func (m ui) selected() (row, bool) {
 	for _, r := range m.shown {
 		if rowKey(r) == m.sel {
@@ -444,11 +468,11 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		first := !m.loaded
 		m.loading, m.loaded = false, true
 		if first {
-			m.rs, m.gh, m.views, m.warn, m.now = msg.rs, msg.gh, msg.views, msg.warn, msg.now
+			m.rs, m.gh, m.views, m.warn, m.now = m.snooze(msg.rs, msg.now), msg.gh, msg.views, msg.warn, msg.now
 			m.render()
 			return m, m.loadJobs()
 		}
-		m.rs, m.gh, m.views, m.warn, m.now = msg.rs, msg.gh, msg.views, msg.warn, msg.now
+		m.rs, m.gh, m.views, m.warn, m.now = m.snooze(msg.rs, msg.now), msg.gh, msg.views, msg.warn, msg.now
 	case acctMsg:
 		m.accs, m.acct = msg, accountLine(msg, screen{colour: true})
 		if m.view == "accounts" && strings.HasPrefix(m.note, "reading ") {
@@ -727,6 +751,16 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 				inner := m.quiet(a.note, a.quiet...)
 				cmd = func() tea.Msg { return reviewedMsg{pr: pr, note: inner().(noteMsg)} }
 				break
+			}
+			if a.quiet[0] == "snooze" {
+				// Off the list now, not when ws snooze has finished.
+				snoozed := maps.Clone(m.snoozed)
+				if snoozed == nil {
+					snoozed = map[string]time.Time{}
+				}
+				snoozed[a.quiet[1]] = time.Now().Add(time.Hour)
+				m.snoozed = snoozed
+				m.rs = m.snooze(m.rs, time.Now())
 			}
 			cmd = m.quiet(a.note, a.quiet...)
 		default:

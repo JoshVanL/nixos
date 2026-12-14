@@ -120,7 +120,14 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			steps := [][]string{{"clone", "--no-single-branch", "--depth", "1", "https://github.com/" + repo, repodir}}
+			// An owner with a token clones over HTTPS with it from the
+			// start: left to the user's git config it would go over SSH,
+			// and ask for the hardware key.
+			clone := []string{"clone"}
+			for _, kv := range httpsConfig(cfg, owner) {
+				clone = append(clone, "-c", kv[0]+"="+kv[1])
+			}
+			steps := [][]string{append(clone, "--no-single-branch", "--depth", "1", "https://github.com/"+repo, repodir)}
 			if cfg.ForkOwner != "" && owner != cfg.ForkOwner {
 				steps = append(steps, []string{"-C", repodir, "remote", "add", "fork", "git@github.com:" + cfg.ForkOwner + "/" + reponame + ".git"})
 			}
@@ -195,16 +202,30 @@ func privateOverHTTPS(cfg config, dir string) {
 				continue
 			}
 			clone := filepath.Dir(filepath.Dir(f))
-			for k, v := range map[string]string{
-				"url." + url + ".insteadOf":            url,
-				"credential.https://github.com.helper": `!f() { echo username=x-access-token; echo "password=${` + env + `:-${GH_TOKEN:-$(gh auth token 2>/dev/null)}}"; }; f`,
-			} {
+			for _, kv := range httpsConfig(cfg, owner) {
+				k, v := kv[0], kv[1]
 				if out, err := exec.Command("git", "-C", clone, "config", k, v).CombinedOutput(); err != nil {
 					fmt.Fprintf(os.Stderr, "ws: %s: git config %s: %s\n", clone, k, strings.TrimSpace(string(out)))
 				}
 			}
 		}
 	}
+}
+
+// httpsConfig is the git config that keeps an owner's repos on HTTPS with
+// its token, or nothing for an owner that has none.
+func httpsConfig(cfg config, owner string) [][2]string {
+	for o, env := range cfg.OwnerTokens {
+		if !strings.EqualFold(o, owner) || !envName.MatchString(env) {
+			continue
+		}
+		url := "https://github.com/" + o + "/"
+		return [][2]string{
+			{"url." + url + ".insteadOf", url},
+			{"credential.https://github.com.helper", `!f() { echo username=x-access-token; echo "password=${` + env + `:-${GH_TOKEN:-$(gh auth token 2>/dev/null)}}"; }; f`},
+		}
+	}
+	return nil
 }
 
 // envName is a name that is safe to put in a shell snippet.
