@@ -49,7 +49,8 @@ type ui struct {
 	rowOf     []int    // per line, index into shown, or -1
 	order     []string // keys of the selectable rows, as last listed
 	shown     []row
-	noPreview bool // the preview pane is hidden
+	noPreview bool   // the preview pane is hidden
+	inProject string // on the Projects tab: the project whose tasks are listed
 	// Where the cursor was when a command was run on its row, counted
 	// from 1 (0: not held), and until when it is kept there. The row may
 	// move once its step is done; the cursor stays for the next one.
@@ -326,12 +327,16 @@ func (m *ui) render() {
 		if m.sessions && (r.Kind == "github" || !needsUser(r.Level)) {
 			continue
 		}
-		if !matches(m.filter, r.State+" "+r.Move, r.Name(), r.Project) {
+		if !matches(m.filter, r.State+" "+r.Move, r.Name(), r.Project, projectFor(r, kidsOf(m.rs, r))) {
 			continue
 		}
 		m.shown = append(m.shown, r)
 	}
-	if m.view == "projects" {
+	if m.view == "projects" && m.inProject != "" {
+		// Inside a project: its manager, its tasks and its pull requests.
+		m.shown = slices.DeleteFunc(m.shown, func(r row) bool { return partOf(r, m.inProject) == 0 })
+		slices.SortStableFunc(m.shown, func(a, b row) int { return partOf(a, m.inProject) - partOf(b, m.inProject) })
+	} else if m.view == "projects" {
 		// A row per project, also those with nothing on the list.
 		// Filtered as the other views are: by name, state, what its
 		// session last said, and its goal.
@@ -398,6 +403,7 @@ func (m *ui) render() {
 		return (r.Parent == "" || !leads[r.Parent] || (m.view == "tree" && r.Kind == "github")) && (r.Level != quiet || m.all)
 	}
 	s.view, s.views = m.view, m.views
+	s.project = m.inProject
 	s.progress = progressOf(m.w.statePath, m.now)
 	if m.view == "tree" {
 		s.views = nil
@@ -616,6 +622,23 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.note = ""
+	// On the Projects tab, Enter goes into a project: its manager, tasks
+	// and pull requests, each opened with Enter from there. Esc goes back.
+	if r, ok := m.selected(); m.view == "projects" && m.inProject == "" && k == "enter" && ok && r.Project != "" {
+		m.inProject, m.sel, m.top = r.Project, "", 0
+		m.render()
+		return m, nil
+	}
+	if m.inProject != "" && (k == "esc" || k == "backspace" || k == "left" || k == "h") && m.filter == "" {
+		was := m.inProject
+		m.inProject, m.sel = "", ""
+		m.render()
+		if i := slices.IndexFunc(m.shown, func(r row) bool { return r.Project == was }); i >= 0 {
+			m.sel = rowKey(m.shown[i])
+			m.render()
+		}
+		return m, nil
+	}
 	// Any key but the Enter that confirms it drops a pending switch.
 	confirming := m.confirm
 	m.confirm = ""
@@ -657,7 +680,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		default:
 			at = int(k[0] - '1')
 		}
-		m.view, m.note = uiViews[at][0], ""
+		m.view, m.note, m.inProject = uiViews[at][0], "", ""
 		// Remembered for the next run, and for ws -1.
 		if st, err := loadState(m.w.statePath); err == nil {
 			st.View = m.view
@@ -832,7 +855,8 @@ const uiHelp = `
   tab, 1-9       the view, which ws remembers, in this order: Progress (what
                  you cleared and merged today and this week, each project's
                  waves, and what was finished today), Projects (a row per
-                 project, where d marks one done), Inbox (the
+                 project: enter lists its manager, tasks and pull
+                 requests, esc goes back, d marks one done), Inbox (the
                  list to work down: one line per step, what other people
                  wait on first, and enter does the step: posts what is
                  staged, commits and pushes after your y, opens the session

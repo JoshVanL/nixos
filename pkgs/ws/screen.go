@@ -139,8 +139,9 @@ type screen struct {
 
 	// Which list (tree.go): "" by urgency, "inbox" the to-do list, "tree"
 	// grouped by project, "projects" a row per project.
-	view  string
-	views []projectView // the projects, for the views that list them
+	view    string
+	views   []projectView // the projects, for the views that list them
+	project string        // on the Projects list: the one project listed from the inside
 	// The Claude accounts, for view "accounts": one per row given to layout.
 	accounts []account
 	// For view "recents": per row given to layout, when it was last active
@@ -214,6 +215,8 @@ func (s screen) layoutRows(rs []row, footer []string) (lines []string, rowOf []i
 		return s.grouped(rs, footer)
 	case s.view == "inbox":
 		return s.inbox(rs, footer)
+	case s.view == "projects" && s.project != "":
+		return s.projectTasks(rs, footer)
 	case s.view == "projects":
 		return s.projectRows(rs, footer)
 	case s.view == "accounts":

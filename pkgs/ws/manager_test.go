@@ -316,3 +316,58 @@ func TestCursorKeepsItsPlace(t *testing.T) {
 		t.Errorf("after j: hold %d, on %q of %v", m.hold, m.sel, m.order)
 	}
 }
+
+// The filter finds a task by its project's name, as its line shows it.
+func TestFilterByProject(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "dapr-pr-1", State: "idle", Level: act, Since: now, TaskOf: "fairness"},
+		{Kind: "session", Workspace: "alone", State: "idle", Level: act, Since: now},
+	}
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "inbox", rs: rs, filter: "fairn"}
+	m.render()
+	if len(m.shown) != 1 || m.shown[0].Workspace != "dapr-pr-1" {
+		t.Errorf("filtered by project: %+v", m.shown)
+	}
+}
+
+// On the Projects tab, Enter goes into a project and lists its manager,
+// tasks and pull requests; Esc goes back to the projects.
+func TestProjectFromInside(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "fairness", Project: "fairness", State: "idle", Level: quiet, Since: now, Lead: true},
+		{Kind: "session", Workspace: "dapr-pr-1", State: "idle", Level: act, Since: now, TaskOf: "fairness"},
+		{Kind: "github", PR: "dapr/dapr#2", Level: act, Since: now, Project: "fairness", Parent: "fairness"},
+		{Kind: "session", Workspace: "alone", State: "idle", Level: act, Since: now},
+	}
+	views := []projectView{{Name: "fairness", Goal: "Fair queues"}}
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "projects", rs: rs, views: views}
+	m.render()
+	next, cmd := m.key("enter")
+	m = next.(ui)
+	page := strings.Join(m.lines, "\n")
+	if cmd != nil || m.inProject != "fairness" {
+		t.Fatalf("enter: in %q, ran a command: %v\n%s", m.inProject, cmd != nil, page)
+	}
+	for _, want := range []string{"Fair queues", "MANAGER", "TASKS", "dapr-pr-1", "PULL REQUESTS", "dapr/dapr#2"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("missing %q in:\n%s", want, page)
+		}
+	}
+	if strings.Contains(page, "alone") {
+		t.Errorf("a row of no project is listed:\n%s", page)
+	}
+	if len(m.order) != 3 || m.sel != m.order[0] {
+		t.Errorf("rows to select: %v, on %q", m.order, m.sel)
+	}
+	// Enter on a row inside opens it.
+	if _, cmd := m.key("enter"); cmd == nil {
+		t.Error("enter inside the project did nothing")
+	}
+	next, _ = m.key("esc")
+	m = next.(ui)
+	if m.inProject != "" || !strings.Contains(m.sel, "fairness") {
+		t.Errorf("esc: in %q, on %q", m.inProject, m.sel)
+	}
+}

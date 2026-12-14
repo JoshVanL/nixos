@@ -1031,3 +1031,70 @@ func (s screen) reminderList(rs []row, footer []string) (lines []string, rowOf [
 	}
 	return lines, rowOf
 }
+
+// partOf says what a row is to a project: 1 its manager (the project's
+// own session), 2 a task, 3 one of its pull requests, 0 nothing.
+func partOf(r row, project string) int {
+	switch {
+	case r.Kind != "github" && r.Workspace == project:
+		return 1
+	case r.TaskOf == project:
+		return 2
+	case r.Kind == "github" && r.Project == project:
+		return 3
+	}
+	return 0
+}
+
+// projectTasks lists one project from the inside: its manager, its tasks
+// and its pull requests, each a row to open.
+func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	head := s.project
+	for _, v := range s.views {
+		if v.Name == s.project && v.Goal != "" {
+			head += ": " + v.Goal
+		}
+	}
+	if s.width > 0 {
+		head = short(head, s.width)
+	}
+	put(-1, s.paint(bold, head))
+	nameW, tagW, ageW := 0, 0, 0
+	tags := make([][]seg, len(rs))
+	for i, r := range rs {
+		tags[i] = tag(r, kidsOf(rs, r))
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
+		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	titles := []string{"", "MANAGER", "TASKS", "PULL REQUESTS"}
+	last := 0
+	for i, r := range rs {
+		if part := partOf(r, s.project); part != last {
+			put(-1, "")
+			put(-1, s.paint(dim, titles[part]))
+			last = part
+		}
+		put(i, s.rowLine(i, r, r.Name(), tags[i], "", nameW, tagW, ageW))
+	}
+	if !slices.ContainsFunc(rs, func(r row) bool { return partOf(r, s.project) == 2 }) {
+		put(-1, "")
+		put(-1, s.paint(dim, "No tasks yet."))
+	}
+	put(-1, "")
+	put(-1, s.paint(dim, "enter opens a row · esc back to the projects"))
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
