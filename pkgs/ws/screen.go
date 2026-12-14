@@ -407,6 +407,7 @@ type jsonRow struct {
 	SnoozedUntil string `json:"snoozed_until,omitempty"`
 	Project      string `json:"project,omitempty"`
 	Parent       string `json:"grouped_under,omitempty"`
+	TaskOf       string `json:"task_of,omitempty"`
 	Goal         string `json:"goal,omitempty"`
 	Wave         string `json:"wave,omitempty"`
 	WavesDone    int    `json:"waves_done,omitempty"`
@@ -433,7 +434,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Session: r.Session, Task: r.Task, Next: r.Next, YourMove: r.Move, Branch: r.Branches,
 			URL: r.URL, Title: r.Title, Reason: r.Reason,
 			Status: r.Eff, Declared: r.Declared, Line: r.Line, NextStep: r.NextStep, On: r.On, Note: r.Note,
-			Project: r.Project, Parent: r.Parent, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
+			Project: r.Project, Parent: r.Parent, TaskOf: r.TaskOf, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
 		}
 		if needsUser(r.Level) && r.Kind != "reminder" {
 			j.Do = stepOf(r, kidsOf(rs, r), "")

@@ -53,7 +53,9 @@ in {
           "/var/log/journal"
           "/run/log/journal"
           "/etc/machine-id"
-          # systemctl status, show and cat. Changing a unit needs polkit,
+          # systemctl status and show. ws never binds the bus itself: the dev
+          # window gets a stand-in that reaches systemd alone, since logind
+          # would power the machine off for it. Changing a unit needs polkit,
           # which has no agent in the sandbox.
           "/run/dbus/system_bus_socket"
           "/run/systemd"

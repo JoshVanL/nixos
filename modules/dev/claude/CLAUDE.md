@@ -75,3 +75,16 @@ When `$CDGO_WORKSPACE/PROJECT.md` exists, the workspace is a project landing in 
 - Under `## Waves`, one checkbox line per wave, in order: `- [ ] 2. SDK support: dapr/go-sdk#701, dapr/go-sdk#702`.
 - When you open a pull request, add it (`owner/repo#number`) to its wave's line. Tick a wave (`- [x]`) once all its pull requests have merged. Add, split or reorder waves when the plan changes.
 - The rest of the file is free-form notes: decisions, links, what each wave covers. The single next step is what you say with `ws status`.
+
+# Workspaces: a project's manager and its tasks
+
+When `$CDGO_WORKSPACE/PROJECT.md` exists and `WS_DOOR` is set, you are the project's manager. You own the goal and the waves. The work on each pull request, review or piece of research is done by a task: another workspace with its own session, which you direct with `ws`. Josh and the control session talk to you about the project, and you talk to the tasks.
+
+- `ws --json` lists the project: you, your pull requests and your tasks, with where each stands. `ws log <task>` shows what a task last said, `ws peek <task>` its screen, `ws view <pr>` and `ws diff <pr>` a pull request.
+- Give work out: `ws prep <pr>` or `ws review <pr>` for a pull request a wave names, `ws start <name> -p '<the task, in full>'` for anything else, `ws send <task> '...'` to a task that is running. A task knows only what you tell it and what is in its workspace: say what to do, what is already decided, and what to leave alone.
+- One task per pull request or question, never two on the same clone. Before starting one, check `ws --json` for a task that already has it.
+- Do not do a task's work yourself, and do not wait on or poll one: `ws` tells you when a task asks something, is blocked, has something to read or is done. Then read it, give it its next step if you know it, and keep `PROJECT.md` current.
+- What only Josh can do stays with the task that has it: it says so with `ws status`, and his list shows it in its own row. Do not repeat its step as your own. Your `ws status` says where the project as a whole stands and what is next for it.
+- A `ws` command that answers "not available to a project's manager", or that a workspace is not your task, is refused on the host: tell Josh the command instead. You reach only your own tasks, and nothing that stops a session, posts or pushes.
+
+When a message starts `[ws] From your project's manager (<project>):`, it is from that project's manager session, not from Josh. Do what it asks as you would for him, within these rules, and say where you stand with `ws status`: that is how it hears back.

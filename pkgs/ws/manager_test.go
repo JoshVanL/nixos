@@ -1,0 +1,225 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A project's manager reaches its own tasks and nothing else, and the
+// control session reaches a task only through its manager.
+func TestManager(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	for _, d := range []string{"proj", "dapr-pr-1", "research", "other", "dapr-pr-9", "solo"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(ws, s string) {
+		if err := os.WriteFile(filepath.Join(root, ws, "PROJECT.md"), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("proj", "# Fairness\n\n## Waves\n- [ ] 1. Core: dapr/dapr#1, dapr/dapr#2\n")
+	write("solo", "# No tasks\n\n## Waves\n- [ ] 1. One: dapr/dapr#7\n")
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	// A PROJECT.md alone makes no manager: no tasks, and a door that
+	// refuses, until the user says so on the host.
+	if st, _ := loadState(w.statePath); len(tasksOf(root, readProjects(root)["proj"], st)) != 0 {
+		t.Error("a project nobody made a manager has tasks")
+	}
+	if ok, _ := projectDoorAllows(w, "proj")([]string{"--json"}); ok {
+		t.Error("the door of a project nobody made a manager let a command through")
+	}
+	if ok, _ := controlDoorAllows(w)(strings.Fields("send dapr-pr-1 hello")); !ok {
+		t.Error("control was kept from a workspace by a PROJECT.md alone")
+	}
+	if err := setManagers(w, []string{"proj"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if setManagers(w, []string{"other"}, true) == nil {
+		t.Error("a workspace that is no project was made a manager")
+	}
+	if err := setTasks(w, "proj", []string{"research"}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Only a project takes tasks, and a project is no task.
+	if setTasks(w, "other", []string{"research"}, true) == nil || setTasks(w, "proj", []string{"solo"}, true) == nil || setTasks(w, "proj", []string{"missing"}, true) == nil {
+		t.Error("setTasks took what is no project, a project as a task, or a workspace that is not there")
+	}
+
+	ps := readProjects(root)
+	st, _ := loadState(w.statePath)
+	if got := tasksOf(root, ps["proj"], st); !slices.Equal(got, []string{"dapr-pr-1", "research"}) {
+		t.Errorf("tasksOf = %v", got)
+	}
+	for ws, want := range map[string]string{"dapr-pr-1": "proj", "research": "proj", "other": "", "proj": "", "dapr-pr-9": ""} {
+		if got := managerOf(root, ws, ps, st); got != want {
+			t.Errorf("managerOf(%s) = %q, want %q", ws, got, want)
+		}
+	}
+
+	allows := projectDoorAllows(w, "proj")
+	for cmd, want := range map[string]bool{
+		"":                          true,
+		"--json":                    true,
+		"project proj --json":       true,
+		"project":                   false,
+		"project solo":              false,
+		"project add proj other":    false,
+		"send dapr-pr-1 carry on":   true,
+		"send research carry on":    true,
+		"log research -n 5":         true,
+		"log -n 5 research":         false, // the name comes first: a flag's value is not judged
+		"start -p fix other":        false,
+		"send -- other hello":       false,
+		"--json project solo":       false, // would run as ws project --json solo
+		"--json account":            false,
+		"-1 -a":                     true,
+		"project proj new":          false,
+		"peek dapr-pr-1":            true,
+		"send other hello":          false,
+		"send proj hello":           false,
+		"send control hello":        false,
+		"send dev hello":            false,
+		"log dapr-pr-9":             false,
+		"review dapr/dapr#2":        true,
+		"prep DAPR/dapr#1":          true,
+		"view dapr/dapr#9":          false,
+		"start new-task -p find it": true,
+		"start research -p more":    true,
+		"start other -p mine now":   false,
+		"start solo":                false,
+		"start ../x":                false,
+		"kill dapr-pr-1":            false,
+		"done dapr-pr-1":            false,
+		"post dapr/dapr#1":          false,
+		"push research":             false,
+		"account use work":          false,
+		"resume":                    false,
+	} {
+		if ok, why := allows(strings.Fields(cmd)); ok != want {
+			t.Errorf("projectDoorAllows(%q) = %v (%s), want %v", cmd, ok, why, want)
+		}
+	}
+
+	control := controlDoorAllows(w)
+	for cmd, want := range map[string]bool{
+		"send proj pick this up":   true,
+		"send other hello":         true,
+		"send dapr-pr-1 hello":     false,
+		"send -- dapr-pr-1 hello":  false,
+		"start -p more research":   false,
+		"--json account":           false,
+		"--json --refresh":         true,
+		"next research":            false,
+		"start research -p more":   false,
+		"review dapr/dapr#2":       false,
+		"review dapr/dapr#7":       true, // its project has no tasks: reached as before
+		"review dapr/dapr#9":       true,
+		"log dapr-pr-1":            true,
+		"peek research":            true,
+		"project add proj other":   true,
+		"send dev hello":           false,
+		"post dapr/dapr#1":         false,
+		"start proj":               true,
+		"prep dapr/dapr#1 -- -x y": false,
+	} {
+		ok, why := control(strings.Fields(cmd))
+		if ok != want {
+			t.Errorf("controlDoorAllows(%q) = %v (%s), want %v", cmd, ok, why, want)
+		}
+		if cmd == "send dapr-pr-1 hello" && !strings.Contains(why, "ws send proj") {
+			t.Errorf("the refusal does not name the manager: %s", why)
+		}
+	}
+
+	// The manager's list is its own rows.
+	rs := []row{{Kind: "session", Workspace: "proj", Project: "proj"}, {Kind: "session", Workspace: "research"},
+		{Kind: "github", PR: "dapr/dapr#1", Project: "proj"}, {Kind: "session", Workspace: "other"}, {Kind: "github", PR: "dapr/dapr#9"}}
+	if got := onlyProject(rs, "proj", tasksOf(root, ps["proj"], st)); len(got) != 3 {
+		t.Errorf("onlyProject kept %d rows: %+v", len(got), got)
+	}
+
+	// A project's pull request with a workspace of its own is that task's.
+	live := func(ws string) bool { return ws == "dapr-pr-1" }
+	own := owners(root, ps, ghCache{}, nil, map[string]prPulse{"dapr/dapr#1": {}, "dapr/dapr#2": {}}, live)
+	// With no session there, its manager gets the change.
+	if idle := owners(root, ps, ghCache{}, nil, map[string]prPulse{"dapr/dapr#1": {}}, nil); idle["dapr/dapr#1"] != "proj" {
+		t.Errorf("owners with no task session: %v", idle)
+	}
+	if own["dapr/dapr#1"] != "dapr-pr-1" || own["dapr/dapr#2"] != "proj" {
+		t.Errorf("owners: %v", own)
+	}
+
+	// What a task says reaches its manager once, and not what it said
+	// before anyone was listening.
+	now := time.Now()
+	say := func(ws, state string, at int64) {
+		if err := (declared{State: state, Line: "review staged", At: at}).save(filepath.Join(root, ws)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("research", "review", 1)
+	said := map[string]int64{}
+	if evs := taskEvents(root, ps, st, said, now); len(evs) != 0 {
+		t.Errorf("a task seen for the first time was reported: %v", evs)
+	}
+	say("research", "working", 2)
+	if evs := taskEvents(root, ps, st, said, now); len(evs) != 0 {
+		t.Errorf("a task that only works was reported: %v", evs)
+	}
+	say("research", "done", 3)
+	evs := taskEvents(root, ps, st, said, now)
+	if len(evs["proj"]) != 1 || evs["proj"][0].PR != "research" || !evs["proj"][0].Task {
+		t.Fatalf("taskEvents = %v", evs)
+	}
+	if again := taskEvents(root, ps, st, said, now); len(again) != 0 {
+		t.Errorf("told twice: %v", again)
+	}
+	msg := wakeText(append(evs["proj"], prEvent{PR: "o/r#1", What: "CI failed", URL: "u"}))
+	if !strings.Contains(msg, "Changes in your project") || !strings.Contains(msg, `research says done: "review staged"`) || !strings.Contains(msg, "Changes on your pull requests") {
+		t.Errorf("wakeText = %s", msg)
+	}
+
+	// What a project that is gone left behind is free, and can be dropped.
+	if err := os.Remove(filepath.Join(root, "proj", "PROJECT.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := setTasks(w, "solo", []string{"research"}, true); err != nil {
+		t.Errorf("a task of a project that is gone was not free: %s", err)
+	}
+	write("proj", "# Fairness\n")
+	if err := setTasks(w, "proj", []string{"research"}, true); err == nil {
+		t.Error("a task of solo was given to proj")
+	}
+	if err := setTasks(w, "solo", []string{"research"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := setTasks(w, "proj", []string{"research"}, true); err != nil {
+		t.Fatal(err)
+	}
+	ps = readProjects(root)
+	// A task that became a project is no task.
+	write("research", "# Its own\n")
+	st, _ = loadState(w.statePath)
+	if got := tasksOf(root, ps["proj"], st); slices.Contains(got, "research") {
+		t.Errorf("a project is listed as a task: %v", got)
+	}
+	if err := os.Remove(filepath.Join(root, "research", "PROJECT.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Taken out again, it is no task.
+	if err := setTasks(w, "proj", []string{"research"}, false); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = loadState(w.statePath)
+	if managerOf(root, "research", ps, st) != "" {
+		t.Error("research is still a task after ws project drop")
+	}
+}

@@ -135,6 +135,14 @@ func devSandboxArgs(cfg config, home, username string, uid int, root, dir, comma
 	args := sandboxArgs(cfg, home, username, uid, dir, false)
 	args = args[:slices.Index(args, "--chdir")]
 	for _, p := range append([]string{root, "/etc/ws", door}, cfg.Dev.ExtraRoBinds...) {
+		// Never the system bus itself: over it, logind lets a local user
+		// power the machine off. Only its filtered stand-in (devBus).
+		if p == systemBus {
+			if cfg.Dev.bus != "" {
+				args = append(args, "--ro-bind", cfg.Dev.bus, systemBus)
+			}
+			continue
+		}
 		if p != "" && exists("", p) {
 			args = append(args, "--ro-bind", p, p)
 		}
@@ -212,8 +220,17 @@ func devBox(w world, cfg config, home, dir string) error {
 	if err := os.Chmod(door, 0o600); err != nil {
 		return err
 	}
-	go serveDoor(l, self, devDoorAllows)
+	go serveDoor(l, self, devDoorAllows, nil)
 
+	if slices.Contains(cfg.Dev.ExtraRoBinds, systemBus) {
+		sock, stop, err := devBus()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ws: no system bus in the dev window (systemctl will not work there): %s\n", err)
+		} else {
+			defer stop()
+			cfg.Dev.bus = sock
+		}
+	}
 	cmd := exec.Command(bwrap, devSandboxArgs(cfg, home, username, os.Getuid(), w.root, dir, command, door)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = env
@@ -516,4 +533,33 @@ func next(w world, home, name string, background bool) error {
 		return nil
 	}
 	return attach(h)
+}
+
+const systemBus = "/run/dbus/system_bus_socket"
+
+// devBus starts a stand-in for the system bus that reaches systemd alone,
+// so that the dev window can read units (systemctl status, show) and
+// nothing else answers it: not logind, which would power the machine off
+// for a local user without asking. Changing a unit is still refused by
+// polkit, which has no agent in the sandbox.
+func devBus() (sock string, stop func(), err error) {
+	proxy, err := exec.LookPath("xdg-dbus-proxy")
+	if err != nil {
+		return "", nil, err
+	}
+	sock = filepath.Join(runDir(), "dev-bus.sock")
+	_ = os.Remove(sock)
+	cmd := exec.Command(proxy, "unix:path="+systemBus, sock, "--filter", "--talk=org.freedesktop.systemd1")
+	if err := cmd.Start(); err != nil {
+		return "", nil, err
+	}
+	stop = func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait(); _ = os.Remove(sock) }
+	for range 40 {
+		if _, err := os.Stat(sock); err == nil {
+			return sock, stop, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stop()
+	return "", nil, fmt.Errorf("xdg-dbus-proxy did not open %s", sock)
 }

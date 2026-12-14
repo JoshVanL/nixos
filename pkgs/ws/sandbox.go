@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,6 +34,7 @@ type config struct {
 		// Host paths bound read-only into the dev window's sandbox alone:
 		// what it needs to see of the machine it changes.
 		ExtraRoBinds []string `json:"extraRoBinds"`
+		bus          string   // the filtered system bus to show it (control.go devBus)
 	} `json:"dev"`
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
@@ -307,5 +309,30 @@ func sandbox(cfg config, home, dir string) error {
 	}
 	fmt.Fprintf(os.Stderr, ">> Entering sandbox for: %s\n", dir)
 	args := append([]string{"bwrap"}, sandboxArgs(cfg, home, username, os.Getuid(), dir, podman)...)
+	// A project's session is its manager, with a door to ws for its tasks
+	// (manager.go). The door must outlive the sandbox's start, so this
+	// process stays and bwrap is its child.
+	// Only for a project the user made a manager, on the host.
+	st, _ := loadState(filepath.Join(home, "sandbox", ".ws", "state.json"))
+	if _, err := os.Stat(filepath.Join(dir, "PROJECT.md")); err == nil && st.Managers[filepath.Base(dir)] {
+		w := world{root: filepath.Dir(dir), statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+		sock, name := projectDoorPath(dir), filepath.Base(dir)
+		closeDoor, err := openDoor(sock, projectDoorAllows(w, name), []string{fromProjectEnv + "=" + name})
+		if err != nil {
+			return err
+		}
+		defer closeDoor()
+		at := slices.Index(args, "--chdir")
+		args = slices.Insert(args, at, "--ro-bind", sock, sock, "--setenv", "WS_DOOR", sock)
+		cmd := exec.Command(bwrap, args[1:]...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		cmd.Env = env
+		err = cmd.Run()
+		if ee, ok := err.(*exec.ExitError); ok {
+			closeDoor()
+			os.Exit(ee.ExitCode())
+		}
+		return err
+	}
 	return syscall.Exec(bwrap, args, env)
 }

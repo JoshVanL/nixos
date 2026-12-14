@@ -93,6 +93,9 @@ type prEvent struct {
 	What string    `json:"what"`
 	URL  string    `json:"url"`
 	At   time.Time `json:"at"`
+	// Task marks what a task of the project said (PR is then the task's
+	// workspace), for its manager: no change on a pull request.
+	Task bool `json:"task,omitempty"`
 }
 
 func failing(checks string) bool { return checks == "FAILURE" || checks == "ERROR" }
@@ -231,6 +234,8 @@ type prWatch struct {
 	Pulses  map[string]prPulse   `json:"pulses"`
 	Pending map[string][]prEvent `json:"pending,omitempty"` // by workspace: not handed over yet
 	Log     map[string][]prEvent `json:"log,omitempty"`     // by workspace: the latest, oldest first
+	// By task: when it last said where it stands, as its manager was told.
+	TaskSaid map[string]int64 `json:"task_said,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -272,13 +277,48 @@ func wokenFor(evs []prEvent) string {
 
 // wakeText is the message a session is handed.
 func wakeText(evs []prEvent) string {
-	var parts []string
+	var parts, tasks []string
 	for _, e := range evs {
+		if e.Task {
+			tasks = append(tasks, e.PR+" "+e.What)
+			continue
+		}
 		parts = append(parts, fmt.Sprintf("%s: %s (%s)", e.PR, e.What, e.URL))
 	}
-	return "[ws] Changes on your pull requests since you last looked: " + strings.Join(parts, "; ") +
-		". Handle them now, without asking first, as your CLAUDE.md says for each kind of change. Push and post nothing. " +
-		"Finish by saying where this stands with ws status."
+	var out []string
+	if len(parts) > 0 {
+		out = append(out, "[ws] Changes on your pull requests since you last looked: "+strings.Join(parts, "; ")+
+			". Handle them now, without asking first, as your CLAUDE.md says for each kind of change. Push and post nothing.")
+	}
+	if len(tasks) > 0 {
+		out = append(out, "[ws] Changes in your project, from its tasks: "+strings.Join(tasks, "; ")+
+			". Read what each did (ws log <task>), give it its next step if it has one (ws send <task> '...'), and keep PROJECT.md current.")
+	}
+	return strings.Join(out, " ") + " Finish by saying where this stands with ws status."
+}
+
+// taskEvents is what a project's tasks have said since their manager was
+// last told, by manager: a task that now asks, is blocked, has something to
+// read or is done. said is when each task last spoke, and is brought up to
+// date. A task seen for the first time is only noted: what it said before
+// it was a task is no news.
+func taskEvents(root string, ps map[string]project, st state, said map[string]int64, now time.Time) map[string][]prEvent {
+	out := map[string][]prEvent{}
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		for _, task := range tasksOf(root, ps[name], st) {
+			d, ok := loadDeclared(filepath.Join(root, task))
+			if !ok {
+				continue
+			}
+			was, seen := said[task]
+			said[task] = d.At
+			if !seen || was == d.At || !slices.Contains([]string{"asking", "blocked", "review", "done"}, d.State) {
+				continue
+			}
+			out[name] = append(out[name], prEvent{PR: task, Task: true, At: now, What: fmt.Sprintf("says %s: %q", d.State, d.Line)})
+		}
+	}
+	return out
 }
 
 // wakeGap is the least time between two messages to one session, so that a
@@ -292,12 +332,19 @@ const ignoredFor = 15 * time.Minute
 // owners maps each pull request to the workspace whose session it belongs
 // to: one that named it (ws status --pr), its project's, or its own review
 // workspace. Only workspaces that exist are named.
-func owners(root string, ps map[string]project, gh ghCache, said map[string]string, prs map[string]prPulse) map[string]string {
+func owners(root string, ps map[string]project, gh ghCache, said map[string]string, prs map[string]prPulse, live func(ws string) bool) map[string]string {
 	out := map[string]string{}
 	for pr, p := range prs {
 		ws := said[strings.ToLower(pr)] // as typed by a session, in any case
 		if ws == "" {
 			ws = projectOf(ps, gh.Mine, pr, p.HeadRef)
+			// A project's pull request with a workspace of its own is that
+			// task's while that has a session: it does the round, and its
+			// manager hears of it. With none, the manager gets the change,
+			// which nobody else would.
+			if own := prWorkspace(root, ghItem{PR: pr}, nil); ws != "" && own != "" && live != nil && live(own) {
+				ws = own
+			}
 		}
 		if ws == "" {
 			ws = prWorkspace(root, ghItem{PR: pr, HeadRef: p.HeadRef}, nil)
@@ -425,7 +472,10 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 					said[strings.ToLower(d.PR)] = h.Workspace
 				}
 			}
-			own := owners(w.root, loadProjects(w.root), gh, said, maps2(prw.Pulses, fresh))
+			own := owners(w.root, loadProjects(w.root), gh, said, maps2(prw.Pulses, fresh), func(ws string) bool {
+				_, ok := holderIn(w.root, filepath.Join(w.root, ws))
+				return ok
+			})
 			for _, e := range evs {
 				ws := own[e.PR]
 				if ws == "" || st.NoWake[ws] {
@@ -440,6 +490,24 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			}
 		}
 		prw.Fetched, prw.Pulses = gh.Fetched, fresh
+		_ = prw.save(w.root)
+	}
+
+	// What a project's tasks said goes to its manager, the same way.
+	if prw.TaskSaid == nil {
+		prw.TaskSaid = map[string]int64{}
+	}
+	before := maps.Clone(prw.TaskSaid)
+	for ws, evs := range taskEvents(w.root, loadProjects(w.root), st, prw.TaskSaid, now) {
+		if st.NoWake[ws] {
+			continue
+		}
+		prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
+		for _, e := range evs {
+			log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
+		}
+	}
+	if !maps.Equal(before, prw.TaskSaid) {
 		_ = prw.save(w.root)
 	}
 

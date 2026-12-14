@@ -108,6 +108,9 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 				field("State", m.describe())
 			}
 		}
+		if r.Project != "" {
+			field("Project", r.Project)
+		}
 		if r.Stage != "" {
 			stage := r.Stage
 			for _, k := range kids {
@@ -166,6 +169,10 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 			if rv, ok := findStagedReview(filepath.Join(root, r.Workspace), m[3]); ok {
 				field("Review", fmt.Sprintf("staged with %d inline comments: P creates it as a draft on GitHub", len(rv.Comments)))
 			}
+		}
+		// A task: whose it is. Its manager directs it.
+		if r.TaskOf != "" {
+			field("Project", r.TaskOf+" (its manager directs this task)")
 		}
 		field("Session", fmt.Sprintf("%s for %s", state, ago(now.Sub(r.Since))))
 		// Where the session itself says it stands, and what ws adds.

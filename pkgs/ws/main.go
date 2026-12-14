@@ -100,6 +100,11 @@ once.`,
 			if err != nil {
 				return err
 			}
+			// Asked through a project's door: its manager sees its own rows.
+			if name := os.Getenv(fromProjectEnv); name != "" {
+				st, _ := loadState(statePath)
+				rs = onlyProject(rs, name, tasksOf(root, readProjects(root)[name], st))
+			}
 			all := slices.Clone(rs) // -s drops the pull requests the projects count
 			only, _ := c.Flags().GetBool("sessions")
 			if only {
@@ -150,6 +155,12 @@ once.`,
 			// urgency has the projects as a table above it.
 			if st, _ := loadState(statePath); !only && !s.wide {
 				s.view = st.View
+			}
+			// A manager's list is its project's, by urgency: not the other
+			// projects, nor the view the user happens to have open.
+			if name := os.Getenv(fromProjectEnv); name != "" {
+				s.view = ""
+				s.views = slices.DeleteFunc(s.views, func(v projectView) bool { return v.Name != name })
 			}
 			if s.view == "accounts" { // as ws account prints them
 				printAccounts(os.Stdout, accounts{home: home, whois: tokenOwner}.list(usageEvery), s, now)
@@ -352,6 +363,14 @@ passed to claude as they are:
 					args[0] = h.Workspace
 				}
 			}
+			// Through a project's door, a workspace that is there already
+			// must be that project's task: the door judged the name as
+			// typed, which may have been a sandbox's.
+			if p := os.Getenv(fromProjectEnv); p != "" && exists(root, args[0]) {
+				if st, _ := loadState(statePath); managerOf(root, args[0], readProjects(root), st) != p {
+					return fmt.Errorf("%s is not a task of %s: a manager reaches only its own tasks", args[0], p)
+				}
+			}
 			dir, err := workspace(cfg, root, args[0], args[1:])
 			if err != nil {
 				return err
@@ -359,6 +378,16 @@ passed to claude as they are:
 
 			command := ""
 			prompt, _ := c.Flags().GetString("prompt")
+			// Started through a project's door: a task of that project, told
+			// who is asking.
+			if p := os.Getenv(fromProjectEnv); p != "" {
+				if err := setTasks(w, p, []string{filepath.Base(dir)}, true); err != nil {
+					return err
+				}
+				if prompt != "" {
+					prompt = managerPrefix(p) + prompt
+				}
+			}
 			skip, _ := c.Flags().GetBool("skip-permissions")
 			if prompt != "" || len(claudeArgs) > 0 || skip {
 				words := []string{sandboxClaude}
@@ -737,9 +766,47 @@ you now after 7.`,
 		Args:              cobra.MinimumNArgs(2),
 		ValidArgsFunction: workspaceNames,
 		RunE: func(_ *cobra.Command, args []string) error {
-			return newProject(root, args[0], strings.Join(args[1:], " "))
+			if err := newProject(root, args[0], strings.Join(args[1:], " ")); err != nil {
+				return err
+			}
+			return setManagers(w, args[:1], true)
 		},
 	})
+	// Whether a project's session is its manager. Said here, on the host:
+	// a PROJECT.md alone, which a session can write, opens no door.
+	manage := &cobra.Command{
+		Use:   "manage <project>...",
+		Short: "Make a project's session its manager, with a door to ws for its tasks (--off takes it away)",
+		Long: `Make the session of a project its manager: it sees and directs the project's
+tasks through ws, without asking. A project made with "ws project new" is one
+already. The door opens when the project's sandbox next starts.`,
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			off, _ := c.Flags().GetBool("off")
+			return setManagers(w, args, !off)
+		},
+	}
+	manage.Flags().Bool("off", false, "its session is a manager no longer")
+	projectCmd.AddCommand(manage)
+	// A project's tasks: the workspaces its manager sees and directs
+	// (manager.go). Those of the pull requests its waves name are tasks
+	// without being added.
+	for _, add := range []bool{true, false} {
+		use, short := "add <project> <workspace>...", "Make workspaces tasks of a project, for its manager to see and direct"
+		if !add {
+			use, short = "drop <project> <workspace>...", "Take workspaces out of a project's tasks"
+		}
+		projectCmd.AddCommand(&cobra.Command{
+			Use:               use,
+			Short:             short,
+			Args:              cobra.MinimumNArgs(2),
+			ValidArgsFunction: workspaceNames,
+			RunE: func(_ *cobra.Command, args []string) error {
+				return setTasks(w, args[0], args[1:], add)
+			},
+		})
+	}
 
 	onePR := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 		if len(args) > 0 {
@@ -1290,7 +1357,9 @@ own review workspace. With none running, this starts one on the pull request
 				running := false
 				reviewWS := m[2] + "-pr-" + m[3] // the workspace of a review of it
 				inWS := ""                       // the other workspace it is worked on in
-				if dir, err := pathOf(w, pr); err == nil {
+				// Asked by the project's manager, it is not for the manager's
+				// own session: it goes to a task, in the review workspace.
+				if dir, err := pathOf(w, pr); err == nil && (os.Getenv(fromProjectEnv) == "" || workspaceOf(root, dir) != os.Getenv(fromProjectEnv)) {
 					h, running = holderIn(root, dir)
 					if in := workspaceOf(root, dir); in != "" && !strings.EqualFold(in, reviewWS) {
 						inWS = in
@@ -1667,7 +1736,11 @@ Each review gets its own workspace, <repo>-pr-<number>.`,
 			Args:              cobra.MinimumNArgs(2),
 			ValidArgsFunction: holderNames,
 			RunE: func(_ *cobra.Command, args []string) error {
-				return send(root, sessionsDir, home, args[0], strings.Join(args[1:], " "))
+				text := strings.Join(args[1:], " ")
+				if p := os.Getenv(fromProjectEnv); p != "" {
+					text = managerPrefix(p) + text
+				}
+				return send(root, sessionsDir, home, args[0], text)
 			},
 		},
 		&cobra.Command{
@@ -2161,6 +2234,8 @@ type state struct {
 	Opened    map[string]int64    `json:"opened,omitempty"`    // by row name: when the user last opened it
 	Woken     map[string]woken    `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
 	NoWake    map[string]bool     `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
+	Tasks     map[string]string   `json:"tasks,omitempty"`     // by workspace: the project it is a task of (manager.go)
+	Managers  map[string]bool     `json:"managers,omitempty"`  // projects whose session is a manager, with a door (manager.go)
 	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
@@ -2319,6 +2394,7 @@ type row struct {
 	// Projects: the project's row has Project set and the wave fields; its
 	// GitHub rows have Project and Parent, the name of the row they follow.
 	Project, Parent, Goal, Wave  string
+	TaskOf                       string // for a task's row: the project whose manager directs it (manager.go)
 	WaveN, WavesDone, WavesTotal int    // WaveN is the first wave not ticked, from 1; 0 when all are
 	Lead                         bool   // the row the project's GitHub rows follow
 	Reminder                     string // a reminder's row: its name
@@ -2603,6 +2679,16 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			}
 			out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
 			break
+		}
+	}
+	// A project's tasks: the other workspaces its manager directs.
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		for _, task := range tasksOf(root, ps[name], st) {
+			for i := range out {
+				if out[i].Kind != "github" && out[i].Workspace == task && out[i].TaskOf == "" {
+					out[i].TaskOf = name
+				}
+			}
 		}
 	}
 	classify(out, st, now)

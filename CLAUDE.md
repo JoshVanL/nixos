@@ -65,6 +65,9 @@ Machines can define specialisations (e.g., `transmit`, `vpn-none`, `vpn-tailscal
 ### Dev window (`ws dev`)
 A session started by `ws dev` runs in a sandbox on this repo. It can read the host's journal (`journalctl`), unit state (`systemctl status|show|cat`), the bump agents' worktrees (`/var/lib/catalyst-agents`), and the read-only `ws` commands (`ws -1`, `peek`, `log`, `view`, `diff`, `project`, `progress`). It cannot switch the system, change units or run other `ws` commands: those are for the user's shell beside it.
 
+### Projects, managers and tasks (`ws`)
+`ws` sessions form three levels: `control <-> a project's manager <-> its tasks`. A project is a workspace with a `PROJECT.md`. Its session is the manager once the user says so on the host (`ws project new`, `ws project manage`, `ws project add`): a `PROJECT.md` alone, which a session can write, opens no door. Its tasks are the workspaces of the pull requests its waves name, plus those it started or that `ws project add` gave it. The manager reaches `ws` through a door limited to its own tasks (`pkgs/ws/manager.go`); the control session is refused when it addresses a task directly. Posting and pushing stay the user's (`ws post`, `ws push`).
+
 ## Machines
 
 | Machine | Arch | Type | Key Roles |

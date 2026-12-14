@@ -75,7 +75,7 @@ func ansiHTML(line string) template.HTML {
 }
 
 // phoneViews are the views the page offers, as screen.view and its title.
-var phoneViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"projects", "Projects"}}
+var phoneViews = [][2]string{{"progress", "Progress"}, {"projects", "Projects"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"", "Urgency"}}
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.

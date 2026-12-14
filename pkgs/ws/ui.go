@@ -738,7 +738,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 }
 
 // uiViews are the lists tab cycles through, as screen.view and its title.
-var uiViews = [][2]string{{"progress", "Progress"}, {"", "Urgency"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"projects", "Projects"}, {"dev", "Dev"}}
+var uiViews = [][2]string{{"progress", "Progress"}, {"projects", "Projects"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"", "Urgency"}, {"dev", "Dev"}}
 
 const uiKeys = "tab, 1-9 view   space preview  / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
@@ -771,7 +771,8 @@ const uiHelp = `
   s              only workspaces and sessions that need you, no GitHub rows
   tab, 1-9       the view, which ws remembers, in this order: Progress (what
                  you cleared and merged today and this week, each project's
-                 waves, and what was finished today), Urgency, Inbox (the
+                 waves, and what was finished today), Projects (a row per
+                 project, where d marks one done), Inbox (the
                  list to work down: one line per step, what other people
                  wait on first, and enter does the step: posts what is
                  staged, commits and pushes after your y, opens the session
@@ -780,8 +781,8 @@ const uiHelp = `
                  the usage again), Reminders (every reminder, the next due
                  first; d when done, z for an hour later; ws remind adds
                  one), Grouped (by project), Recents (everything, newest
-                 first: what last changed or you last opened), Projects (a
-                 row per project, where d marks one done) and Dev (the dev
+                 first: what last changed or you last opened), Urgency
+                 and Dev (the dev
                  window: enter opens it, started if need be)
   a              also list quiet rows
   /              filter by text; esc clears

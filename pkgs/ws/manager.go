@@ -1,0 +1,313 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// A project's session is its manager: it sees and directs the project's
+// tasks, the other workspaces that work on the project's pull requests or
+// that it started. The control session talks to the manager, and the
+// manager to its tasks:
+//
+//	control <-> manager (the project's workspace) <-> tasks
+//
+// The manager reaches ws through a door, as the control session does
+// (door.go), with a list of its own: only its tasks, and nothing that
+// stops a session or changes what the user's list remembers. Posting and
+// pushing stay the user's, so no task of any manager reaches GitHub.
+
+// fromProjectEnv names the project whose door a ws command came through.
+// The door sets it on the host; a sandbox only hands over arguments.
+const fromProjectEnv = "WS_FROM_PROJECT"
+
+// managerPrefix marks what a manager typed into a task, which would
+// otherwise read as the user's own words.
+func managerPrefix(project string) string {
+	return "[ws] From your project's manager (" + project + "): "
+}
+
+// tasksOf lists the workspaces that are tasks of a project: the workspace
+// of each pull request its waves name, and those recorded as its own.
+func tasksOf(root string, p project, st state) []string {
+	// Only of a project the user made a manager: what a session writes in
+	// a PROJECT.md of its own gives it nobody to direct.
+	if !st.Managers[p.Name] {
+		return nil
+	}
+	var out []string
+	add := func(ws string) {
+		// A project is its own manager, never a task of another.
+		if ws != "" && ws != p.Name && exists(root, ws) && !exists(root, filepath.Join(ws, "PROJECT.md")) && !slices.Contains(out, ws) {
+			out = append(out, ws)
+		}
+	}
+	for _, w := range p.Waves {
+		for _, pr := range w.PRs {
+			add(prWorkspace(root, ghItem{PR: pr}, nil))
+		}
+	}
+	for _, ws := range slices.Sorted(maps.Keys(st.Tasks)) {
+		if st.Tasks[ws] == p.Name {
+			add(ws)
+		}
+	}
+	return out
+}
+
+// managerOf returns the project a workspace is a task of, or "". A project
+// is never a task.
+func managerOf(root, ws string, ps map[string]project, st state) string {
+	ws = strings.TrimRight(ws, "/")
+	if _, is := ps[ws]; is || ws == "" {
+		return ""
+	}
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		if slices.Contains(tasksOf(root, ps[name], st), ws) {
+			return name
+		}
+	}
+	return ""
+}
+
+// names is the pull request a project's wave names, as the wave spells it.
+func (p project) names(pr string) (string, bool) {
+	for _, w := range p.Waves {
+		for _, have := range w.PRs {
+			if strings.EqualFold(have, pr) {
+				return have, true
+			}
+		}
+	}
+	return "", false
+}
+
+// doorTarget is what a door command is aimed at: the argument right after
+// the command. Only there: a name further on could be a flag's value, or
+// hidden behind "--", and the door would judge the wrong word.
+func doorTarget(args []string) string {
+	if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+		return ""
+	}
+	return strings.TrimRight(args[1], "/")
+}
+
+// listOnly reports whether a command that starts with a flag is the list
+// with those flags and nothing more. A word after them would be run as a
+// command of its own, with the flags as its.
+func listOnly(args, flags []string) bool {
+	return !slices.ContainsFunc(args, func(a string) bool { return !slices.Contains(flags, a) })
+}
+
+// projectDoorAllows is the door of a project's manager: the list of its
+// own project, its tasks to read and to direct, and its pull requests.
+func projectDoorAllows(w world, name string) func([]string) (bool, string) {
+	return func(args []string) (bool, string) {
+		first := ""
+		if len(args) > 0 {
+			first = args[0]
+		}
+		no := func(why string) (bool, string) { return false, why }
+		ps := readProjects(w.root) // not the cached ones: PROJECT.md may have just changed
+		p, ok := ps[name]
+		if !ok {
+			return no(name + " is no project any more: it has no PROJECT.md")
+		}
+		st, _ := loadState(w.statePath)
+		if !st.Managers[name] {
+			return no(name + " is not a manager: ws project manage " + name + ", in the user's own shell, makes it one")
+		}
+		target := ""
+		if first != "" {
+			target = doorTarget(args)
+		}
+		task := func() (bool, string) {
+			switch {
+			case target == "":
+				return no("ws " + first + " needs the name of one of your tasks right after it: ws --json lists them")
+			case slices.Contains(tasksOf(w.root, p, st), target):
+				return true, ""
+			}
+			return no(fmt.Sprintf("%s is not a task of %s: a manager reaches only its own tasks", target, name))
+		}
+		if strings.HasPrefix(first, "-") {
+			if listOnly(args, []string{"--json", "-1", "-w", "-a"}) {
+				return true, ""
+			}
+			return no("after the list's options comes nothing else: ws --json")
+		}
+		switch first {
+		case "", "help":
+			return true, ""
+		case "project":
+			if target != name || !listOnly(args[2:], []string{"--json"}) {
+				return no("a manager sees its own project: ws project " + name)
+			}
+			return true, ""
+		case "log", "peek", "next", "send":
+			return task()
+		case "view", "diff", "review", "prep":
+			pr, isPR := prKey(target)
+			if _, named := p.names(pr); !isPR || !named {
+				return no(fmt.Sprintf("%s is not a pull request of %s: name it in a wave of PROJECT.md first", target, name))
+			}
+			return true, ""
+		case "start":
+			switch {
+			case target == "" || target != filepath.Base(target) || strings.HasPrefix(target, "."):
+				return no("ws start needs a plain workspace name for the task")
+			case hostHolder(target) || ps[target].Name != "":
+				return no(target + " is not a task: it is a session of its own")
+			case !exists(w.root, target): // a new task, which ws records as this project's
+				return true, ""
+			}
+			return task()
+		}
+		return no(fmt.Sprintf("ws %s is not available to a project's manager: it is the user's, in their own shell", first))
+	}
+}
+
+// onlyProject keeps the rows of one project: its own, its pull requests
+// and its tasks.
+func onlyProject(rs []row, name string, tasks []string) []row {
+	return slices.DeleteFunc(slices.Clone(rs), func(r row) bool {
+		return r.Project != name && r.Parent != name && r.Workspace != name && !slices.Contains(tasks, r.Workspace)
+	})
+}
+
+// openDoor serves a door at sock until closed. Commands that pass allows
+// run as self on the host, with env added to theirs.
+func openDoor(sock string, allows func([]string) (bool, string), env []string) (func(), error) {
+	self, err := exec.LookPath("ws")
+	if err != nil {
+		self, err = os.Executable()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(sock) // left by a sandbox that was killed
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	go serveDoor(l, self, allows, env)
+	return func() { l.Close(); os.Remove(sock) }, nil
+}
+
+// projectDoorPath is where the door of a project's manager is.
+func projectDoorPath(dir string) string {
+	return filepath.Join(runDir(), "doors", filepath.Base(dir)+".sock")
+}
+
+// setManagers records projects as managers, or no longer.
+func setManagers(w world, names []string, on bool) error {
+	ps := readProjects(w.root)
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return err
+	}
+	if st.Managers == nil {
+		st.Managers = map[string]bool{}
+	}
+	for _, name := range names {
+		name = strings.TrimRight(name, "/")
+		if _, ok := ps[name]; !ok && on {
+			return fmt.Errorf("%s is not a project: ws project new %s '<goal>' makes it one", name, name)
+		}
+		if on {
+			st.Managers[name] = true
+		} else {
+			delete(st.Managers, name)
+		}
+	}
+	return st.save(w.statePath)
+}
+
+// setTasks records workspaces as tasks of a project, or takes them out.
+func setTasks(w world, name string, workspaces []string, add bool) error {
+	name = strings.TrimRight(name, "/")
+	ps := readProjects(w.root)
+	// Taking a task out works for a project that is gone, too.
+	if _, ok := ps[name]; !ok && add {
+		return fmt.Errorf("%s is not a project: ws project new %s '<goal>' makes it one", name, name)
+	}
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return err
+	}
+	if st.Managers == nil {
+		st.Managers = map[string]bool{}
+	}
+	if st.Tasks == nil {
+		st.Tasks = map[string]string{}
+	}
+	for _, ws := range workspaces {
+		ws = strings.TrimRight(ws, "/")
+		switch {
+		case !add:
+			if st.Tasks[ws] == name {
+				delete(st.Tasks, ws)
+			}
+			continue
+		case !exists(w.root, ws) || ws != filepath.Base(ws):
+			return fmt.Errorf("no workspace named %q", ws)
+		case ps[ws].Name != "":
+			return fmt.Errorf("%s is a project itself, and cannot be a task of another", ws)
+		// Of a project that still exists: what one that is gone left
+		// behind is free.
+		case st.Tasks[ws] != "" && st.Tasks[ws] != name && ps[st.Tasks[ws]].Name != "":
+			return fmt.Errorf("%s is already a task of %s: ws project drop %s %s first", ws, st.Tasks[ws], st.Tasks[ws], ws)
+		}
+		st.Tasks[ws] = name
+		st.Managers[name] = true // given tasks by the user: a manager
+	}
+	return st.save(w.statePath)
+}
+
+// controlDoorAllows is the control session's door: what it may run at all
+// (doorAllows), less directing a project's tasks or pull requests, which
+// goes through the project's manager.
+func controlDoorAllows(w world) func([]string) (bool, string) {
+	return func(args []string) (bool, string) {
+		if ok, why := doorAllows(args); !ok {
+			return ok, why
+		}
+		if len(args) == 0 || !slices.Contains([]string{"send", "next", "start", "review", "prep"}, args[0]) {
+			return true, ""
+		}
+		target := doorTarget(args)
+		if target == "" {
+			return false, "ws " + args[0] + " needs the name right after it, before any option: ws " + args[0] + " <name> ..."
+		}
+		ps := readProjects(w.root)
+		st, _ := loadState(w.statePath)
+		manager := managerOf(w.root, target, ps, st)
+		if pr, isPR := prKey(target); isPR && manager == "" {
+			for _, name := range slices.Sorted(maps.Keys(ps)) {
+				// Only where the project has tasks: one that does all its
+				// work in its own workspace is reached as before.
+				if _, named := ps[name].names(pr); named && len(tasksOf(w.root, ps[name], st)) > 0 {
+					manager = name
+					break
+				}
+			}
+		}
+		if manager == "" {
+			return true, ""
+		}
+		return false, fmt.Sprintf("%s belongs to the project %s: hand it to its manager, which directs its tasks: ws send %s '...' (ws start %s if it has no session)", target, manager, manager, manager)
+	}
+}

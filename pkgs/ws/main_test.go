@@ -1452,6 +1452,9 @@ func TestCompactAndPreview(t *testing.T) {
 	check("project", preview(rs[4], rs, nil, nil, t.TempDir(), now, 60, 16), 60, 16,
 		"The goal", "busy for now", "carry on", "Pull requests that need you", "o/r#4", "p project")
 	check("tiny", preview(rs[0], rs, nil, nil, t.TempDir(), now, 40, 3), 40, 3)
+	// A task says whose it is.
+	check("task", preview(row{Kind: "session", Workspace: "dapr-pr-1", State: "idle", Since: now, TaskOf: "fairness"}, rs, nil, nil, t.TempDir(), now, 70, 20), 70, 20,
+		"Project", "fairness (its manager directs this task)")
 
 	// Side by side when wide, the preview below when not, none when hidden.
 	m := ui{width: 160, height: 40, now: now, loaded: true, rs: rs}
@@ -3161,9 +3164,9 @@ func TestUIViewKeys(t *testing.T) {
 		m = next.(ui)
 		seen = append(seen, m.view)
 	}
-	// From Urgency, the second: Inbox, Accounts, Reminders, Grouped,
-	// back to Reminders, then 1 for Progress and 4 for Accounts.
-	if got := strings.Join(seen, ","); got != "inbox,accounts,reminders,tree,reminders,progress,accounts" {
+	// From Urgency, the eighth: Dev, round to Progress, Projects, Inbox,
+	// back to Projects, then 1 for Progress and 4 for Accounts.
+	if got := strings.Join(seen, ","); got != "dev,progress,projects,inbox,projects,progress,accounts" {
 		t.Errorf("views: %s", got)
 	}
 	if st, _ := loadState(m.w.statePath); st.View != "accounts" {
@@ -3232,6 +3235,7 @@ func TestDoor(t *testing.T) {
 		"log":              true,
 		"project":          true,
 		"project new x y":  false,
+		"project manage x": false,
 		"send docs hi":     false,
 		"kill docs":        false,
 		"start x":          false,
@@ -3239,6 +3243,9 @@ func TestDoor(t *testing.T) {
 		"account use work": false,
 		"done x":           false,
 		"--refresh":        false,
+		"--json --refresh": false,
+		"--json account":   false,
+		"-1 -a":            true,
 		"__dev-box":        false,
 		"--config /x peek": false,
 	} {
@@ -3259,7 +3266,7 @@ func TestDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	go serveDoor(l, self, doorAllows)
+	go serveDoor(l, self, doorAllows, nil)
 	// What it prints and what it warns of come back apart, as they left.
 	var out, errs bytes.Buffer
 	if code := throughDoor(sock, []string{"send", "docs", "two words"}, &out, &errs); code != 3 || out.String() != "ran: send docs two words\n" || errs.String() != "a warning\n" {
@@ -3825,14 +3832,14 @@ func TestUIAccountSwitch(t *testing.T) {
 		t.Fatalf("d on an account: cmd %v, note %q", cmd != nil, m.note)
 	}
 	// 4 jumps here, and tab goes round all the views, in their order:
-	// Progress, Urgency, Recents, Accounts, Reminders, Grouped, Inbox,
-	// Projects, Dev.
+	// Progress, Projects, Inbox, Accounts, Reminders, Grouped, Recents,
+	// Urgency, Dev.
 	m.view = ""
 	press("4")
 	if st, _ := loadState(m.w.statePath); m.view != "accounts" || st.View != "accounts" {
 		t.Fatalf("4: view %q, saved %q", m.view, st.View)
 	}
-	for key, want := range map[string]string{"1": "progress", "2": "", "3": "inbox", "5": "reminders", "6": "tree", "7": "recents", "8": "projects", "9": "dev"} {
+	for key, want := range map[string]string{"1": "progress", "2": "projects", "3": "inbox", "5": "reminders", "6": "tree", "7": "recents", "8": "", "9": "dev"} {
 		if press(key); m.view != want {
 			t.Fatalf("%s: view %q, want %q", key, m.view, want)
 		}
@@ -4671,7 +4678,7 @@ func TestPROwners(t *testing.T) {
 		}
 	}
 	prs := map[string]prPulse{"o/r#5": {HeadRef: "x"}, "o/r#6": {HeadRef: "y"}, "o/r#7": {}}
-	got := owners(root, nil, ghCache{}, map[string]string{"o/r#6": "named", "o/r#7": "gone"}, prs)
+	got := owners(root, nil, ghCache{}, map[string]string{"o/r#6": "named", "o/r#7": "gone"}, prs, nil)
 	if got["o/r#5"] != "r-pr-5" || got["o/r#6"] != "named" || got["o/r#7"] != "" {
 		t.Errorf("owners: %v", got)
 	}

@@ -550,6 +550,9 @@ func post(w world, name string) error {
 					fmt.Println("It holds the summary only, so no comments show on the files: the summary is in the \"Finish your review\" box.")
 				}
 				_ = exec.Command("xdg-open", url).Start()
+				// The rest is in the browser: its rows leave the list now,
+				// and come back if the draft is still not submitted.
+				setAside(w.statePath, pr, wsName)
 				return nil
 			}
 		}

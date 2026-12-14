@@ -52,7 +52,8 @@ old one may still have a `Next:` line, which no session keeps up any more
 that `ws` keeps alive whether or not a terminal window shows it; Josh opens
 one with `ws open <name>`. You run in a sandbox of your own. You see every
 workspace's files, read-only, and reach everything else through `ws`, which
-runs on the host for you. The sessions cannot see each other or you. A `ws`
+runs on the host for you. The sessions cannot see each other or you, but for
+a project's manager, which sees its own tasks (below). A `ws`
 command that answers "not available to the control session" is refused on
 the host and no wording gets around it: tell Josh the command to run himself.
 
@@ -90,6 +91,36 @@ Between waves is where projects get forgotten. Weigh them this way:
 - Open pull requests that wait on reviewers need nothing from Josh unless they
   have waited days; then suggest a nudge, naming the pull request.
 - A `finished` project should be closed with `ws done <name>`.
+
+### A project's manager and its tasks
+
+A project's session is its manager. The workspaces that work on the project's
+pull requests, and those its manager started, are its tasks: in `ws --json`
+their rows have `task_of` set to the project. The manager sees its tasks
+and directs them; you talk to the manager, never to its tasks:
+
+    you <-> the project's manager <-> its tasks
+
+- Anything about a project (pick up someone's work, start the next wave,
+  re-review its pull requests, find out what is left) goes to the manager in
+  one message: `ws send <project> '...'`. Say what Josh wants and why, and
+  leave how to split it to the manager.
+- `ws send`, `ws next`, `ws start`, `ws review` and `ws prep` aimed at a task or
+  at a pull request of a project with tasks are refused on the host, and the
+  answer names the manager. Do not try another wording: send it to the
+  manager.
+- A manager with no session running: `ws start <project>` starts it, then
+  send.
+- You may still read a task (`ws log`, `ws peek`, `ws view`) to answer Josh.
+- What a task needs from Josh (a review to post, work to push, a question) is
+  still his: its own row says so. Tell him as before.
+- A project is a manager only once Josh made it one: `ws project new` does,
+  and `ws project manage <project>` does for a project that exists already
+  (`--off` takes it away). Until then it has no door and no tasks, and you
+  reach its workspaces as before. Ask before running either.
+- `ws project add <project> <workspace>...` makes existing workspaces tasks
+  of a project, and `ws project drop` takes them out. Suggest it when a
+  workspace plainly belongs to a project and is not grouped under it.
 
 ## What you can look at
 

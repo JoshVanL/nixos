@@ -53,6 +53,9 @@ func doorAllows(args []string) (bool, string) {
 	if !slices.Contains(doorCommands, first) {
 		return false, fmt.Sprintf("ws %s is not available to the control session", first)
 	}
+	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s", "--refresh"}) {
+		return false, "after the list's options comes nothing else: a command goes first (ws project --json)"
+	}
 	// Logging in to another account is the user's, at a terminal.
 	if first == "account" && len(args) > 1 && !slices.Contains([]string{"--json", "use", "save"}, args[1]) {
 		return false, fmt.Sprintf("ws account %s is not available to the control session", args[1])
@@ -78,15 +81,18 @@ func devDoorAllows(args []string) (bool, string) {
 	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "log", "peek", "view", "diff", "project", "progress", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
-	if first == "project" && slices.Contains(args[1:], "new") {
-		return false, "ws project new is not available to the dev window; run it in the shell beside it"
+	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
+		return false, "after the list's options comes nothing else in the dev window: a command goes first (ws project --json)"
+	}
+	if first == "project" && (slices.ContainsFunc(args[1:], func(a string) bool { return slices.Contains([]string{"new", "add", "drop", "manage"}, a) })) {
+		return false, "ws project " + args[1] + " is not available to the dev window; run it in the shell beside it"
 	}
 	return true, ""
 }
 
 // serveDoor answers a sandbox until the listener closes: one command per
 // connection, run as self on the host when allows says so.
-func serveDoor(l net.Listener, self string, allows func([]string) (bool, string)) {
+func serveDoor(l net.Listener, self string, allows func([]string) (bool, string), env []string) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -112,6 +118,7 @@ func serveDoor(l net.Listener, self string, allows func([]string) (bool, string)
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 				cmd := exec.CommandContext(ctx, self, args...)
 				cmd.Stdout, cmd.Stderr = conn, &errs
+				cmd.Env = append(os.Environ(), env...)
 				if err := cmd.Run(); err != nil {
 					code = 1
 					if ee, ok := err.(*exec.ExitError); ok {
@@ -239,7 +246,7 @@ func controlBox(w world, cfg config, home string) error {
 	if err := os.Chmod(sock, 0o600); err != nil {
 		return err
 	}
-	go serveDoor(l, self, doorAllows)
+	go serveDoor(l, self, controlDoorAllows(w), nil)
 
 	username := os.Getenv("USER")
 	if u, err := user.Current(); err == nil {
