@@ -118,7 +118,9 @@ in {
           else
             ${pkgs.coreutils}/bin/cp ${claudeSettings} "$f.new"
           fi
-          chown ${config.me.username}:wheel "$f.new"
+          # By the folder's owner, not by name: at boot this runs before
+          # /etc/passwd exists, and no name resolves.
+          ${pkgs.coreutils}/bin/chown --reference=/keep/home/.claude "$f.new"
           chmod 0600 "$f.new"
           mv "$f.new" "$f"
         fi
