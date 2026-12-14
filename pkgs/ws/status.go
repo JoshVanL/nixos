@@ -31,6 +31,11 @@ type declared struct {
 	// when that is the step.
 	Do   string     `json:"do,omitempty"`
 	Push []pushSpec `json:"push,omitempty"`
+	// For what it staged for the user: how much of their attention it
+	// needs (one of risks), and the file at the top of the workspace that
+	// says what changed and how it was checked (brief.go).
+	Risk  string `json:"risk,omitempty"`
+	Brief string `json:"brief,omitempty"`
 
 	// For the hooks: when the session's latest turn started (at its prompt,
 	// or for a turn nothing prompted, when the one before ended), when a
@@ -90,6 +95,17 @@ func loadDeclared(dir string) (declared, bool) {
 	if d.Do != "push" {
 		d.Push = nil
 	}
+	// A tier and a brief are of something staged: with another step they
+	// say nothing.
+	if d.Do != "post" && d.Do != "push" {
+		d.Risk, d.Brief = "", ""
+	}
+	if !knownRisk(d.Risk) {
+		d.Risk = ""
+	}
+	if !briefName(d.Brief) {
+		d.Brief = ""
+	}
 	return d, true
 }
 
@@ -148,6 +164,7 @@ func setStatus(dir, state, line, next, on, pr string, now time.Time) error {
 	d, _ := loadDeclared(dir)
 	d.State, d.Line, d.Next, d.On, d.PR, d.At = state, line, strings.TrimSpace(next), on, pr, now.UnixMilli()
 	d.Do, d.Push = "", nil // of the status before; setAction gives this one's
+	d.Risk, d.Brief = "", ""
 	d.SaidTurn = d.TurnAt
 	return d.save(dir)
 }
@@ -249,7 +266,17 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 			return "Say which step this leaves the user, so their list can show it and carry it out. Run your ws status again with --do and one of:\n" +
 				strings.Join(list, "\n") + "\n" +
 				"For push, name what to push and never commit or push yourself: --push clone=<directory>,remote=<remote>,branch=<branch>,message=<file at the top of the workspace holding the commit message>\n" +
+				"With post or push, also " + briefHow + "\n" +
 				"Then stop, without repeating your answer.", true
+		}
+		// Something staged with no tier or no brief: the user would have
+		// to open it to learn what it is. Asked for once.
+		if d.current() && needsBrief(d) && (d.Risk == "" || d.Brief == "") && !input.StopHookActive && d.SentBack < d.TurnAt {
+			d.SentBack = now.UnixMilli()
+			if d.save(dir) != nil {
+				return "", false
+			}
+			return briefAsk, true
 		}
 		// Said where it stands this turn, or already sent back for it once
 		// (as Claude Code reports, or as recorded here): let it stop.
@@ -269,6 +296,7 @@ func statusHook(event, dir string, in io.Reader, now time.Time) (msg string, sen
 		return "Before you stop, say where this stands, so the user's list is right. Run one of:\n" +
 			strings.Join(list, "\n") + "\n" +
 			`as: ws status <state> "<one line: what and why>" [--do post|merge|ci|push|decide|read] [--next "<the user's exact next step>"] [--on ci|author|reviewer|other] [--pr owner/repo#n]` + "\n" +
+			"With blocked or review, --do says which step that leaves the user; with --do post or push, also " + briefHow + "\n" +
 			"Then stop, without repeating your answer.", true
 	}
 	return "", false

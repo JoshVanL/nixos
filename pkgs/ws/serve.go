@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -77,7 +80,7 @@ func ansiHTML(line string) template.HTML {
 // phoneViews are the views the page offers, as screen.view and its title,
 // in the order of the tab bar: where the work is first. The control Claude
 // has its tab after Projects, and the dev window the last (server.data).
-var phoneViews = [][2]string{{"inbox", "Inbox"}, {"projects", "Projects"}, {"progress", "Progress"}, {"reminders", "Reminders"}, {"recents", "Recents"}, {"tree", "Grouped"}, {"", "Urgency"}, {"accounts", "Accounts"}}
+var phoneViews = [][2]string{{"inbox", "Inbox"}, {"projects", "Projects"}, {"working", "Working"}, {"intake", "Intake"}, {"progress", "Progress"}, {"reminders", "Reminders"}, {"recents", "Recents"}, {"tree", "Grouped"}, {"", "Urgency"}, {"accounts", "Accounts"}}
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.
@@ -171,6 +174,7 @@ type phoneRow struct {
 	Name, Key, Link, Last string
 	Screen                template.HTML
 	LastHTML              template.HTML
+	Brief                 template.HTML // what its session says it staged (brief.go)
 	Segs                  []phonePill
 	Fields                []phoneField
 	Actions               []phoneAction
@@ -214,6 +218,7 @@ type phoneData struct {
 	Lines              []phoneLine
 	Row                *phoneRow
 	Project            *phoneProject
+	Intake             *phoneIntake // the intake list, in place of rows
 }
 
 func (s *server) data(title, view string) phoneData {
@@ -247,6 +252,10 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 		view = "inbox"
 	}
 	now := time.Now()
+	if view == "intake" {
+		s.intake(rw, req, now)
+		return
+	}
 	rs, views, warn := s.rows(now)
 	// As wide as a phone held upright shows in the list's type.
 	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now), root: s.w.root, phone: true}
@@ -282,6 +291,8 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	case "recents":
 		st, _ := loadState(s.w.statePath)
 		rs, sc.recent = recentRows(rs, st.Opened)
+	case "working":
+		rs = workingOf(rs)
 	case "reminders":
 		rs = reminderRows(rs)
 	case "accounts":
@@ -428,6 +439,17 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	add("Waiting", ago(now.Sub(r.since())))
 	add("Why", why(r, kidsOf(rs, r)))
 	add("Its next step for you", r.NextStep)
+	// What it staged, as its session rated and described it.
+	staged := stepOf(r, kidsOf(rs, r), s.w.root)
+	if risk, _ := stagedBy(r, kidsOf(rs, r), staged); risk != "" {
+		add("Risk", risk+" (as its session rated it)")
+	}
+	if v := verdictFor(s.w.root, r, kidsOf(rs, r)); v != "" {
+		add("Verifier", v)
+	}
+	if b := briefOf(s.w.root, r, kidsOf(rs, r), staged); b != "" {
+		p.Brief = mdLite(b)
+	}
 	add("Title", r.Title)
 	// The project its work is part of, as a way to that project's page.
 	project := projectFor(r, kidsOf(rs, r))
@@ -480,7 +502,8 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 		p.Step, p.StepNote, p.AtDesk = step, phoneStep(step, target(r)), deskOnly(step)
 	}
 	if r.Sandbox != "" {
-		if out, err := s.run("peek", r.Sandbox); err == nil {
+		// With what scrolled off above it: the box scrolls.
+		if out, err := s.run("peek", "--back", strconv.Itoa(phoneBack), r.Sandbox); err == nil {
 			p.Screen = linked(strings.TrimRight(out, "\n "))
 		}
 		switch r.State {
@@ -506,7 +529,9 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	}
 	d.Bad = strings.HasPrefix(d.Note, "Did not work")
 	d.Row = p
-	_ = phonePage.Execute(rw, d)
+	// A session's page carries its screen with what scrolled off, and is
+	// fetched anew every few seconds: packed, it is a tenth of the size.
+	writePacked(rw, req, func(out io.Writer) { _ = phonePage.Execute(out, d) })
 }
 
 // do carries out one action on a row and goes back to its page.
@@ -517,6 +542,10 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 	}
 	if !s.known(req.FormValue("token")) {
 		http.Error(rw, "not from the ws page", http.StatusForbidden)
+		return
+	}
+	if a := req.FormValue("a"); strings.HasPrefix(a, "intake-") {
+		s.intakeDo(rw, req, strings.TrimPrefix(a, "intake-"))
 		return
 	}
 	rs, _, _ := s.rows(time.Now())
@@ -783,4 +812,103 @@ func serve(w world, home, addr string) error {
 	}
 	fmt.Fprintf(os.Stderr, "ws serve: listening on http://%s\n", addr)
 	return srv.ListenAndServe()
+}
+
+// phoneIntake is the intake list as the phone shows it: a box to add to
+// it, and each item with what can be done with it.
+type phoneIntake struct {
+	Items []phoneIntakeItem
+}
+
+type phoneIntakeItem struct {
+	N                    int
+	Name, Age, From, URL string
+	Text                 string
+}
+
+// intake is the phone's Intake tab.
+func (s *server) intake(rw http.ResponseWriter, req *http.Request, now time.Time) {
+	d := s.data("ws", "intake")
+	d.Note = req.URL.Query().Get("note")
+	d.Bad = req.URL.Query().Has("bad")
+	d.Intake = &phoneIntake{}
+	l, err := loadIntake(s.w.statePath)
+	if err != nil {
+		d.Note, d.Bad = err.Error(), true
+	}
+	slices.SortStableFunc(l.Items, func(a, b intakeItem) int { return int(a.At - b.At) })
+	for _, it := range l.Items {
+		pi := phoneIntakeItem{N: it.N, Name: intakeName(it.N), Age: ago(now.Sub(time.UnixMilli(it.At))), From: it.From, Text: it.Text}
+		// Only a web address becomes a link.
+		if strings.HasPrefix(it.URL, "https://") {
+			pi.URL = it.URL
+		}
+		d.Intake.Items = append(d.Intake.Items, pi)
+	}
+	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	_ = phonePage.Execute(rw, d)
+}
+
+// intakeDo adds to the intake list, takes an item off it, or hands one to
+// the control Claude, from the phone.
+func (s *server) intakeDo(rw http.ResponseWriter, req *http.Request, what string) {
+	var out, note string
+	var err error
+	n := strings.TrimSpace(req.FormValue("k"))
+	if _, nerr := intakeNumber(n); what != "add" && nerr != nil {
+		http.Error(rw, "That item is no longer on the list.", http.StatusNotFound)
+		return
+	}
+	switch what {
+	case "add":
+		text := tidyIntake(req.FormValue("text"))
+		if text == "" {
+			http.Error(rw, "Nothing to add.", http.StatusBadRequest)
+			return
+		}
+		out, err = s.run("intake", "add", "--from", "phone", "--", text)
+		note = "Added to the intake."
+	case "done":
+		out, err = s.run("intake", "done", "--", n)
+		note = "Off the list."
+	case "give":
+		out, err = s.run("intake", "give", "--", n)
+		note = "Handed to the control Claude."
+	default:
+		http.Error(rw, "Not something the intake does.", http.StatusBadRequest)
+		return
+	}
+	bad := err != nil
+	if bad {
+		note = "Did not work: " + lastLine(out)
+	}
+	if req.Header.Get("X-WS") != "" {
+		res := map[string]any{"note": note, "bad": bad}
+		if !bad {
+			res["reload"] = 1
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(res)
+		return
+	}
+	back := "/?v=intake&note=" + url.QueryEscape(note)
+	if bad {
+		back += "&bad"
+	}
+	http.Redirect(rw, req, back, http.StatusSeeOther)
+}
+
+// writePacked writes a page gzipped to a browser that takes it so.
+func writePacked(rw http.ResponseWriter, req *http.Request, write func(io.Writer)) {
+	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+	rw.Header().Add("Vary", "Accept-Encoding")
+	if !strings.Contains(req.Header.Get("Accept-Encoding"), "gzip") {
+		write(rw)
+		return
+	}
+	rw.Header().Set("Content-Encoding", "gzip")
+	z := gzip.NewWriter(rw)
+	write(z)
+	_ = z.Close()
 }

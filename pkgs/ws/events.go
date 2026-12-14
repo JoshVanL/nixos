@@ -236,6 +236,14 @@ type prWatch struct {
 	Log     map[string][]prEvent `json:"log,omitempty"`     // by workspace: the latest, oldest first
 	// By task: when it last said where it stands, as its manager was told.
 	TaskSaid map[string]int64 `json:"task_said,omitempty"`
+	// The bases projects name ("(on ...)" in PROJECT.md), in lower case:
+	// when each was seen merged, and when GitHub was last asked about one
+	// that is in none of the searches (deps.go).
+	Merged map[string]int64 `json:"merged_bases,omitempty"`
+	Asked  map[string]int64 `json:"asked_bases,omitempty"`
+	// By workspace: the time of the newest finding taken from it
+	// (found.go).
+	Found map[string]int64 `json:"found,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -462,6 +470,26 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		if prw.Pulses != nil {
 			evs = diffPulses(prw.Pulses, stillOpen(fresh), gh, gh.Fetched)
 		}
+		// A pull request that was on one that has merged is told so at
+		// once (deps.go). Once per read of GitHub: a base in none of its
+		// searches is asked about by itself.
+		if merged := prw.noteBases(loadProjects(w.root), gh, now, bases.ask); len(merged) > 0 {
+			// As GitHub spells each pull request, whatever PROJECT.md
+			// wrote: that is how its owner is found.
+			spelt := map[string]string{}
+			for pr := range fresh {
+				spelt[strings.ToLower(pr)] = pr
+			}
+			for _, e := range baseMerged(merged, loadProjects(w.root), func(pr string) string { u, _ := prURL(pr); return u }, gh.Fetched) {
+				if pr, ok := spelt[strings.ToLower(e.PR)]; ok {
+					e.PR = pr
+					if u := fresh[pr].URL; u != "" {
+						e.URL = u
+					}
+				}
+				evs = append(evs, e)
+			}
+		}
 		if len(evs) > 0 {
 			said := map[string]string{}
 			for _, h := range hs {
@@ -509,6 +537,48 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	}
 	if !maps.Equal(before, prw.TaskSaid) {
 		_ = prw.save(w.root)
+	}
+
+	// What sessions found outside their tasks: kept, and a task's told to
+	// its manager the same way (found.go).
+	if prw.Found == nil {
+		prw.Found = map[string]int64{}
+	}
+	found, fevs := gatherFound(w.root, loadProjects(w.root), st, prw.Found, now, func(project string) string {
+		switch {
+		case st.NoWake[project]:
+			return reachNever
+		case !slices.ContainsFunc(hs, func(h holder) bool { return h.Name == project || filepath.Base(h.Dir) == project }):
+			return reachLater
+		}
+		return reachNow
+	})
+	if len(found) > 0 {
+		if err := saveFound(foundPath(w.statePath), found); err != nil {
+			log = append(log, "found: "+err.Error())
+		}
+		for ws, evs := range fevs {
+			prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
+			for _, e := range evs {
+				log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
+			}
+		}
+		_ = prw.save(w.root)
+	}
+	// What comes in by itself goes on the intake list: the issues assigned
+	// to the user, and what a session of no project found (intake.go).
+	if iss, _ := issues.take(now); len(iss) > 0 || len(found) > 0 {
+		added := 0
+		if err := intakeLocked(w.statePath, func(l *intakeList) (bool, error) {
+			before := len(l.Items)
+			changed := l.takeIn(iss, found, now)
+			added = len(l.Items) - before
+			return changed, nil
+		}); err != nil {
+			log = append(log, "intake: "+err.Error())
+		} else if added > 0 {
+			log = append(log, fmt.Sprintf("intake: %s came in", plural(added, "item")))
+		}
 	}
 
 	if wt.waking {

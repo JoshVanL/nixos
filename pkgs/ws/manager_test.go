@@ -593,3 +593,52 @@ func TestListOptionsOnlyRead(t *testing.T) {
 		}
 	}
 }
+
+// w lays the Working list over any view: only the rows in a turn, the one
+// that has worked longest first, whatever "sessions only" hides; w or esc
+// goes back to the view it came from.
+func TestWorkingList(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "asks", State: "idle", Level: act, Since: now},
+		{Kind: "session", Workspace: "new", State: "busy", Level: working, Since: now.Add(-time.Minute)},
+		{Kind: "session", Workspace: "long", State: "busy", Level: working, Since: now.Add(-time.Hour), TaskOf: "fairness"},
+		{Kind: "session", Workspace: "rests", State: "-", Level: quiet, Since: now},
+	}
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "inbox", rs: rs, sessions: true}
+	m.render()
+	next, _ := m.key("w")
+	m = next.(ui)
+	page := strings.Join(m.lines, "\n")
+	if m.view != "working" || !strings.Contains(page, "2 working") || strings.Contains(page, "asks") || strings.Contains(page, "rests") {
+		t.Fatalf("after w (view %q):\n%s", m.view, page)
+	}
+	if long, short := strings.Index(page, "long"), strings.Index(page, "new"); long < 0 || short < long || !strings.Contains(page, "fairness") {
+		t.Fatalf("not longest first, or no project:\n%s", page)
+	}
+	if !strings.Contains(m.View(), "w Working 2") {
+		t.Errorf("the tab bar does not count them:\n%s", m.View())
+	}
+	for _, k := range []string{"w", "esc"} {
+		back, _ := m.key(k)
+		if got := back.(ui); got.view != "inbox" {
+			t.Errorf("%s left the view at %q", k, got.view)
+		}
+	}
+	t.Log("\n" + page)
+}
+
+// A project's session that is in a turn is on the Working list although
+// its row was raised for a pull request that needs the user.
+func TestWorkingListRaised(t *testing.T) {
+	now := time.Now()
+	rs := []row{{Kind: "session", Workspace: "proj", State: "busy", Level: yours, Raised: true, RaisedSince: now.Add(-48 * time.Hour), Since: now.Add(-5 * time.Minute), Project: "proj", Lead: true}}
+	got := workingOf(rs)
+	if len(got) != 1 {
+		t.Fatalf("a busy manager is not listed: %+v", got)
+	}
+	lines, _ := screen{now: now, width: 100, view: "working"}.layoutRows(got, nil)
+	if page := strings.Join(lines, "\n"); !strings.Contains(page, "5m") || strings.Contains(page, "2d") {
+		t.Fatalf("its age is not its session's:\n%s", page)
+	}
+}

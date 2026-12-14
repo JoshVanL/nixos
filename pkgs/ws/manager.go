@@ -128,6 +128,11 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 		if first != "" {
 			target = doorTarget(args)
 		}
+		// By its record or by its name: a name ws verify would give is
+		// not the manager's to make a workspace of.
+		verifier := func(ws string) bool {
+			return st.Verifies[ws].Task != "" || strings.HasSuffix(ws, verifySuffix)
+		}
 		task := func() (bool, string) {
 			switch {
 			case target == "":
@@ -151,7 +156,19 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 				return no("a manager sees its own project: ws project " + name)
 			}
 			return true, ""
-		case "log", "peek", "next", "send":
+		case "next", "send":
+			// A verifier is spoken to by ws verify alone: what it is
+			// told must not be its manager's to choose.
+			if verifier(target) {
+				return no(target + " is a verifier: ws verify <task> asks it, and ws log shows what it found")
+			}
+			return task()
+		case "found":
+			if !listOnly(args[1:], []string{"--json"}) {
+				return no(foundOnlyLists)
+			}
+			return true, ""
+		case "log", "peek", "verify":
 			return task()
 		case "view", "diff", "review", "prep":
 			pr, isPR := prKey(target)
@@ -161,6 +178,8 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 			return true, ""
 		case "start":
 			switch {
+			case verifier(target):
+				return no(target + " is a verifier's name: ws verify <task> starts one")
 			case target == "" || target != filepath.Base(target) || strings.HasPrefix(target, "."):
 				return no("ws start needs a plain workspace name for the task")
 			case hostHolder(target) || ps[target].Name != "":
@@ -325,6 +344,12 @@ func controlDoorAllows(w world) func([]string) (bool, string) {
 			return false, "ws " + args[0] + " needs the name right after it, before any option: ws " + args[0] + " <name> ..."
 		}
 		ps := readProjects(w.root)
+		// A verifier is spoken to by ws verify alone, whoever asks: what
+		// it is told must not be chosen by a session that reads what
+		// other sessions write.
+		if vst, _ := loadState(w.statePath); slices.Contains([]string{"send", "next", "start"}, args[0]) && (vst.Verifies[target].Task != "" || strings.HasSuffix(target, verifySuffix)) {
+			return false, target + " is a verifier: ws verify <task> asks it, and ws log shows what it found"
+		}
 		st, _ := loadState(w.statePath)
 		manager := managerOf(w.root, target, ps, st)
 		if pr, isPR := prKey(target); isPR && manager == "" {

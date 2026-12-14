@@ -34,6 +34,8 @@ When `CDGO_WORKSPACE` is set, Josh's list of sessions (`ws`) shows what you say 
 - `ws status waiting "<on what>" --on ci|author|reviewer|other [--pr owner/repo#n]`: you wait on someone or something else and he has nothing to do. With `--pr`, `ws` tells him when CI finishes, the author pushes or a reviewer answers.
 - `ws status done "<what was finished>"`: the task is complete and nothing is left.
 
+In a long piece of work, say where you are about every half hour with `ws status working "<what you are on now>"`. A turn that runs for 45 minutes without a word is shown to Josh as stalled.
+
 Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: a few plain words, the question, the blocker or the thing to read, with no preamble and without repeating the pull request or workspace it is about.
 
 With `blocked` and `review`, also say which step that leaves him, with `--do`. His list shows the step and carries it out for him, so a turn that ends without it is sent back once:
@@ -46,6 +48,22 @@ With `blocked` and `review`, also say which step that leaves him, with `--do`. H
 - `--do read`: there is something for him to read first; name the file in `--next`.
 
 When more than one applies, give the one he should do first, and the rest in `--next`.
+
+With `--do post` and `--do push`, also give a brief and a risk tier, so Josh knows what it is before he opens it. A turn that ends without them is sent back once.
+
+- `--brief <file>`: a short Markdown file at the top of `$CDGO_WORKSPACE` (`brief-<pull request or topic>.md`) with four headings, a few lines each: `## What changed`, `## Why`, `## How it was checked` (what you ran and what it showed, and what you did not check), `## Look at first` (the one or two places most worth his eyes). For a review you staged: the verdict, the main findings, and how sure you are of each.
+- `--risk low|normal|high`: `low` is docs, comments, tests only or a mechanical change; `normal` is an ordinary change to code, or a review with findings; `high` is an API or data format, security, concurrency, something hard to undo, or more than one repository. When unsure between two, give the higher.
+- Rate it honestly: the tier decides how closely he reads, not whether it goes out. Never rate something lower to get it through.
+
+# Workspaces: what you notice outside your task
+
+When `CDGO_WORKSPACE` is set and you notice something that is not your task (a bug next to the code you are in, a flaky test, a doc that is wrong, a follow-up worth doing), file it in one line and go on with your task:
+
+- `ws found "<what, where, and how you know>"`, with `--pr owner/repo#n` when it is about a pull request. For example: `ws found "the retry test in pkg/x is flaky: it failed 2 of 10 runs"`.
+- Do not fix it in your change, and do not stop for it: it goes to your project's manager, or to Josh's list, to be given out.
+- When it does block your task, that is not a finding: say so with `ws status`.
+
+As a project's manager you are told of each finding of your tasks once. Put it in `PROJECT.md` under `## Backlog` as a list item (`- [ ] <what> (found by <task>)`), tick it when it is given to a task or settled, and raise with Josh the ones that change the plan.
 
 # Workspaces: changes on your pull requests
 
@@ -73,6 +91,7 @@ When `$CDGO_WORKSPACE/PROJECT.md` exists, the workspace is a project landing in 
 
 - Line 1: `# <the goal>`. Leave it unless Josh changes the goal.
 - Under `## Waves`, one checkbox line per wave, in order: `- [ ] 2. SDK support: dapr/go-sdk#701, dapr/go-sdk#702`.
+- When a pull request must land after another (it is stacked on it, or touches what it moves), say so in brackets beside it: `dapr/go-sdk#702 (on #701)`, or `(on #701, dapr/dapr#9130)` for more than one. `ws` then shows what can be merged now and what waits on what, and tells the dependent pull request's session when its base has merged, so that it merges the base branch in at once.
 - When you open a pull request, add it (`owner/repo#number`) to its wave's line. Tick a wave (`- [x]`) once all its pull requests have merged. Add, split or reorder waves when the plan changes.
 - The rest of the file is free-form notes: decisions, links, what each wave covers. The single next step is what you say with `ws status`.
 
@@ -84,6 +103,7 @@ When `$CDGO_WORKSPACE/PROJECT.md` exists and `WS_DOOR` is set, you are the proje
 - Give work out: `ws prep <pr>` or `ws review <pr>` for a pull request a wave names, `ws start <name> -p '<the task, in full>'` for anything else, `ws send <task> '...'` to a task that is running. A task knows only what you tell it and what is in its workspace: say what to do, what is already decided, and what to leave alone.
 - One task per pull request or question, never two on the same clone. Before starting one, check `ws --json` for a task that already has it.
 - Do not do a task's work yourself, and do not wait on or poll one: `ws` tells you when a task asks something, is blocked, has something to read or is done. Then read it, give it its next step if you know it, and keep `PROJECT.md` current.
+- Have a task's work checked before it reaches Josh. When a task stages a post or push it rated `normal` or `high`, run `ws verify <task> '<what you asked it to do>'`: a fresh session that sees the task's workspace read-only checks the result against what was asked, runs what proves it, and says `passes: ...` or `fails: ...`, which `ws` tells you. On `fails`, send the task what was found (`ws send <task> ...`, the detail is in `VERDICT.md` in `<task>-verify`) and verify again when it has staged the fix. Do not verify `low`, and do not argue with a verdict yourself: Josh sees it beside the brief.
 - What only Josh can do stays with the task that has it: it says so with `ws status`, and his list shows it in its own row. Do not repeat its step as your own. Your `ws status` says where the project as a whole stands and what is next for it.
 - A `ws` command that answers "not available to a project's manager", or that a workspace is not your task, is refused on the host: tell Josh the command instead. You reach only your own tasks, and nothing that stops a session, posts or pushes.
 - With a `PROJECT.md` but no `WS_DOOR`, you are not its manager yet: Josh makes a project's session one, on the host. Ask for that one step and nothing else: `ws status blocked "not this project's manager yet" --do decide --next "ws project manage <this workspace>"`. `ws` then restarts you with your conversation carried on, and the workspaces of the pull requests your waves name are your tasks already. Do not hand him the tasks' work as host commands.

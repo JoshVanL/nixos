@@ -54,6 +54,9 @@ func wrap(text string, width int) []string {
 
 var drafts memo[int]
 
+// briefs remembers each row's brief for a few seconds, for the same reason.
+var briefs memo[string]
+
 // previewKeys are the keys that do something for a row.
 func previewKeys(r row) string {
 	switch {
@@ -241,6 +244,38 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 					add(clip(l, width))
 				}
 			}
+		}
+	}
+
+	// What it staged, as its session rated and described it: read before
+	// the item is opened.
+	if risk, from := stagedBy(r, kids, stepOf(r, kids, root)); risk != "" || from.Brief != "" {
+		text := briefs.get(root+" "+from.Workspace+" "+from.Brief, 10*time.Second, func() string { return briefOf(root, r, kids, from.Do) })
+		title := s.paint(bold, "Brief")
+		if risk != "" {
+			title += "  " + s.paint(riskColour(risk), risk+" risk")
+		}
+		add("", title)
+		if text == "" {
+			add(s.paint(dim, "  (its session gave no brief)"))
+		}
+		if text != "" {
+			for _, l := range wrap(text, width-2) {
+				add("  " + l)
+			}
+		}
+	}
+
+	// What a second session, which saw only the result, made of it.
+	if v := verdictFor(root, r, kids); v != "" {
+		add("")
+		for i, l := range wrap("Verifier: "+v, width) {
+			if i == 0 {
+				l = s.paint(bold, "Verifier:") + s.paint(verdictColour(v), strings.TrimPrefix(l, "Verifier:"))
+			} else {
+				l = s.paint(verdictColour(v), l)
+			}
+			add(l)
 		}
 	}
 

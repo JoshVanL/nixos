@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -343,13 +344,15 @@ func doCommand(step string, r row, kids []row) []string {
 	return []string{"open", name}
 }
 
-// restateRows are the sessions to ask for their step: running in a
-// sandbox, blocked or with something to review, and not having said which
-// step that leaves the user. With names, only those among them.
+// restateRows are the sessions to ask to say their status again: running
+// in a sandbox, blocked or with something to review, and either not
+// having said which step that leaves the user, or having staged a post or
+// a push without the brief and the risk tier that go with it (noBrief).
+// With names, only those among them.
 func restateRows(rs []row, names []string) []row {
 	var out []row
 	for _, r := range rs {
-		if r.Kind == "github" || r.Sandbox == "" || hostHolder(r.Sandbox) || r.Do != "" {
+		if r.Kind == "github" || r.Sandbox == "" || hostHolder(r.Sandbox) || (r.Do != "" && !noBrief(r)) {
 			continue
 		}
 		if r.Declared != "blocked" && r.Declared != "review" {
@@ -518,8 +521,11 @@ func projectFor(r row, kids []row) string {
 
 // inboxSegs is what an Inbox line says after the name: the project the
 // work is part of, then where it stands.
-func inboxSegs(r row, kids []row) []seg {
+func inboxSegs(r row, kids []row, step string) []seg {
 	segs := []seg{{gist(r, kids), ""}}
+	if risk, _ := stagedBy(r, kids, step); risk != "" {
+		segs = append([]seg{{risk + " risk", riskColour(risk)}}, segs...)
+	}
 	if p := projectFor(r, kids); p != "" {
 		segs = append([]seg{{p, magenta}}, segs...)
 	}
@@ -554,12 +560,18 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		acts[i] = stepOf(r, kidsOf(rs, r), s.root)
 		actW = max(actW, len(acts[i]))
 		nameW = max(nameW, len([]rune(r.Name())))
-		tagW = max(tagW, len([]rune(plainTag(inboxSegs(r, kidsOf(rs, r))))))
+		tagW = max(tagW, len([]rune(plainTag(inboxSegs(r, kidsOf(rs, r), acts[i])))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
 	}
 	// By step, then the one that has waited longest.
 	slices.SortStableFunc(top, func(a, b int) int {
 		if d := actionRank(acts[a]) - actionRank(acts[b]); d != 0 {
+			return d
+		}
+		// Within a step, what is quickest to clear first.
+		ra, _ := stagedBy(rs[a], kidsOf(rs, rs[a]), acts[a])
+		rb, _ := stagedBy(rs[b], kidsOf(rs, rs[b]), acts[b])
+		if d := riskRank(ra) - riskRank(rb); d != 0 {
 			return d
 		}
 		return rs[a].since().Compare(rs[b].since())
@@ -591,7 +603,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 			}
 		}
 		label := fmt.Sprintf("%-*s  %s", actW, acts[i], rs[i].Name())
-		put(i, s.rowLine(i, rs[i], label, inboxSegs(rs[i], kidsOf(rs, rs[i])), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
+		put(i, s.rowLine(i, rs[i], label, inboxSegs(rs[i], kidsOf(rs, rs[i]), acts[i]), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
 	}
 	if rest := c[working] + c[quiet]; rest > 0 {
 		put(-1, "")
@@ -1073,6 +1085,35 @@ func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf [
 		head = short(head, s.width)
 	}
 	put(-1, s.paint(bold, head))
+	// What can be merged now, and what waits on what: the order to land in.
+	for _, v := range s.views {
+		if v.Name != s.project {
+			continue
+		}
+		if v.Backlog > 0 {
+			put(-1, s.paint(dim, fmt.Sprintf("Backlog: %s found and not given out yet", plural(v.Backlog, "thing"))))
+		}
+		if len(v.Landing.Ready) > 0 {
+			l := "Ready to merge now: " + strings.Join(v.Landing.Ready, ", ")
+			if s.width > 0 {
+				l = short(l, s.width)
+			}
+			put(-1, s.paint(green, l))
+		}
+		for _, pr := range slices.Sorted(maps.Keys(v.Landing.WaitsOn)) {
+			l := pr + " " + v.Landing.landText(pr)
+			if s.width > 0 {
+				l = short(l, s.width)
+			}
+			put(-1, s.paint(dim, l))
+		}
+	}
+	if l := s.projectFlow(s.project); l != "" {
+		if s.width > 0 {
+			l = short(l, s.width)
+		}
+		put(-1, s.paint(dim, l))
+	}
 	nameW, tagW, ageW := 0, 0, 0
 	tags := make([][]seg, len(rs))
 	for i, r := range rs {
@@ -1101,7 +1142,7 @@ func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf [
 	}
 	put(-1, "")
 	if !s.phone {
-		put(-1, s.paint(dim, "enter opens a row · esc back to the projects"))
+		put(-1, s.paint(dim, "enter opens a row · A all that is staged · esc back to the projects"))
 	}
 	for _, f := range footer {
 		if s.width > 0 {
@@ -1110,4 +1151,91 @@ func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf [
 		put(-1, s.paint(dim, f))
 	}
 	return lines, rowOf
+}
+
+// inTurn reports whether a row's session is working right now. By the
+// session's own state, not the row's level: a project's row is raised to
+// its most pressing pull request's level while its session works on.
+func inTurn(r row) bool {
+	if r.Kind == "github" || r.Kind == "reminder" || r.Kind == "account" {
+		return r.Level == working
+	}
+	return r.State == "busy" || r.Eff == "working" || (r.Level == working && !r.Raised)
+}
+
+// workingOf are the rows a session is working on right now, the one that
+// has worked longest first: that is the one to look in on.
+func workingOf(rs []row) []row {
+	var out []row
+	for _, r := range rs {
+		if inTurn(r) {
+			out = append(out, r)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b row) int { return a.Since.Compare(b.Since) })
+	return out
+}
+
+// workingRows lists what is being worked on now: one line each, with the
+// project it is part of, what its session says it is doing, and for how
+// long. rs are workingOf's.
+func (s screen) workingRows(rs []row, footer []string) (lines []string, rowOf []int) {
+	put := func(i int, text string) {
+		lines, rowOf = append(lines, text), append(rowOf, i)
+	}
+	put(-1, s.paint(bold, fmt.Sprintf("%d working", len(rs))))
+	if s.account != "" {
+		put(-1, s.account)
+	}
+	put(-1, "")
+	if len(rs) == 0 {
+		put(-1, s.paint(dim, "No session is working right now."))
+	}
+	tags := make([][]seg, len(rs))
+	nameW, tagW, ageW := 0, 0, 0
+	for i, r := range rs {
+		kids := kidsOf(rs, r)
+		tags[i] = tag(r, kids)
+		if p := projectFor(r, kids); p != "" {
+			tags[i] = append([]seg{{p, magenta}}, tags[i]...)
+		}
+		nameW = max(nameW, len([]rune(r.Name())))
+		tagW = max(tagW, len([]rune(plainTag(tags[i]))))
+		ageW = max(ageW, len(ago(s.now.Sub(r.Since))))
+	}
+	if room := s.width - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
+		tagW = min(tagW, max(18, room-nameW))
+		nameW = min(nameW, max(12, room-tagW))
+	}
+	for i, r := range rs {
+		// The age is its session's: how long it has worked, whatever its
+		// row was raised for.
+		r.Raised = false
+		put(i, s.rowLine(i, r, r.Name(), tags[i], "", nameW, tagW, ageW))
+	}
+	if len(footer) > 0 {
+		put(-1, "")
+	}
+	for _, f := range footer {
+		if s.width > 0 {
+			f = short(f, s.width)
+		}
+		put(-1, s.paint(dim, f))
+	}
+	return lines, rowOf
+}
+
+// noBrief reports whether a row has a post or a push staged for the user
+// without the brief or the risk tier. Not when its pull request is over:
+// what was staged for it has nothing left to say.
+func noBrief(r row) bool {
+	return (r.Do == "post" || r.Do == "push") && (r.Risk == "" || r.Brief == "") && r.PRState == ""
+}
+
+// restateAsk is what ws restate types into a row's session, in one line.
+func restateAsk(r row) string {
+	if noBrief(r) {
+		return "[ws] What you staged for the user has no brief or risk tier. Write a short Markdown file at the top of your workspace (brief-<pull request or topic>.md) with four headings, a few lines each: `## What changed`, `## Why`, `## How it was checked` (what you ran and what it showed, and what you did not check), `## Look at first`. Then run your last `ws status` once more, exactly as it was (the same state, line, `--do`, `--push` and `--pr`), with `--brief <that file>` and `--risk low|normal|high` added (`ws status --help` says which tier is which; when unsure, the higher). If what you staged has gone out already or its pull request is over, say the status that is true now instead. Do nothing else: no other work, and do not commit, push or post."
+	}
+	return "[ws] Say your status again, with the step it leaves the user: run your last `ws status` once more with `--do` added (post, push, merge, ci, decide or read; `ws status --help` explains each). For work to commit and push, name it with `--push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`, writing the commit message to a file at the top of the workspace first. With `--do post` or `--do push`, also give `--brief <file>` and `--risk low|normal|high`. Keep the line to a few words. Do nothing else: no other work, and do not commit or push."
 }

@@ -36,6 +36,7 @@ type config struct {
 		ExtraRoBinds []string `json:"extraRoBinds"`
 		bus          string   // the filtered system bus to show it (control.go devBus)
 	} `json:"dev"`
+	Stall    stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
 	} `json:"progress"`
@@ -309,6 +310,12 @@ func sandbox(cfg config, home, dir string) error {
 	}
 	fmt.Fprintf(os.Stderr, ">> Entering sandbox for: %s\n", dir)
 	args := append([]string{"bwrap"}, sandboxArgs(cfg, home, username, os.Getuid(), dir, podman)...)
+	// A verifier also sees the workspace it verifies, read-only (verify.go).
+	if vst, err := loadState(filepath.Join(home, "sandbox", ".ws", "state.json")); err == nil {
+		if mount := verifyMount(vst, readProjects(filepath.Dir(dir)), dir); mount != nil {
+			args = slices.Insert(args, slices.Index(args, "--chdir"), mount...)
+		}
+	}
 	// A project's session is its manager, with a door to ws for its tasks
 	// (manager.go). The door must outlive the sandbox's start, so this
 	// process stays and bwrap is its child.

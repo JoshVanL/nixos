@@ -47,7 +47,9 @@ func main() {
 	// (door.go), but for what a session writes about itself.
 	if sock := os.Getenv("WS_DOOR"); sock != "" {
 		args := os.Args[1:]
-		if len(args) == 0 || !slices.Contains([]string{"status", "note", "completion", "__complete", "__completeNoDesc"}, args[0]) {
+		// Filing what it found is such a thing; listing what all found is not.
+		filing := len(args) > 1 && args[0] == "found" && slices.ContainsFunc(args[1:], func(a string) bool { return !strings.HasPrefix(a, "-") })
+		if len(args) == 0 || (!filing && !slices.Contains([]string{"status", "note", "completion", "__complete", "__completeNoDesc"}, args[0])) {
 			os.Exit(throughDoor(sock, args, os.Stdout, os.Stderr))
 		}
 	}
@@ -65,14 +67,14 @@ once.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(c *cobra.Command, _ []string) error {
-			// note and status only write files of this workspace (its
-			// HANDOVER.md, where its session stands), which the sandbox
-			// shares. Completion must not fail noisily either.
-			if os.Getenv("CDGO_SANDBOX") == "" || c.Name() == "note" || c.Name() == "status" ||
-				strings.HasPrefix(c.Name(), "__complete") || c.Name() == "completion" || c.Name() == "help" {
+			// note, status and filing a finding only write files of this
+			// workspace (its HANDOVER.md, where its session stands, what
+			// it found), which the sandbox shares. Completion must not
+			// fail noisily either.
+			if os.Getenv("CDGO_SANDBOX") == "" || inSandbox(c.Name(), c.Flags().NArg()) {
 				return nil
 			}
-			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws status` and `ws note`)")
+			return fmt.Errorf("ws works only on the host, not inside a cdgo sandbox (except `ws status`, `ws note` and `ws found \"...\"`)")
 		},
 		RunE: func(c *cobra.Command, _ []string) error {
 			now := time.Now()
@@ -172,6 +174,10 @@ once.`,
 			if s.view == "recents" {
 				st, _ := loadState(statePath)
 				rs, s.recent = recentRows(rs, st.Opened)
+			}
+			if s.view == "intake" {
+				l, _ := loadIntake(statePath)
+				rs = intakeRows(l)
 			}
 			if s.view == "reminders" {
 				rs = reminderRows(rs)
@@ -423,6 +429,266 @@ passed to claude as they are:
 		},
 	}
 	startCmd.Flags().StringP("prompt", "p", "", "start Claude in the sandbox on this prompt")
+
+	foundCmd := &cobra.Command{
+		Use:   `found ["<what you noticed>"]`,
+		Short: "File something a session noticed outside its task, or list what was filed",
+		Long: `A session at work notices things that are not its task: a bug next door, a
+flaky test, a doc that is wrong. It files each in a line, and goes on with
+its task without fixing it:
+
+  ws found "the retry test in pkg/x is flaky: it failed 2 of 10 runs"
+  ws found "the README still says v1" --pr dapr/dapr#9130
+
+The watcher gathers them. A task's finding is told to its project's manager
+once, who puts it in PROJECT.md under "## Backlog" or gives it to a task.
+Every finding is kept for 90 days.
+
+With nothing after it, this lists them, newest first (--json for all of
+it). A project's manager sees its own project's.`,
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, args []string) error {
+			pr, _ := c.Flags().GetString("pr")
+			if len(args) == 1 {
+				dir := os.Getenv("CDGO_WORKSPACE")
+				if dir == "" {
+					return fmt.Errorf("ws found \"...\" is for a session inside a ws sandbox (CDGO_WORKSPACE is not set); ws found alone lists what was filed")
+				}
+				if err := addFinding(dir, args[0], pr, time.Now()); err != nil {
+					return err
+				}
+				fmt.Println("filed. Go on with your task: do not fix it here.")
+				return nil
+			}
+			found := loadFound(foundPath(statePath), time.Time{})
+			// Through a project's door: that project's alone.
+			if p := os.Getenv(fromProjectEnv); p != "" {
+				found = slices.DeleteFunc(found, func(fd finding) bool { return fd.Project != p })
+			}
+			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				if found == nil {
+					found = []finding{}
+				}
+				return enc.Encode(found)
+			}
+			printFound(os.Stdout, found, time.Now())
+			return nil
+		},
+	}
+	foundCmd.Flags().String("pr", "", "the pull request it is about (owner/repo#number or its URL)")
+	foundCmd.Flags().Bool("json", false, "print the findings as JSON")
+
+	intakeCmd := &cobra.Command{
+		Use:   `intake [add "<what>" | done <n>... | give <n>]`,
+		Short: "What came in and is not dealt with yet: list it, add to it, hand an item to control",
+		Long: `The intake list holds what comes in while you are busy: a message someone
+sent, an issue assigned to you, something a session noticed that belongs to
+no project. Each item is later turned into a project, a task or a reminder,
+or dropped.
+
+  ws intake                              the list, oldest first (--json)
+  ws intake add "<what>" [--from slack] [--url <link>]
+  ws intake done 3 5                     dealt with: off the list
+  ws intake give 3                       type item 3 into the control Claude
+
+ws adds by itself, once each: the open GitHub issues assigned to you, and
+what sessions outside any project file with ws found. The control Claude
+adds what you paste to it and do not act on at once. In the list, i shows
+the intake: enter hands an item to control, d marks it done.`,
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, args []string) error {
+			now := time.Now()
+			if len(args) == 0 {
+				l, err := loadIntake(statePath)
+				if err != nil {
+					return err
+				}
+				if asJSON, _ := c.Flags().GetBool("json"); asJSON {
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					if l.Items == nil {
+						l.Items = []intakeItem{}
+					}
+					return enc.Encode(l.Items)
+				}
+				printIntake(os.Stdout, l, now)
+				return nil
+			}
+			switch args[0] {
+			case "add":
+				text := strings.Join(args[1:], " ")
+				if tidyIntake(text) == "" {
+					return fmt.Errorf(`say what came in: ws intake add "<what>"`)
+				}
+				from, _ := c.Flags().GetString("from")
+				link, _ := c.Flags().GetString("url")
+				n := 0
+				if err := intakeLocked(statePath, func(l *intakeList) (bool, error) {
+					n = l.add(text, from, link, "", now)
+					return n > 0, nil
+				}); err != nil {
+					return err
+				}
+				fmt.Printf("added as %s\n", intakeName(n))
+				return nil
+			case "done":
+				if len(args) < 2 {
+					return fmt.Errorf("which? ws intake done <n>...")
+				}
+				var ns []int
+				for _, a := range args[1:] {
+					n, err := intakeNumber(a)
+					if err != nil {
+						return err
+					}
+					ns = append(ns, n)
+				}
+				var gone []int
+				if err := intakeLocked(statePath, func(l *intakeList) (bool, error) {
+					gone = l.done(now, ns...)
+					return len(gone) > 0, nil
+				}); err != nil {
+					return err
+				}
+				if len(gone) == 0 {
+					return fmt.Errorf("not on the intake list: %s", strings.Join(args[1:], " "))
+				}
+				fmt.Printf("off the list: %s\n", plural(len(gone), "item"))
+				return nil
+			case "give":
+				if len(args) != 2 {
+					return fmt.Errorf("which? ws intake give <n>")
+				}
+				n, err := intakeNumber(args[1])
+				if err != nil {
+					return err
+				}
+				l, err := loadIntake(statePath)
+				if err != nil {
+					return err
+				}
+				i := slices.IndexFunc(l.Items, func(it intakeItem) bool { return it.N == n })
+				if i < 0 {
+					return fmt.Errorf("%s is not on the intake list", intakeName(n))
+				}
+				if err := send(root, sessionsDir, home, controlName, intakeHandover(l.Items[i], now)); err != nil {
+					return fmt.Errorf("the control Claude did not take it (ws control starts it): %w", err)
+				}
+				fmt.Printf("%s handed to the control Claude\n", intakeName(n))
+				return nil
+			}
+			return fmt.Errorf("ws intake %s: not a thing it does (add, done, give)", args[0])
+		},
+	}
+	intakeCmd.Flags().String("from", "", "where it came from: slack, email, a name")
+	intakeCmd.Flags().String("url", "", "a link to it")
+	intakeCmd.Flags().Bool("json", false, "print the list as JSON")
+
+	verifyCmd := &cobra.Command{
+		Use:   "verify <task> [what it was asked to do]",
+		Short: "Have a fresh session check a task's work before it reaches you",
+		Long: `Start a verifier for a task: a new session in a workspace of its own
+(<task>-verify), which sees the task's workspace read-only and is told only
+what the task was asked to do. It reads what the task staged, runs what
+proves it in a copy, and says "passes: ..." or "fails: ..." with ws status,
+writing the detail to VERDICT.md. It fixes nothing and posts nothing.
+
+A project's manager runs this for its own tasks before it lets their work
+stand as staged, and hears the outcome as it hears its tasks. The verdict is
+shown with the task's brief: in the preview, and at the top of ws post and
+ws push. A verdict from before the task's last status is marked as such.
+
+Run again for the same task, its verifier takes the new request in the same
+workspace.`,
+		Args:              cobra.RangeArgs(1, 2),
+		ValidArgsFunction: holderNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			task := strings.TrimRight(args[0], "/")
+			if !exists(root, task) {
+				if h, err := findHolder(root, task); err == nil && h.Workspace != "" {
+					task = h.Workspace
+				}
+			}
+			if !plainWorkspace(task) || !exists(root, task) {
+				return fmt.Errorf("%s is not a workspace", args[0])
+			}
+			ps := readProjects(root)
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			name := verifierOf(task)
+			switch {
+			case ps[task].Name != "":
+				return fmt.Errorf("%s is a project: verify one of its tasks", task)
+			case st.Verifies[task].Task != "" || strings.HasSuffix(task, verifySuffix):
+				return fmt.Errorf("%s is itself a verifier", task)
+			case ps[name].Name != "":
+				return fmt.Errorf("%s is a project: it cannot be %s's verifier", name, task)
+			// A workspace of that name that ws verify did not make is
+			// someone's own: never taken over.
+			case exists(root, name) && st.Verifies[name].Task != task:
+				return fmt.Errorf("%s exists already and is not %s's verifier: rename or remove it first", name, task)
+			}
+			project := managerOf(root, task, ps, st)
+			// Through a project's door: only that project's tasks.
+			if p := os.Getenv(fromProjectEnv); p != "" && project != p {
+				return fmt.Errorf("%s is not a task of %s: a manager reaches only its own tasks", task, p)
+			}
+			// What is staged now is what the verdict will be of. Printed
+			// first: it reads every file, and the state must not be held
+			// that long.
+			d, _ := loadDeclared(filepath.Join(root, task))
+			rec := verifyRec{Task: task, ID: newCheck(),
+				Quick: stagedPrint(filepath.Join(root, task), d, false), Deep: stagedPrint(filepath.Join(root, task), d, true)}
+			// Recorded before its workspace is made: one that this stops
+			// half way through is still the task's verifier at the next try.
+			if st, err = loadState(statePath); err != nil {
+				return err
+			}
+			if st.Verifies == nil {
+				st.Verifies = map[string]verifyRec{}
+			}
+			if exists(root, name) && st.Verifies[name].Task != task { // made meanwhile
+				return fmt.Errorf("%s exists already and is not %s's verifier: rename or remove it first", name, task)
+			}
+			rec.At = time.Now().UnixMilli()
+			st.Verifies[name] = rec
+			// Those whose task is gone are forgotten.
+			maps.DeleteFunc(st.Verifies, func(v string, r verifyRec) bool { return v != name && (!exists(root, v) || !exists(root, r.Task)) })
+			if err := st.save(statePath); err != nil {
+				return err
+			}
+			if _, err := workspace(cfg, root, name, nil); err != nil {
+				return err
+			}
+			// A task's verifier is a task of the same project: its manager
+			// hears what it says.
+			if project != "" {
+				if err := setTasks(w, project, []string{name}, true); err != nil {
+					return err
+				}
+			}
+			asked := ""
+			if len(args) > 1 {
+				asked = args[1]
+			}
+			self, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			// Started as the user's own command, not through the door:
+			// only ws verify speaks to a verifier.
+			cmd := exec.Command(self, "start", name, "-p", verifyPrompt(root, task, asked, rec.ID))
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, fromProjectEnv+"=") })
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
+		},
+	}
 	startCmd.Flags().BoolP("skip-permissions", "d", false, "start Claude with no prompt (it never asks for permission in a sandbox, with or without this)")
 
 	rowNames := func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
@@ -1195,10 +1461,21 @@ list shows it and carries it out for them:
   decide   they must decide or answer something before you can go on
   read     there is something to read first; name the file in --next
 
+With post and push, also give a brief and a risk tier. The brief is a short
+Markdown file at the top of the workspace (brief-<pull request or topic>.md)
+with four headings: What changed, Why, How it was checked, Look at first.
+Name it with --brief. The tier, with --risk, says how much of the user's
+attention it needs:
+
+  low      docs, comments, tests only, a mechanical change
+  normal   an ordinary change to code, or a review with findings
+  high     an API or data format, security, concurrency, something hard to
+           undo, or more than one repository
+
 With no arguments, print what was last said.`,
 				Example: `  ws status asking "OK to rename the proto field? It breaks the v1 client"
-  ws status review "request changes, 3 comments" --do post --pr dapr/dapr#10378
-  ws status blocked "CI fix staged" --do push --push clone=cli,remote=fork,branch=feat-x,message=cli-fix.commit.txt
+  ws status review "request changes, 3 comments" --do post --pr dapr/dapr#10378 --risk normal --brief brief-10378.md
+  ws status blocked "CI fix staged" --do push --push clone=cli,remote=fork,branch=feat-x,message=cli-fix.commit.txt --risk low --brief brief-cli-fix.md
   ws status blocked "green and approved" --do merge --pr dapr/dapr#11299
   ws status review "wave 4 plan" --do read --next "PLAN.md at the top of the workspace"
   ws status waiting "CI on the fix" --on ci --pr dapr/dapr#11290
@@ -1210,6 +1487,8 @@ With no arguments, print what was last said.`,
 			pr := c.Flags().String("pr", "", "the pull request it is about (owner/repo#number or its URL)")
 			do := c.Flags().String("do", "", "the user's step: post, merge, ci, push, decide or read")
 			pushes := c.Flags().StringArray("push", nil, "with --do push, what to commit and push: clone=<directory>,remote=<remote>,branch=<branch>[,message=<file with the commit message>]; once per clone")
+			risk := c.Flags().String("risk", "", "with --do post or push, how much of the user's attention it needs: low, normal or high")
+			brief := c.Flags().String("brief", "", "with --do post or push, the file at the top of the workspace that says what changed, why, how it was checked and what to look at first")
 			hook := c.Flags().String("hook", "", "run as a Claude Code hook: prompt or stop")
 			_ = c.Flags().MarkHidden("hook")
 			c.RunE = func(_ *cobra.Command, args []string) error {
@@ -1244,13 +1523,20 @@ With no arguments, print what was last said.`,
 				}
 				// Checked before anything is written: a status with a step
 				// that cannot be read would leave the list guessing.
-				if _, _, err := checkAction(*do, *pushes); err != nil {
+				step, _, err := checkAction(*do, *pushes)
+				if err != nil {
+					return err
+				}
+				if err := checkBrief(dir, step, *risk, *brief); err != nil {
 					return err
 				}
 				if err := setStatus(dir, args[0], line, *next, *on, *pr, time.Now()); err != nil {
 					return err
 				}
-				return setAction(dir, *do, *pushes)
+				if err := setAction(dir, *do, *pushes); err != nil {
+					return err
+				}
+				return setBrief(dir, *risk, *brief)
 			}
 			return c
 		}(),
@@ -1485,9 +1771,14 @@ without your key press.`,
 		projectCmd,
 		nextCmd,
 		accountCmd,
+		verifyCmd,
+		foundCmd,
+		intakeCmd,
 		askCmd,
 		devCmd,
-		&cobra.Command{
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Bool("staged", false, "for a project: go through all that its tasks staged, whatever its own session waits for")
+		}, &cobra.Command{
 			Use:   "do <name>",
 			Short: "Carry out the step a row of the Inbox is waiting for",
 			Long: `Do the step a row of the Inbox names, as Enter does there. Which step that
@@ -1508,26 +1799,59 @@ can see when it did not:
 Whatever the step, the pull request it is about is opened in the browser
 too, so that what you post, push or decide is read against it.
 
+For a project whose own row names no step (it reads "look"), do
+goes through all that its tasks staged, in one sitting: each review, replies
+or push in the order of the project's waves, the low-risk ones first within
+a wave. Before each: enter goes on, s skips it, q stops. Each is then shown
+and confirmed as ws post and ws push do it, and the manager is told at the
+end what was taken and what was left. --staged asks for this whatever the
+project's own session waits for.
+
 Nothing is posted or pushed without your y at this terminal.`,
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: holderNames,
-			RunE: func(_ *cobra.Command, args []string) error {
+			RunE: func(c *cobra.Command, args []string) error {
+				all, _ := c.Flags().GetBool("staged")
 				rs, _, err := w.collect(time.Now(), false)
 				if err != nil {
 					return err
 				}
 				r, ok := find(rs, args[0])
 				if !ok {
-					return fmt.Errorf("no row named %q (see ws)", args[0])
+					// A project with no row on the list still has tasks.
+					if _, is := readProjects(root)[args[0]]; !all || !is {
+						return fmt.Errorf("no row named %q (see ws)", args[0])
+					}
+					r = row{Kind: "workspace", Workspace: args[0], State: "-"}
 				}
 				step := stepOf(r, kidsOf(rs, r), root)
-				run := doCommand(step, r, kidsOf(rs, r))
-				if run == nil {
-					return fmt.Errorf("%s: %s", r.Name(), actionHint(step))
-				}
 				self, err := os.Executable()
 				if err != nil {
 					return err
+				}
+				// A project: what its tasks staged, one after the other.
+				if p, is := readProjects(root)[r.Workspace]; is && r.Kind != "github" && (all || (step == "look" && !r.Raised)) {
+					if items := projectBatch(rs, p, root); len(items) > 0 {
+						went, skipped := runBatch(p.Name, items, os.Stdin, os.Stdout, func(it batchItem) error {
+							cmd := exec.Command(self, "do", rowKey(it.Row))
+							cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+							return cmd.Run()
+						})
+						fmt.Printf("\n%d gone into, %d left for later.\n", len(went), len(skipped))
+						if len(went) > 0 {
+							if err := send(root, sessionsDir, home, p.Name, batchReport(went, skipped)); err != nil {
+								fmt.Printf("%sIts manager was not told: %s%s\n", dim, err, reset)
+							}
+						}
+						return nil
+					}
+				}
+				if all {
+					return fmt.Errorf("%s has nothing staged by its tasks (or is no project)", r.Name())
+				}
+				run := doCommand(step, r, kidsOf(rs, r))
+				if run == nil {
+					return fmt.Errorf("%s: %s", r.Name(), actionHint(step))
 				}
 				if r.NextStep != "" && (step == "read" || step == "look" || step == "merge" || step == "ci") {
 					fmt.Printf("%s: %s\n", r.Name(), r.NextStep)
@@ -1549,7 +1873,7 @@ Nothing is posted or pushed without your y at this terminal.`,
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 				return cmd.Run()
 			},
-		},
+		}),
 		withFlags(func(c *cobra.Command) {
 			c.Flags().BoolP("dry-run", "n", false, "only list the sessions that would be asked")
 			// Spaced out: each is a turn for a session, and many starting
@@ -1557,11 +1881,13 @@ Nothing is posted or pushed without your y at this terminal.`,
 			c.Flags().Duration("every", 20*time.Second, "the pause between one session and the next")
 		}, &cobra.Command{
 			Use:   "restate [name...]",
-			Short: "Ask sessions whose status names no step to say it again with one",
+			Short: "Ask sessions whose status lacks a step, or a brief and risk tier, to say it again",
 			Long: `Ask each running session that is blocked or has something for you to
 review, and has not said which step that leaves you, to say its status again
 with --do (and --push for work to commit and push). The Inbox then shows the
-step and Enter can carry it out.
+step and Enter can carry it out. A session that staged a post or a push
+without a brief and a risk tier is asked to write the brief and say its
+status again with --brief and --risk.
 
 For sessions that said where they stand before ws knew steps; a session's
 turn that ends without one is asked by itself from then on. With names, only
@@ -1575,18 +1901,21 @@ after the other, 20 seconds apart (--every).`,
 				if err != nil {
 					return err
 				}
-				const text = "[ws] Say your status again, with the step it leaves the user: run your last `ws status` once more with `--do` added (post, push, merge, ci, decide or read; `ws status --help` explains each). For work to commit and push, name it with `--push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`, writing the commit message to a file at the top of the workspace first. Keep the line to a few words. Do nothing else: no other work, and do not commit or push."
 				asked := 0
 				for _, r := range restateRows(rs, args) {
 					if dry {
-						fmt.Printf("%-40s %s: %s\n", r.Sandbox, r.Declared, short(r.Line, 70))
+						what := "no step"
+						if noBrief(r) {
+							what = "no brief or tier"
+						}
+						fmt.Printf("%-40s %-16s %s: %s\n", r.Sandbox, what, r.Declared, short(r.Line, 60))
 						asked++
 						continue
 					}
 					if asked > 0 {
 						time.Sleep(every)
 					}
-					if err := send(root, sessionsDir, home, r.Sandbox, text); err != nil {
+					if err := send(root, sessionsDir, home, r.Sandbox, restateAsk(r)); err != nil {
 						fmt.Printf("%-40s NOT asked: %s\n", r.Sandbox, err)
 						continue
 					}
@@ -1595,11 +1924,11 @@ after the other, 20 seconds apart (--every).`,
 				}
 				switch {
 				case asked == 0:
-					fmt.Println("No running session is blocked or to review without a step.")
+					fmt.Println("No running session is blocked or to review without a step, or has a post or push staged without a brief and tier.")
 				case dry:
 					fmt.Printf("%d would be asked.\n", asked)
 				default:
-					fmt.Printf("%d asked. The Inbox shows their steps as they answer.\n", asked)
+					fmt.Printf("%d asked. The Inbox shows their steps and tiers as they answer.\n", asked)
 				}
 				return nil
 			},
@@ -1657,6 +1986,7 @@ gave as your next step.`,
 				if !term(os.Stdin) || !term(os.Stdout) {
 					return fmt.Errorf("ws push asks you to confirm what it commits and pushes, so it runs only on a terminal")
 				}
+				printBrief(os.Stdout, dir, "")
 				pushed, err := pushWorkspace(dir, d.Push, os.Stdin, os.Stdout)
 				if len(pushed) > 0 {
 					// So that it moves its status on and watches CI.
@@ -1685,7 +2015,12 @@ Progress view of the list (key 8).
 
 ws watch records it as it happens: a row counts as cleared when it leaves
 NEEDS YOU, REVIEW or YOUR PRS and stays away (a snooze does not count). The
-streak is working days in a row with something merged.`,
+streak is working days in a row with something merged.
+
+It also shows where the time went over the last 7 days: how long rows waited
+on you, and for which step, against how long they were with a session, on
+CI, with a reviewer or with an author. It is summed over every row, so ten
+rows that each waited an hour are ten hours.`,
 			Args:              cobra.NoArgs,
 			ValidArgsFunction: cobra.NoFileCompletions,
 			RunE: func(c *cobra.Command, _ []string) error {
@@ -1753,19 +2088,22 @@ Each review gets its own workspace, <repo>-pr-<number>.`,
 				return openName(w, args[0])
 			},
 		},
-		&cobra.Command{
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Int("back", 0, "also print this many lines that scrolled off above it")
+		}, &cobra.Command{
 			Use:               "peek <name>",
 			Short:             "Print what a running sandbox's terminal shows now",
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: holderNames,
-			RunE: func(_ *cobra.Command, args []string) error {
+			RunE: func(c *cobra.Command, args []string) error {
 				h, err := findHolder(root, args[0])
 				if err != nil {
 					return err
 				}
-				return peek(h.Name)
+				back, _ := c.Flags().GetInt("back")
+				return peek(h.Name, back)
 			},
-		},
+		}),
 		&cobra.Command{
 			Use:               "send <name> <message>",
 			Short:             "Type a message into the idle Claude session of a running sandbox",
@@ -2263,16 +2601,17 @@ func blockedJobs() []job {
 // marked done, and Snoozed a row name to when its snooze ends, both in unix
 // milliseconds.
 type state struct {
-	Parked    map[string]int64    `json:"parked"`
-	Snoozed   map[string]int64    `json:"snoozed"`
-	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
-	Reloaded  map[string]reloaded `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
-	Opened    map[string]int64    `json:"opened,omitempty"`    // by row name: when the user last opened it
-	Woken     map[string]woken    `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
-	NoWake    map[string]bool     `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
-	Tasks     map[string]string   `json:"tasks,omitempty"`     // by workspace: the project it is a task of (manager.go)
-	Managers  map[string]bool     `json:"managers,omitempty"`  // projects whose session is a manager, with a door (manager.go)
-	View      string              `json:"view,omitempty"`      // the list last shown: see screen.view
+	Parked    map[string]int64     `json:"parked"`
+	Snoozed   map[string]int64     `json:"snoozed"`
+	Reminders map[string]reminder  `json:"reminders,omitempty"` // by a short name, r1, r2, ...
+	Reloaded  map[string]reloaded  `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
+	Opened    map[string]int64     `json:"opened,omitempty"`    // by row name: when the user last opened it
+	Woken     map[string]woken     `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
+	NoWake    map[string]bool      `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
+	Tasks     map[string]string    `json:"tasks,omitempty"`     // by workspace: the project it is a task of (manager.go)
+	Managers  map[string]bool      `json:"managers,omitempty"`  // projects whose session is a manager, with a door (manager.go)
+	Verifies  map[string]verifyRec `json:"verifies,omitempty"`  // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
+	View      string               `json:"view,omitempty"`      // the list last shown: see screen.view
 }
 
 // reminder is something the user asked to be told about later.
@@ -2404,6 +2743,8 @@ type row struct {
 	// The user's step as the session named it (ws status --do), and what
 	// to commit and push when it is that; "" when it did not say.
 	Do     string
+	Risk   string // how much attention what it staged needs, as it said (brief.go)
+	Brief  string // the file in its workspace that says what it staged
 	Push   []pushSpec
 	SaidPR string // the pull request it named with its status (--pr)
 	// Changes on its pull requests ws handed the session that it has not
@@ -2446,6 +2787,7 @@ type row struct {
 	Stage       string    // a pull request reviewed in its own workspace: how far that is
 	Drafted     bool      // its review workspace holds a conversation, running or not
 	Staged      bool      // its review workspace holds a staged review or replies for `ws post`
+	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
 	Raised      bool      // its level was raised by one of its GitHub rows
 	RaisedSince time.Time // how long the rows that raised it have waited
 }
@@ -2470,7 +2812,7 @@ func (r row) since() time.Time {
 // request, or the workspace.
 func (r row) Name() string {
 	switch {
-	case r.Kind == "reminder":
+	case r.Kind == "reminder", r.Kind == "intake":
 		return r.Reminder
 	case r.Sandbox != "":
 		return r.Sandbox
@@ -2484,6 +2826,9 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 	var out []row
 	seen := map[string]bool{}   // workspaces that have a row
 	seenID := map[string]bool{} // session IDs that have a row
+	// When a session counts as stalled in a long turn, or as nearly full.
+	stall := loadConfig().Stall
+	tokens := tokensOf(statePathOf(root))
 
 	// project fills in a project's row. With no session running in it, the
 	// row is finished or stalled when the project is.
@@ -2572,6 +2917,12 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
+			if note := longTurn(state, r.Since, d, ok, now, stall.longTurn()); note != "" {
+				r.Eff, r.Note = "stalled", note
+			}
+			if t := tokens.Sessions[s.SessionID]; t != nil && !t.Behind && contextPill(t.Ctx, stall.context()) != "" {
+				r.Context = t.Ctx
+			}
 			// Woken for changes on its pull requests and not yet said where
 			// it stands since: the list says what for, and, when it sits at
 			// its prompt long after, that it did not answer.
@@ -2594,6 +2945,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				if r.Eff == d.State || r.Note != "" {
 					r.Line, r.NextStep, r.On = d.Line, d.Next, d.On
 					r.Do, r.Push = d.Do, d.Push
+					r.Risk, r.Brief = d.Risk, d.Brief
 					// The pull request it named is the one its step is
 					// about: what Enter acts on for this row.
 					r.SaidPR = d.PR
@@ -2921,7 +3273,7 @@ func (w world) views(rs []row, c ghCache, now time.Time) []projectView {
 		return s.Views
 	}
 	st, _ := loadState(w.statePath)
-	return projectViews(loadProjects(w.root), c.Mine, rs, st.Parked, now)
+	return projectViews(loadProjects(w.root), known(w.root, c), rs, st.Parked, now)
 }
 
 // collectFast is collect without background jobs and moves, for completion

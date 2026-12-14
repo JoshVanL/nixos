@@ -38,6 +38,10 @@ type myPR struct {
 	Checks    string    `json:"checks,omitempty"` // the last commit's check rollup
 	MergedAt  time.Time `json:"merged_at,omitzero"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
+	// Whether it conflicts with its base branch: filled in where the
+	// landing is worked out (known), not kept in GitHub's list.
+	Conflict bool `json:"conflict,omitempty"`
+	Unsure   bool `json:"unsure,omitempty"` // GitHub has not said yet whether it conflicts
 }
 
 type ghCache struct {

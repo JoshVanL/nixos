@@ -22,12 +22,14 @@ type ui struct {
 	w    world
 	home string
 
-	rs    []row
-	gh    ghCache
-	jobs  []job
-	views []projectView
-	acct  string    // the live account's usage, for the top of the lists
-	accs  []account // every account, for the accounts view
+	rs []row
+	// How many items wait in the intake, for the label of its key.
+	intake int
+	gh     ghCache
+	jobs   []job
+	views  []projectView
+	acct   string    // the live account's usage, for the top of the lists
+	accs   []account // every account, for the accounts view
 	// The account an Enter asked to switch to: a second Enter does it.
 	confirm string
 	warn    []string // workspaces left with two sandboxes
@@ -51,6 +53,9 @@ type ui struct {
 	shown     []row
 	noPreview bool   // the preview pane is hidden
 	inProject string // on the Projects tab: the project whose tasks are listed
+	// The Working list (w) is laid over a view: back is the view it came
+	// from, which w or esc returns to.
+	back string
 	// Where the cursor was when a command was run on its row, counted
 	// from 1 (0: not held), and until when it is kept there. The row may
 	// move once its step is done; the cursor stays for the next one.
@@ -124,7 +129,7 @@ func (m ui) load() tea.Cmd {
 		hs := holders(w.root)
 		rs := rows(w.root, ps, liveSessions(w.sessionsDir), jobs, hs, c, st, now)
 		w.fill(rs)
-		return rowsMsg{rs: rs, gh: c, views: projectViews(ps, c.Mine, rs, st.Parked, now), warn: warnings(w.statePath, hs), now: now}
+		return rowsMsg{rs: rs, gh: c, views: projectViews(ps, known(w.root, c), rs, st.Parked, now), warn: warnings(w.statePath, hs), now: now}
 	}
 }
 
@@ -214,6 +219,16 @@ func keyAction(key string, r row) action {
 	if pr == "" {
 		pr = r.ReviewOf
 	}
+	// An intake item is no session: it is handed to control, or done.
+	if r.Kind == "intake" {
+		switch key {
+		case "enter", "o":
+			return action{quiet: []string{"intake", "give", r.Name()}, note: r.Name() + " handed to the control Claude: c goes to it"}
+		case "d":
+			return action{quiet: []string{"intake", "done", r.Name()}, note: "off the intake list: " + r.Name()}
+		}
+		return action{note: "an intake item: enter hands it to the control Claude, d when it is dealt with"}
+	}
 	outside := fmt.Sprintf("%s runs in a plain terminal, outside ws: go to its window", r.Name())
 	if r.Kind == "reminder" {
 		outside = "a reminder: d when it is done, z to be reminded again in an hour"
@@ -246,6 +261,16 @@ func keyAction(key string, r row) action {
 			return action{note: "b opens a pull request in the browser: pick a pull request or a review of one"}
 		}
 		return action{quiet: []string{"web", pr}, note: "opened " + pr + " in the browser"}
+	case "A":
+		// All that a project's tasks staged, in one sitting (batch.go).
+		project := r.TaskOf
+		if project == "" {
+			project = r.Project
+		}
+		if project == "" {
+			return action{note: "A goes through all that a project's tasks staged: pick a project, or a row of one"}
+		}
+		return action{run: []string{"do", "--staged", project}}
 	case "p":
 		if r.Project == "" {
 			return action{note: r.Name() + " is not part of a project"}
@@ -324,7 +349,7 @@ func (m *ui) move(n int) {
 func (m *ui) render() {
 	m.shown = m.shown[:0]
 	for _, r := range m.rs {
-		if m.sessions && (r.Kind == "github" || !needsUser(r.Level)) {
+		if m.sessions && m.view != "working" && (r.Kind == "github" || !needsUser(r.Level)) {
 			continue
 		}
 		if !matches(m.filter, r.State+" "+r.Move, r.Name(), r.Project, projectFor(r, kidsOf(m.rs, r))) {
@@ -332,7 +357,9 @@ func (m *ui) render() {
 		}
 		m.shown = append(m.shown, r)
 	}
-	if m.view == "projects" && m.inProject != "" {
+	if m.view == "working" {
+		m.shown = workingOf(m.shown)
+	} else if m.view == "projects" && m.inProject != "" {
 		// Inside a project: its manager, its tasks and its pull requests.
 		m.shown = slices.DeleteFunc(m.shown, func(r row) bool { return partOf(r, m.inProject) == 0 })
 		slices.SortStableFunc(m.shown, func(a, b row) int { return partOf(a, m.inProject) - partOf(b, m.inProject) })
@@ -372,6 +399,10 @@ func (m *ui) render() {
 		st, _ := loadState(m.w.statePath)
 		m.shown, recent = recentRows(m.shown, st.Opened)
 	}
+	if m.view == "intake" {
+		l, _ := loadIntake(m.w.statePath)
+		m.shown = intakeRows(l)
+	}
 	if m.view == "reminders" {
 		m.shown = reminderRows(m.shown)
 	}
@@ -394,7 +425,7 @@ func (m *ui) render() {
 		switch m.view {
 		case "progress": // a scoreboard: nothing in it is a row
 			return false
-		case "projects", "accounts", "recents", "reminders", "dev":
+		case "projects", "accounts", "recents", "reminders", "dev", "working", "intake":
 			return true
 		case "inbox":
 			return (r.Parent == "" || !leads[r.Parent]) && needsUser(r.Level)
@@ -491,6 +522,9 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 	case rowsMsg:
+		if l, err := loadIntake(m.w.statePath); err == nil {
+			m.intake = len(l.Items)
+		}
 		first := !m.loaded
 		m.loading, m.loaded = false, true
 		if first {
@@ -651,6 +685,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "esc":
+		if (m.view == "working" || m.view == "intake") && m.filter == "" && !m.help {
+			m.view, m.sel, m.top = m.back, "", 0
+		}
 		m.filter, m.help = "", false
 	case "?":
 		m.help = !m.help
@@ -688,6 +725,30 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 				m.note = "view not remembered: " + err.Error()
 			}
 		}
+	case "i":
+		// What came in and is not dealt with yet, over whatever view this
+		// is; i or esc goes back to it.
+		if m.view == "intake" {
+			m.view = m.back
+		} else {
+			if m.view != "working" {
+				m.back = m.view
+			}
+			m.view, m.inProject = "intake", ""
+		}
+		m.sel, m.top = "", 0
+	case "w":
+		// What is being worked on now, over whatever view this is; w or
+		// esc goes back to it.
+		if m.view == "working" {
+			m.view = m.back
+		} else {
+			if m.view != "intake" {
+				m.back = m.view
+			}
+			m.view, m.inProject = "working", ""
+		}
+		m.sel, m.top, m.note = "", 0, ""
 	case "s":
 		m.sessions = !m.sessions
 	case "/":
@@ -823,7 +884,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 // uiViews are the lists tab cycles through, as screen.view and its title.
 var uiViews = [][2]string{{"progress", "Progress"}, {"projects", "Projects"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"", "Urgency"}, {"dev", "Dev"}}
 
-const uiKeys = "tab, 1-9 view   space preview  / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
+const uiKeys = "tab, 1-9 view   w working   i intake   space preview  / filter   s sessions only   a quiet rows   r refresh   c control   H GitHub   ? keys   q quit"
 
 const uiHelp = `
   enter, click   open the row: its sandbox (started if needed), or for a pull
@@ -851,7 +912,18 @@ const uiHelp = `
   D              the dev window: Claude on ws and this machine, with a shell
   H              GitHub dashboard (gh-dash)
   space          hide or show the preview of the selected row
+  A              all that the row's project has staged, in one sitting: each
+                 task's review, replies or push in the order of its waves,
+                 the low-risk ones first, each shown and confirmed as P and
+                 enter do it one by one (ws do --staged <project>)
   s              only workspaces and sessions that need you, no GitHub rows
+  w              what is being worked on right now: every session in a turn,
+                 the one that has worked longest first, with its project and
+                 what it says it is doing. w or esc goes back to the view
+  i              the intake: what came in and is not dealt with yet (issues
+                 assigned to you, what sessions found, what you or control
+                 added with ws intake add). enter hands an item to the
+                 control Claude, d marks it done. i or esc goes back
   tab, 1-9       the view, which ws remembers, in this order: Progress (what
                  you cleared and merged today and this week, each project's
                  waves, and what was finished today), Projects (a row per
@@ -893,6 +965,18 @@ func (m ui) View() string {
 		} else {
 			tabs = append(tabs, dim+" "+v[1]+" "+reset)
 		}
+	}
+	// Nor is the intake: i lays it over any view.
+	if label := fmt.Sprintf(" i Intake %d ", m.intake); m.view == "intake" {
+		tabs = append(tabs, reverse+bold+label+reset)
+	} else {
+		tabs = append(tabs, dim+label+reset)
+	}
+	// The Working list is no tab of its own: w lays it over any view.
+	if label := fmt.Sprintf(" w Working %d ", len(workingOf(m.rs))); m.view == "working" {
+		tabs = append(tabs, reverse+bold+label+reset)
+	} else {
+		tabs = append(tabs, dim+label+reset)
 	}
 	end := min(len(m.lines), m.top+body)
 	out := append([]string{}, m.lines[min(m.top, end):end]...)

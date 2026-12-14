@@ -1988,7 +1988,20 @@ func TestRestateRows(t *testing.T) {
 		}
 		return strings.Join(out, ",")
 	}
-	if got := names(restateRows(rs, nil)); got != "no-step,blocked-no-step" {
+	// A step with its brief and tier is complete; a post or push without
+	// them is asked for them, unless its pull request is over.
+	for i := range rs {
+		if rs[i].Sandbox == "has-step" {
+			rs[i].Risk, rs[i].Brief = "low", "brief-1.md"
+		}
+	}
+	bare, over, merge := s("no-brief", "blocked", "blocked", "push"), s("pr-over", "review", "review", "post"), s("to-merge", "blocked", "blocked", "merge")
+	bare.Risk, over.PRState = "normal", "merged"
+	rs = append(rs, bare, over, merge)
+	if ask := restateAsk(bare); !strings.Contains(ask, "--brief") || strings.Contains(ask, "\n") || strings.Contains(restateAsk(rs[0]), "has no brief") {
+		t.Errorf("what each is asked: %s", ask)
+	}
+	if got := names(restateRows(rs, nil)); got != "no-step,blocked-no-step,no-brief" {
 		t.Errorf("asked: %s", got)
 	}
 	if got := names(restateRows(rs, []string{"blocked-no-step", "has-step"})); got != "blocked-no-step" {

@@ -111,7 +111,9 @@ func findDrafts(dir, pr string) []draft {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".md") {
+		// A brief is for the user to read, not to post, whatever links it
+		// holds.
+		if !strings.HasSuffix(path, ".md") || isBrief(path) {
 			return nil
 		}
 		b, err := os.ReadFile(path)
@@ -388,6 +390,10 @@ func post(w world, name string) error {
 		text := fmt.Sprintf("[ws] The user posted %d of what you drafted for %s. Nothing of that is left to post. Say where this stands now with ws status.", posted, pr)
 		_ = send(w.root, w.sessionsDir, home, wsName, text)
 	}()
+	// What the session says of what it staged, before any question.
+	if wsDir != "" {
+		printBrief(os.Stdout, wsDir, pr)
+	}
 	// First, what the answers ahead will do: which are public at once, and
 	// which only make a draft.
 	if len(ds) > 0 || hasStaged {

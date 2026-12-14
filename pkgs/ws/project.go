@@ -30,10 +30,14 @@ type wave struct {
 	Text string
 	Done bool
 	PRs  []string // owner/repo#number
+	// For a pull request named with "(on ...)": the pull requests it is
+	// on, which merge before it (deps.go).
+	After map[string][]string
 }
 
 type project struct {
 	Name, Goal string
+	Backlog    int // things under "## Backlog" not ticked: found and not yet given out (found.go)
 	Waves      []wave
 	branches   map[string]map[string]bool // clone directory (the repo name) to its local branches
 	moved      time.Time                  // when the workspace or one of its branches last changed
@@ -44,7 +48,8 @@ var prRefRE = regexp.MustCompile(`(?:https://github\.com/)?([\w.-]+)/([\w.-]+)(?
 
 func parseProject(name, s string) project {
 	p := project{Name: name}
-	waves := 0 // the level of the "## Waves" heading while inside its section: checkboxes elsewhere are notes
+	waves := 0       // the level of the "## Waves" heading while inside its section: checkboxes elsewhere are notes
+	backlog := false // inside the "## Backlog" section
 	for _, line := range strings.Split(s, "\n") {
 		t := strings.TrimSpace(line)
 		if p.Goal == "" {
@@ -53,6 +58,7 @@ func parseProject(name, s string) project {
 		}
 		if strings.HasPrefix(t, "#") {
 			level := len(t) - len(strings.TrimLeft(t, "#"))
+			backlog = strings.HasPrefix(strings.ToLower(strings.TrimLeft(t, "# ")), "backlog")
 			switch {
 			case strings.HasPrefix(strings.ToLower(strings.TrimLeft(t, "# ")), "wave") && (waves == 0 || level <= waves):
 				waves = level
@@ -61,11 +67,18 @@ func parseProject(name, s string) project {
 			}
 			continue
 		}
+		// A backlog item is a list item not ticked.
+		if backlog && len(t) > 2 && (t[0] == '-' || t[0] == '*') && t[1] == ' ' && !strings.HasPrefix(strings.ToLower(t[2:]), "[x]") {
+			p.Backlog++
+		}
 		if waves == 0 || len(t) < 6 || (t[0] != '-' && t[0] != '*') || t[1] != ' ' || t[2] != '[' || t[4] != ']' {
 			continue
 		}
 		w := wave{Done: t[3] == 'x' || t[3] == 'X'}
-		rest := t[5:]
+		// What each pull request is on is said in brackets beside it, and
+		// is no pull request of the wave itself (deps.go).
+		rest, after := splitDeps(t[5:])
+		w.After = after
 		for _, m := range prRefRE.FindAllStringSubmatch(rest, -1) {
 			w.PRs = append(w.PRs, fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3]))
 		}
@@ -189,6 +202,10 @@ type projectView struct {
 	Open    int        `json:"open"`
 	Merged  int        `json:"merged"`
 	Moved   time.Time  `json:"last_activity"`
+	// Which of its open pull requests can be merged now, and what the
+	// others wait on (deps.go).
+	Landing landing `json:"landing,omitzero"`
+	Backlog int     `json:"backlog,omitempty"` // found and not yet given out
 
 	Level        string `json:"level,omitempty"`                 // of the project's row
 	PullsWaiting int    `json:"pull_requests_waiting,omitempty"` // of its pull requests, how many need the user
@@ -201,7 +218,7 @@ type projectView struct {
 // request found by branch that no wave names goes in Other. One a wave names
 // that the list lacks (too old, or someone else's) has only its reference.
 func (p project) view(mine []myPR) projectView {
-	v := projectView{Name: p.Name, Goal: p.Goal, Moved: p.moved, Waves: []waveView{}}
+	v := projectView{Name: p.Name, Goal: p.Goal, Moved: p.moved, Waves: []waveView{}, Backlog: p.Backlog}
 	byKey := map[string]myPR{}
 	for _, m := range mine {
 		byKey[m.PR] = m
@@ -243,6 +260,7 @@ func (p project) view(mine []myPR) projectView {
 			count(m)
 		}
 	}
+	v.Landing = p.land(mine)
 	return v
 }
 
@@ -282,6 +300,9 @@ func (m myPR) describe() string {
 	case "":
 		return ""
 	case "MERGED":
+		if m.MergedAt.IsZero() { // someone else's: GitHub's searches give no date
+			return "merged"
+		}
 		return "merged " + m.MergedAt.Local().Format("02/01/2006")
 	case "CLOSED":
 		return "closed"
@@ -295,6 +316,9 @@ func (m myPR) describe() string {
 		parts = append(parts, "approved")
 	case "CHANGES_REQUESTED":
 		parts = append(parts, "changes requested")
+	}
+	if m.Conflict {
+		parts = append(parts, "conflicts")
 	}
 	switch m.Checks {
 	case "FAILURE", "ERROR":
@@ -492,7 +516,7 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 			}
 		}
 		st, _ := loadState(w.statePath)
-		views = projectViews(ps, c.Mine, rs, st.Parked, s.now)
+		views = projectViews(ps, known(w.root, c), rs, st.Parked, s.now)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
@@ -504,6 +528,7 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 			if asJSON {
 				return enc.Encode(v)
 			}
+			s.progress = progressOf(w.statePath, s.now)
 			printProject(out, v, s)
 		}
 		return nil
@@ -538,6 +563,11 @@ func printProject(out io.Writer, v projectView, s screen) {
 	}
 	fmt.Fprintln(out, status)
 	fmt.Fprintln(out)
+	// What can be merged now comes first: it is the next thing to do.
+	if len(v.Landing.Ready) > 0 {
+		fmt.Fprintln(out, s.paint(green, "Ready to merge now, in this order: ")+strings.Join(v.Landing.Ready, ", "))
+		fmt.Fprintln(out)
+	}
 	if len(v.Waves) == 0 {
 		fmt.Fprintln(out, "No waves planned yet. Ask its session to plan them in PROJECT.md.")
 	}
@@ -548,7 +578,15 @@ func printProject(out io.Writer, v projectView, s screen) {
 	}
 	width = min(max(width, len("Not in a wave")), 40)
 	pr := func(m myPR) string {
-		return strings.TrimSpace(m.PR + " " + m.describe())
+		text := strings.TrimSpace(m.PR + " " + m.describe())
+		switch land := v.Landing.landText(m.PR); land {
+		case "":
+		case "ready to merge":
+			text += ", " + s.paint(green, land)
+		default:
+			text += ", " + s.paint(yellow, land)
+		}
+		return text
 	}
 	block := func(mark, colour, text string, pulls []string) {
 		text = short(text, width)
@@ -585,5 +623,14 @@ func printProject(out io.Writer, v projectView, s screen) {
 			pulls = append(pulls, pr(m))
 		}
 		block(" ", "", "Not in a wave", pulls)
+	}
+	if v.Backlog > 0 {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, s.paint(dim, fmt.Sprintf("Backlog: %s found and not given out yet (## Backlog in PROJECT.md)", plural(v.Backlog, "thing"))))
+	}
+	// Where its items' time went, when ws has recorded it (flow.go).
+	if l := s.projectFlow(v.Name); l != "" {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, s.paint(dim, l))
 	}
 }

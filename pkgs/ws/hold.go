@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -538,13 +539,15 @@ const untrackedAfter = 2 * time.Minute
 // is enlarged to this terminal's size for a moment, which makes Claude Code
 // redraw at that size. Clearing the window's size option afterwards gives it
 // back the size of the window showing it.
-func peek(name string) error {
+func peek(name string, back int) error {
 	target := "=" + name + ":"
 	out, err := tmux("display-message", "-p", "-t", target, "#{window_height}").Output()
 	if err != nil {
 		return fmt.Errorf("tmux display-message: %w", err)
 	}
-	if h, _ := strconv.Atoi(strings.TrimSpace(string(out))); h < 20 {
+	// Not with what scrolled off: resizing has the session draw again,
+	// and the capture would catch that half done, time after time.
+	if h, _ := strconv.Atoi(strings.TrimSpace(string(out))); h < 20 && back <= 0 {
 		cols, rows := termSize()
 		if cols < 40 || rows < 20 {
 			cols, rows = 120, 41
@@ -557,7 +560,12 @@ func peek(name string) error {
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	c := tmux("capture-pane", "-p", "-t", pane(name))
+	args := []string{"capture-pane", "-p", "-t", pane(name)}
+	if back > 0 {
+		// With that many lines of what scrolled off above it.
+		args = append(args, "-S", strconv.Itoa(-min(back, peekBackMax)))
+	}
+	c := tmux(args...)
 	c.Stdout, c.Stderr = os.Stdout, os.Stderr
 	return c.Run()
 }
@@ -605,8 +613,10 @@ func send(root, sessionsDir, home, name, text string) error {
 	}
 
 	target := pane(name)
-	// Named per process: two sends at once must not paste each other's text.
-	buf := fmt.Sprintf("ws-send-%d", os.Getpid())
+	// Named per send: two at once, from two processes or from one (the
+	// watcher wakes and asks beside its loop), must not paste each
+	// other's text.
+	buf := fmt.Sprintf("ws-send-%d-%d", os.Getpid(), sendN.Add(1))
 	steps := [][]string{
 		{"set-buffer", "-b", buf, "--", text},
 		{"paste-buffer", "-p", "-d", "-b", buf, "-t", target},
@@ -747,3 +757,14 @@ func prep(root, pr string, claudeArgs []string) (name, did string, err error) {
 	fmt.Fprintf(os.Stderr, "started %s on %s with /%s\n", name, pr, skill)
 	return name, "started", nil
 }
+
+// sendN numbers the sends of this process, for the name of each one's
+// tmux buffer.
+var sendN atomic.Int64
+
+// peekBackMax bounds how far back ws peek --back reads; phoneBack is how
+// far the phone's page of a session does, for scrolling up in it.
+const (
+	peekBackMax = 5000
+	phoneBack   = 600
+)

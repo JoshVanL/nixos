@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -303,9 +304,11 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt, reloadAt time.Time
+	var jobsAt, ghAt, briefAt, reloadAt, tokensAt time.Time
+	var tokening atomic.Bool
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
+	fl := &flower{statePath: w.statePath}
 	summaryStamp := filepath.Join(filepath.Dir(w.statePath), "summary-sent")
 	var summarySent time.Time
 	if fi, err := os.Stat(summaryStamp); err == nil {
@@ -410,6 +413,30 @@ func watch(w world, home string) {
 		// For every command that shows the list (see snapshot.go).
 		w.fill(rs)
 		noteRunning(w.statePath, hs, rs)
+		// The transcripts, for how full each session is and what was
+		// used (stall.go). Reading them is slow at first: beside the loop.
+		if now.Sub(tokensAt) > tokenEvery && !tokening.Load() {
+			tokensAt = now
+			tokening.Store(true)
+			var tell func(sandbox, text string) error
+			if cfg.WakeSessions {
+				tell = func(sandbox, text string) error { return send(w.root, w.sessionsDir, home, sandbox, text) }
+			}
+			// When each session started: what its transcript holds from
+			// before is a copy of an earlier one's.
+			started := map[string]time.Time{}
+			for _, s := range sessions {
+				if s.StartedAt > 0 {
+					started[s.SessionID] = time.UnixMilli(s.StartedAt)
+				}
+			}
+			go func(rs []row, st state) {
+				defer tokening.Store(false)
+				for _, l := range watchTokens(w, rs, started, st, cfg.Stall, now, tell) {
+					fmt.Fprintln(os.Stderr, l)
+				}
+			}(slices.Clone(rs), st)
+		}
 		warn := warnings(w.statePath, hs)
 		if note, _ := reloadNote.Load().(string); note != "" {
 			warn = append(warn, note)
@@ -422,7 +449,7 @@ func watch(w world, home string) {
 		} else {
 			wt.toldStopped = false
 		}
-		views := projectViews(ps, gh.Mine, rs, st.Parked, now)
+		views := projectViews(ps, known(w.root, gh), rs, st.Parked, now)
 		writeSnapshot(snapshot{At: now, Rows: rs, Views: views, Warn: warn})
 
 		// What happened since the last look, for the scoreboard
@@ -437,6 +464,13 @@ func watch(w world, home string) {
 				tallied.forget(w.statePath)
 				notes = append(notes, doneNotes(evs, *progressOf(w.statePath, now))...)
 			}
+			// And what each row waits on, for where the time went (flow.go).
+			if spans, changed := fl.observe(rs, w.root, now); changed {
+				if err := fl.save(spans); err != nil {
+					fmt.Fprintf(os.Stderr, "flow: %s\n", err)
+				}
+				flowed.forget(w.statePath)
+			}
 		}
 		if summaryDue(cfg.Progress.SummaryAt, now, summarySent) {
 			summarySent = now
@@ -446,6 +480,8 @@ func watch(w world, home string) {
 				notes = append(notes, note)
 			}
 			trimJournal(journalPath(w.statePath), now)
+			trimFlow(flowPath(w.statePath), now)
+			trimFound(foundPath(w.statePath), now)
 		}
 
 		// Keep the control Claude's suggestion current: when what needs the

@@ -49,7 +49,9 @@ h1{font-size:1.25em;margin:.1em 0 .3em;word-break:break-word}
 .kv dt{color:var(--dim)}.kv dd{margin:0;word-break:break-word}
 .msg{white-space:pre-wrap;word-break:break-word;font-size:.97em}
 .msg code{font:.88em ui-monospace,Menlo,monospace;background:var(--line);padding:.05em .3em;border-radius:4px}
-.term{font:10px/1.25 ui-monospace,Menlo,monospace;white-space:pre;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.term{font:10px/1.25 ui-monospace,Menlo,monospace;white-space:pre;overflow:auto;max-height:62vh;max-height:min(62vh,calc(100dvh - 14em));-webkit-overflow-scrolling:touch}
+#paused{margin:.4em 0;color:var(--dim);font-size:.9em}
+#paused button{margin-left:.5em}
 .chips{display:flex;flex-wrap:wrap;gap:.4em;margin-top:.8em}
 form{display:contents}
 button{font:inherit;padding:.55em .95em;border:0;border-radius:99px;background:var(--line);color:var(--fg);font-weight:500}
@@ -74,12 +76,35 @@ body{touch-action:pan-y;overflow-x:hidden}
 // taken, and goes where a tapped notification asked to go.
 const phoneJS = `
 var wsBusy=0; // buttons whose action has not come back yet
+// A session's screen comes with what scrolled off above it, and starts at
+// its end, where the session is now. It follows what is new until the user
+// scrolls up in it to read: then it stays as it is, and says so, until it
+// is scrolled back down or sent back to its end.
+var wsFollow=true;
+function wsTerm(){return document.querySelector('.term');}
+function wsAtEnd(t){return t.scrollHeight-t.scrollTop-t.clientHeight<24;}
+function wsPaused(){var p=document.getElementById('paused');if(p)p.hidden=wsFollow||!wsTerm();}
+function wsToEnd(){wsFollow=true;var t=wsTerm();if(t)t.scrollTop=t.scrollHeight;wsPaused();}
+document.addEventListener('DOMContentLoaded',wsToEnd);
+// Scrolling does not bubble: caught on its way down.
+document.addEventListener('scroll',function(e){
+  var t=e.target;if(!t.classList||!t.classList.contains('term'))return;
+  wsFollow=wsAtEnd(t);wsPaused();
+},true);
+// The box is a share of the window's height: turned or resized, one that
+// was at its end is put there again.
+window.addEventListener('resize',function(){if(wsFollow)wsToEnd();});
 function wsTyping(){var t=document.querySelector('textarea');return t&&(t.value!==''||document.activeElement===t);}
 function wsLive(url,ms){
-  window.wsNow=function(){
-    if(document.hidden)return;
+  var flying=false,asked=0,shown=0;
+  // force: after a button, when a look already under way would be of before it.
+  window.wsNow=function(force){
+    if(document.hidden||(flying&&!force))return;
+    var mine=++asked;flying=true;
     fetch(url,{credentials:'same-origin'}).then(function(r){return r.ok?r.text():null;}).then(function(t){
-      if(!t)return;
+      // An answer older than the one shown is of an earlier moment.
+      if(!t||mine<shown)return;
+      shown=mine;
       var d=new DOMParser().parseFromString(t,'text/html');
       var live=[].slice.call(document.querySelectorAll('[data-live]'));
       if(live.length&&!live.some(function(a){return d.getElementById(a.id);})){
@@ -88,15 +113,18 @@ function wsLive(url,ms){
         return;
       }
       live.forEach(function(a){
+        // The screen, while it is being read further up, stays as it is.
+        if(a.id==='scr'&&!wsFollow)return;
         var b=d.getElementById(a.id);
         if(!b||a.innerHTML===b.innerHTML)return;
         // Not under a message being typed, nor under a button still at work.
         if(a.dataset.live==='idle'&&(wsTyping()||wsBusy>0))return;
         a.innerHTML=b.innerHTML;
+        if(a.id==='scr')wsToEnd();
       });
-    }).catch(function(){});
+    }).catch(function(){}).then(function(){if(mine===asked)flying=false;});
   };
-  setInterval(wsNow,ms);
+  setInterval(function(){wsNow();},ms);
 }
 function wsToast(text,bad){
   var n=document.querySelector('.note');
@@ -128,7 +156,9 @@ document.addEventListener('submit',function(e){
     .then(function(){
       wsBusy--;
       bs.forEach(function(b,i){if(b.isConnected){b.disabled=false;b.textContent=was[i];}});
-      if(window.wsNow)wsNow();
+      // What the action did shows at once, wherever the screen was read to.
+      wsToEnd();
+      if(window.wsNow)wsNow(true);
     });
 });
 // The note of the last action goes away by itself, and from the address.
@@ -218,6 +248,16 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <h1>{{.Name}}</h1>{{if .Goal}}<p>{{.Goal}}</p>{{end}}
 <div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
 {{if not .Manager}}<p class="d">{{if .Key}}Its manager is not at its prompt: open it under Manager below.{{else}}Its manager has no session. Start it at the desk, or ask Control.{{end}}</p>{{end}}</div>{{end}}
+{{with .Intake}}<main>
+<p class="d">What came in and is not dealt with yet. Control turns an item into a project, a task or a reminder.</p>
+<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="a" value="intake-add">
+<div class="bar" style="position:static;padding:0"><div class="row"><textarea name="text" rows="2" placeholder="Something that came in"></textarea><button class="go">Add</button></div></div></form>
+{{range .Items}}<div class="card"><div class="top"><span class="name">{{.Name}}{{if .From}} <span class="d">{{.From}}</span>{{end}}</span><span class="age">{{.Age}}</span></div>
+<div class="why" style="white-space:pre-wrap">{{.Text}}</div>{{if .URL}}<div class="why"><a href="{{.URL}}" rel="noreferrer">{{.URL}}</a></div>{{end}}
+<div class="chips"><form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.N}}"><input type="hidden" name="a" value="intake-give"><button class="go">Hand to Control</button></form>
+<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.N}}"><input type="hidden" name="a" value="intake-done"><button>Done</button></form></div></div>
+{{else}}<p class="d">Nothing waiting.</p>{{end}}
+</main>{{end}}
 {{if .IsList}}<div id="list" data-live="always">
 {{range .Lines}}{{if .Card}}<a class="card {{.Level}}{{if .Indent}} in{{end}}" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span><span class="age">{{.Age}}</span></div>
 <div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>{{if .Why}}<div class="why">{{.Why}}</div>{{end}}</a>
@@ -243,9 +283,13 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>{{if .Why}}<div class="why">{{.Why}}</div>{{end}}</a>{{end}}{{end}}
 </div>
 <div id="out" data-live="always">
+{{if .Brief}}<div class="sec">Brief</div><div class="box msg">{{.Brief}}</div>{{end}}
 {{if .Last}}<div class="sec">Claude's last message</div><div class="box msg">{{.LastHTML}}</div>{{end}}
-{{if .Screen}}<div class="sec">Its screen now</div><div class="box term">{{.Screen}}</div>{{end}}
 </div>
+<div id="scr" data-live="always">
+{{if .Screen}}<div class="sec">Its screen now <span class="d">(scroll up for what came before)</span></div><div class="box term">{{.Screen}}</div>{{end}}
+</div>
+<div id="paused" hidden>Not following while you read further up.<button type="button" onclick="wsToEnd();if(window.wsNow)wsNow(true)">Back to the end</button></div>
 <div id="chips" data-live="idle"><div class="chips">
 {{range .Actions}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Row.Key}}"><input type="hidden" name="a" value="{{.A}}"><button>{{.Label}}</button></form>{{end}}
 </div></div>

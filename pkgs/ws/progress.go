@@ -243,6 +243,8 @@ type tallies struct {
 	// does not break it, and today does not until it is over.
 	Streak   int     `json:"streak_days"`
 	Finished []event `json:"finished_today"` // cleared, merged and waves, newest first
+	// Where the time went: what rows waited on, and for how long (flow.go).
+	Flow *flowTallies `json:"where_the_time_went,omitempty"`
 }
 
 const tallyDays = 14
@@ -318,6 +320,7 @@ func progressOf(statePath string, now time.Time) *tallies {
 	t := tallied.get(statePath, 5*time.Second, func() tallies {
 		return tally(loadJournal(journalPath(statePath), now.AddDate(0, 0, -100)), now)
 	})
+	t.Flow = flowOf(statePath, now)
 	return &t
 }
 
@@ -500,6 +503,12 @@ func (s screen) progressLines(footer []string) (lines []string, rowOf []int) {
 	}
 
 	put("")
+	if fl := s.flowLines(t.Flow); len(fl) > 0 {
+		for _, l := range fl {
+			put(l)
+		}
+		put("")
+	}
 	put(s.paint(bold, "FINISHED TODAY"))
 	if len(t.Finished) == 0 {
 		put(s.paint(dim, "Nothing yet today."))

@@ -39,7 +39,7 @@ func doorPath(home string) string {
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
-	"log", "peek", "view", "diff", "project", "help", "progress",
+	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
@@ -55,6 +55,15 @@ func doorAllows(args []string) (bool, string) {
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s", "--refresh"}) {
 		return false, "after the list's options comes nothing else: a command goes first (ws project --json)"
+	}
+	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
+		return false, foundOnlyLists
+	}
+	// Handing an item to itself is the user's key, in the list. Right
+	// after intake comes add, done, or --json and nothing more: an option
+	// before the command could hide which command it is.
+	if first == "intake" && len(args) > 1 && !slices.Contains([]string{"add", "done"}, args[1]) && !(args[1] == "--json" && len(args) == 2) {
+		return false, "ws intake " + args[1] + " is not available to the control session (ws intake, ws intake --json, ws intake add '...' --from ..., ws intake done <n>)"
 	}
 	// Logging in to another account is the user's, at a terminal.
 	if first == "account" && len(args) > 1 && !slices.Contains([]string{"--json", "use", "save"}, args[1]) {
@@ -78,11 +87,17 @@ func devDoorAllows(args []string) (bool, string) {
 	if len(args) > 0 {
 		first = args[0]
 	}
-	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "help"}, first) {
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
 		return false, "after the list's options comes nothing else in the dev window: a command goes first (ws project --json)"
+	}
+	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
+		return false, foundOnlyLists
+	}
+	if first == "intake" && !listOnly(args[1:], []string{"--json"}) {
+		return false, "in the dev window ws intake only lists: run the rest in the shell beside it"
 	}
 	if first == "project" && (slices.ContainsFunc(args[1:], func(a string) bool { return slices.Contains([]string{"new", "add", "drop", "manage"}, a) })) {
 		return false, "ws project " + args[1] + " is not available to the dev window; run it in the shell beside it"
@@ -261,3 +276,7 @@ func controlBox(w world, cfg config, home string) error {
 	}
 	return cmd.Run()
 }
+
+// foundOnlyLists is said when a door is asked to file a finding: that is
+// written by a session in its own workspace, and a door only lists.
+const foundOnlyLists = "through this door ws found only lists what was filed: ws found, or ws found --json"
