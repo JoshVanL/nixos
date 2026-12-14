@@ -148,6 +148,8 @@ func devSandboxArgs(cfg config, home, username string, uid int, root, dir, comma
 		"--setenv", "USER", username,
 		"--setenv", "CDGO_SANDBOX", "1",
 		"--setenv", "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1",
+		// The user switches accounts with ws: a conversation carries on under the new one, unasked.
+		"--setenv", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1",
 		"--", "/run/current-system/sw/bin/zsh", "-lic", command,
 	)
 }

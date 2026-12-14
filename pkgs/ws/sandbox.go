@@ -224,6 +224,8 @@ func sandboxArgs(cfg config, home, username string, uid int, dir string, podman 
 		// file cache and compressed swap is all the time. It reads this only
 		// from its own environment at start.
 		"--setenv", "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1",
+		// The user switches accounts with ws: a conversation carries on under the new one, unasked.
+		"--setenv", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1",
 		"--", "/run/current-system/sw/bin/bash", "-c", sandboxInit,
 	)
 }

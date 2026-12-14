@@ -193,6 +193,8 @@ func controlSandboxArgs(cfg config, home, username string, uid int, root string,
 		"--setenv", "CDGO_SANDBOX", "1",
 		"--setenv", "WS_DOOR", doorPath(home),
 		"--setenv", "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1",
+		// The user switches accounts with ws: a conversation carries on under the new one, unasked.
+		"--setenv", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1",
 		// A login shell first, for the PATH every session has.
 		"--", "/run/current-system/sw/bin/zsh", "-lc", `exec claude "$@"`, "claude",
 	)

@@ -24,6 +24,9 @@ let
   # swap fill it by design, with tens of GB of swap unused. So that is off.
   claudeEnv = {
     CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1";
+    # Accounts are switched on purpose (ws account use): a conversation
+    # carries on under the new one without asking.
+    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = "1";
   };
 
   # Sessions in a ws sandbox say where they stand with `ws status`, which the
