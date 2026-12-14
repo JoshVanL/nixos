@@ -614,7 +614,7 @@ func post(w world, name string) error {
 		}
 		switch {
 		case is.Merged:
-			fmt.Printf("It has merged. A review can still be added to it: have its session stage what is left (ws open %s).\n", pr)
+			fmt.Println("It has merged: there is nothing left to post.")
 		case is.State == "closed":
 			fmt.Println("It was closed without merging.")
 		default:
