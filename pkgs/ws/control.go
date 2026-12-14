@@ -48,6 +48,12 @@ func controlArgs(home string) ([]string, error) {
 	// The global CLAUDE.md is for the sessions doing the work.
 	global := filepath.Join(home, ".claude", "CLAUDE.md")
 	settings["claudeMdExcludes"] = []string{global, resolve(global)}
+	// Shell commands that read (grep, cat) ask outside the working
+	// directories whatever the Read rules say, so what the control Claude
+	// reads all day is made one: the workspaces and the conversations.
+	if p, ok := settings["permissions"].(map[string]any); ok {
+		p["additionalDirectories"] = []string{filepath.Join(home, "sandbox", "workspace"), filepath.Join(home, ".claude", "projects")}
+	}
 	// In the control directory: the one place both the host and the
 	// control Claude's sandbox see.
 	path := filepath.Join(controlDir(home), ".ws-settings.json")
