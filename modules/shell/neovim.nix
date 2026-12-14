@@ -5,12 +5,12 @@ let
 
   vim-github-copilot = pkgs.vimUtils.buildVimPlugin rec {
     pname = "vim-github-copilot";
-    version = "1.56.0";
+    version = "1.59.0";
     src = pkgs.fetchFromGitHub {
       owner = "github";
       repo = "copilot.vim";
       rev = "v${version}";
-      sha256 = "sha256-dL+yxTPSjX5PDJ4LgqFoS1HtkZV9G1S6VD+w+CPhil8=";
+      sha256 = "sha256-McrihGscbvt2lqHil3NxHUfgx/IAFDf7tdbBkv4vTK4=";
     };
   };
 
