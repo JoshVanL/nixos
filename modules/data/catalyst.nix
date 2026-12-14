@@ -152,13 +152,8 @@ in {
         message = "me.data.catalyst: time.timeZone must be set: each job's cron spec is in it.";
       }];
 
-      # For `catalyst-cron run`, and its completion of job names.
-      environment.systemPackages = [ pkgs.catalyst-cron ];
-      environment.etc = {
-        "catalyst-cron/jobs.json".source = jobsFile;
-        "catalyst-cron/env".source = cfg.envFile;
-      };
-
+      # How the jobs stand, and running one now, are the diagrid CLI's:
+      # `diagrid workflow schedule list` and `... trigger <job> --id <appId>`.
       systemd.services.catalyst-cron = {
         description = "Catalyst workflow scheduler";
         # No network-online.target dependency: a boot without internet must not
@@ -172,7 +167,7 @@ in {
           StartLimitIntervalSec = 0;
         };
         serviceConfig = {
-          ExecStart = "${pkgs.catalyst-cron}/bin/catalyst-cron serve --config ${jobsFile}"
+          ExecStart = "${pkgs.catalyst-cron}/bin/catalyst-cron --config ${jobsFile}"
             + optionalString (cfg.notifyUser != null) " --notify-user ${cfg.notifyUser}";
           EnvironmentFile = cfg.envFile;
           Restart = "always";

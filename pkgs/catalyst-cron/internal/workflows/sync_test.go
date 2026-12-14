@@ -3,7 +3,6 @@ package workflows
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -19,58 +18,14 @@ import (
 	"github.com/joshvanl/catalyst-cron/internal/job"
 )
 
-// fake is a runtime's schedules and workflow instances, recording what was
-// done to them in order.
+// fake is a runtime's schedules, recording what was done to them in order.
 type fake struct {
 	schedules map[string]*workflow.WorkflowSchedule
-	instances map[string]bool
 	did       []string
-	// listErr, when set, is what listing schedules answers; terminateErr
-	// what terminating an instance does.
-	listErr, terminateErr error
-	// finished are instances that have already ended.
-	finished map[string]bool
+	// listErr, when set, is what listing schedules answers.
+	listErr error
 	// pageSize splits the listing, to follow continuation tokens.
 	pageSize int
-}
-
-func (f *fake) FetchWorkflowMetadata(_ context.Context, id string, _ ...workflow.FetchWorkflowMetadataOptions) (*workflow.WorkflowMetadata, error) {
-	if !f.instances[id] {
-		return nil, api.ErrInstanceNotFound
-	}
-	md := &workflow.WorkflowMetadata{InstanceId: id, RuntimeStatus: workflow.StatusRunning}
-	if f.finished[id] {
-		md.RuntimeStatus = workflow.StatusTerminated
-	}
-	return md, nil
-}
-
-func (f *fake) TerminateWorkflow(_ context.Context, id string, opts ...workflow.TerminateOptions) error {
-	if f.terminateErr != nil {
-		return f.terminateErr
-	}
-	req := &protos.TerminateRequest{Recursive: true} // the client's default
-	for _, o := range opts {
-		if err := api.TerminateOptions(o)(req); err != nil {
-			return err
-		}
-	}
-	if req.GetRecursive() {
-		f.did = append(f.did, "terminate, with the runs it started, "+id)
-		return nil
-	}
-	f.did = append(f.did, "terminate "+id)
-	return nil
-}
-
-func (f *fake) WaitForWorkflowCompletion(_ context.Context, id string, _ ...workflow.FetchWorkflowMetadataOptions) (*workflow.WorkflowMetadata, error) {
-	return &workflow.WorkflowMetadata{InstanceId: id}, nil
-}
-
-func (f *fake) PurgeWorkflowState(_ context.Context, id string, _ ...workflow.PurgeOptions) error {
-	f.did = append(f.did, "purge "+id)
-	delete(f.instances, id)
-	return nil
 }
 
 func (f *fake) CreateWorkflowSchedule(_ context.Context, name, wf, schedule string, opts ...workflow.CreateWorkflowScheduleOptions) (*workflow.CreateWorkflowScheduleResponse, error) {
@@ -135,28 +90,22 @@ func has(j job.Job) *workflow.WorkflowSchedule {
 
 func TestSync(t *testing.T) {
 	ctx := context.Background()
-	legacy := func(name string) string { return "peach-" + name }
 	zfs := job.Job{Name: "zfs-backup", Cron: "0 13 * * 1-5", TimeZone: "Europe/London", Unit: "zfs_uploader.service"}
 	wp := job.Job{Name: "wp-fetch", Cron: "0 9 * * *", TimeZone: "Europe/London", Unit: "wp-fetch.service", User: "josh"}
 	bump := job.Job{Name: "bump-go", Cron: "15 11 * * 1", TimeZone: "Europe/London", Workflow: "bump", AppID: "peach-agents", Input: "go"}
 
-	// The move: each job has an old Schedule instance and no schedule. The
-	// instance is ended before the schedule is made, job by job, and
-	// another program's instance is left alone.
-	f := &fake{schedules: map[string]*workflow.WorkflowSchedule{}, instances: map[string]bool{"peach-zfs-backup": true, "peach-wp-fetch": true, "someone-elses": true}}
-	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}, legacy); err != nil {
+	// With no schedules yet, each job gets one.
+	f := &fake{schedules: map[string]*workflow.WorkflowSchedule{}}
+	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
-		"terminate peach-zfs-backup", "purge peach-zfs-backup", "create zfs-backup CRON_TZ=Europe/London 0 0 13 * * 1-5",
-		"terminate peach-wp-fetch", "purge peach-wp-fetch", "create wp-fetch CRON_TZ=Europe/London 0 0 9 * * *",
+		"create zfs-backup CRON_TZ=Europe/London 0 0 13 * * 1-5",
+		"create wp-fetch CRON_TZ=Europe/London 0 0 9 * * *",
 		"create bump-go CRON_TZ=Europe/London 0 15 11 * * 1",
 	}
 	if !slices.Equal(f.did, want) {
-		t.Fatalf("the move did:\n%s\nwant:\n%s", strings.Join(f.did, "\n"), strings.Join(want, "\n"))
-	}
-	if !f.instances["someone-elses"] {
-		t.Error("an instance that is no job's was ended")
+		t.Fatalf("the first sync did:\n%s\nwant:\n%s", strings.Join(f.did, "\n"), strings.Join(want, "\n"))
 	}
 	// What was made runs the job: Run, with the job as its input, one run
 	// for the times missed.
@@ -168,7 +117,7 @@ func TestSync(t *testing.T) {
 
 	// Again, with nothing changed: nothing is done.
 	f.did = nil
-	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}, legacy); err != nil || len(f.did) != 0 {
+	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}); err != nil || len(f.did) != 0 {
 		t.Fatalf("an unchanged set: %v %v", f.did, err)
 	}
 
@@ -179,7 +128,7 @@ func TestSync(t *testing.T) {
 	wp.User = "root"
 	f.schedules["old-job"] = has(job.Job{Name: "old-job", Cron: "0 1 * * *", Unit: "x.service"})
 	f.schedules["bump-go"].Status.State = workflow.WorkflowScheduleStateFailed
-	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}, legacy); err != nil {
+	if err := Sync(ctx, f, []job.Job{zfs, wp, bump}); err != nil {
 		t.Fatal(err)
 	}
 	slices.Sort(f.did)
@@ -188,28 +137,9 @@ func TestSync(t *testing.T) {
 		t.Fatalf("after changes:\n%s\nwant:\n%s", strings.Join(f.did, "\n"), strings.Join(want, "\n"))
 	}
 
-	// An old instance that cannot be terminated stops the move there, with
-	// its job left on it: never a schedule beside a live instance, and
-	// never a wait with no end. One that has already ended is only purged.
-	f = &fake{schedules: map[string]*workflow.WorkflowSchedule{}, instances: map[string]bool{"peach-zfs-backup": true}, terminateErr: status.Error(codes.Unavailable, "down")}
-	if err := Sync(ctx, f, []job.Job{zfs}, legacy); err == nil || len(f.schedules) != 0 {
-		t.Fatalf("with an instance that cannot be ended: %v, schedules %v", err, f.schedules)
-	}
-	f = &fake{schedules: map[string]*workflow.WorkflowSchedule{}, instances: map[string]bool{"peach-zfs-backup": true}, finished: map[string]bool{"peach-zfs-backup": true},
-		terminateErr: status.Error(codes.FailedPrecondition, "already ended")}
-	if err := Sync(ctx, f, []job.Job{zfs}, legacy); err != nil || !slices.Equal(f.did, []string{"purge peach-zfs-backup", "create zfs-backup CRON_TZ=Europe/London 0 30 12 * * *"}) {
-		t.Fatalf("with an instance already ended: %v, did %v", err, f.did)
-	}
-
-	// A runtime with no workflow schedules: said, with nothing touched, so
-	// that the old instances go on running the jobs.
-	f = &fake{schedules: map[string]*workflow.WorkflowSchedule{}, instances: map[string]bool{"peach-zfs-backup": true}, listErr: status.Error(codes.Unimplemented, "unknown method")}
-	if err := Sync(ctx, f, []job.Job{zfs}, legacy); !errors.Is(err, ErrNoSchedules) || len(f.did) != 0 || !f.instances["peach-zfs-backup"] {
-		t.Fatalf("with no schedules in the runtime: %v, did %v", err, f.did)
-	}
-	// Any other failure to list is an error, and also touches nothing.
-	f.listErr = status.Error(codes.Unavailable, "down")
-	if err := Sync(ctx, f, []job.Job{zfs}, legacy); err == nil || errors.Is(err, ErrNoSchedules) || len(f.did) != 0 {
+	// A failure to list is an error, and touches nothing.
+	f.did, f.listErr = nil, status.Error(codes.Unavailable, "down")
+	if err := Sync(ctx, f, []job.Job{zfs}); err == nil || len(f.did) != 0 {
 		t.Fatalf("with the runtime down: %v, did %v", err, f.did)
 	}
 }

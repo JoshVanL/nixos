@@ -51,7 +51,7 @@ func RunV2(ctx *workflow.WorkflowContext) (any, error) {
 		log.Printf("Running workflow %s", ctx.ID())
 	}
 
-	var in RunInput
+	var in job.Job
 	if err := ctx.GetInput(&in); err != nil {
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func RunV2(ctx *workflow.WorkflowContext) (any, error) {
 	started := ctx.CurrentTimeUTC()
 	var res systemd.Result
 	err := ctx.CallActivity(RunUnitV1,
-		workflow.WithActivityInput(in.Job),
+		workflow.WithActivityInput(in),
 		workflow.WithActivityRetryPolicy(&workflow.RetryPolicy{
 			MaxAttempts:          3,
 			InitialRetryInterval: time.Minute,
@@ -117,7 +117,7 @@ func RunV2(ctx *workflow.WorkflowContext) (any, error) {
 		return nil, err
 	}
 	notify(ctx, in.Name+" failed", answer.Content)
-	// The diagnosis first, so it is what catalyst-cron ls shows.
+	// The diagnosis first, so it leads the failure that the schedule reports.
 	return nil, fmt.Errorf("%s\n\n%w", answer.Content, err)
 }
 

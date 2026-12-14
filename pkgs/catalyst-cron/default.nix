@@ -1,6 +1,5 @@
 { buildGoModule
 , go_1_26_latest
-, installShellFiles
 , lib
 }:
 
@@ -10,12 +9,6 @@
 
   src = ./.;
   vendorHash = "sha256-EbdTnnoDOsCw9XPG4/2SGmNgrViY9FVceLINtpa8dfo=";
-
-  nativeBuildInputs = [ installShellFiles ];
-  postInstall = ''
-    installShellCompletion --cmd catalyst-cron \
-      --zsh <($out/bin/catalyst-cron completion zsh)
-  '';
 
   meta = with lib; {
     description = "Run systemd units on a cron schedule using workflow schedules on Diagrid Catalyst";

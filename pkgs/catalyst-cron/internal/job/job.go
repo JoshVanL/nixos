@@ -89,14 +89,3 @@ func (j Job) Schedule() string {
 	}
 	return spec
 }
-
-// NextRun is the first cron time after now.
-func (j Job) NextRun(now time.Time) (time.Time, error) {
-	s, err := cron.ParseStandard(j.Cron)
-	if err != nil {
-		return time.Time{}, err
-	}
-	// Cron specs follow the zone of the time given, and the workflow clock is
-	// UTC, so use this machine's local time.
-	return s.Next(now.Local()), nil
-}
