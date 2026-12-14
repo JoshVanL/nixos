@@ -8,7 +8,7 @@ let
   # sandboxes.
   wsConfig = {
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
-    dev.dir = cfg.dev.dir;
+    dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
@@ -128,6 +128,17 @@ in {
         that can change and build this directory, on the right the user's
         own shell on the host, where the build is switched to. Empty for no
         dev window.
+      '';
+    };
+
+    dev.extraRoBinds = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      example = [ "/var/log/journal" ];
+      description = ''
+        Extra host paths to bind read-only into the dev window's sandbox
+        alone: what its session needs to see of the machine it changes, such
+        as the journal. Paths that do not exist are skipped.
       '';
     };
 

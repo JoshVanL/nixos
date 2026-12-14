@@ -30,6 +30,9 @@ type config struct {
 	ReviewAuthors         []string            `json:"reviewAuthors"`         // GitHub logins whose pull requests count as asked of the user when a review is requested of one of their teams
 	Dev                   struct {
 		Dir string `json:"dir"` // where the dev window's Claude and shell run; "" for no dev window
+		// Host paths bound read-only into the dev window's sandbox alone:
+		// what it needs to see of the machine it changes.
+		ExtraRoBinds []string `json:"extraRoBinds"`
 	} `json:"dev"`
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never

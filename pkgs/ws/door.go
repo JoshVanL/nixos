@@ -66,9 +66,27 @@ func doorAllows(args []string) (bool, string) {
 	return true, ""
 }
 
-// serveDoor answers the control sandbox until the listener closes: one
-// command per connection, run as self on the host.
-func serveDoor(l net.Listener, self string) {
+// devDoorAllows is the door of the dev window, which works on ws and so
+// needs to see what ws shows: only commands that read. It changes the
+// machine without permission prompts, so nothing that types into, starts
+// or stops a session, or changes what ws remembers.
+func devDoorAllows(args []string) (bool, string) {
+	first := ""
+	if len(args) > 0 {
+		first = args[0]
+	}
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "log", "peek", "view", "diff", "project", "progress", "help"}, first) {
+		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
+	}
+	if first == "project" && slices.Contains(args[1:], "new") {
+		return false, "ws project new is not available to the dev window; run it in the shell beside it"
+	}
+	return true, ""
+}
+
+// serveDoor answers a sandbox until the listener closes: one command per
+// connection, run as self on the host when allows says so.
+func serveDoor(l net.Listener, self string, allows func([]string) (bool, string)) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -87,7 +105,7 @@ func serveDoor(l net.Listener, self string) {
 			}
 			code := 0
 			var errs bytes.Buffer
-			if ok, why := doorAllows(args); !ok {
+			if ok, why := allows(args); !ok {
 				fmt.Fprintln(&errs, "ws: "+why)
 				code = 2
 			} else {
@@ -121,7 +139,7 @@ const doorEnd = "\x00ws-door-end "
 func throughDoor(sock string, args []string, out, errOut io.Writer) int {
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		fmt.Fprintf(errOut, "ws: the control session's door to ws is closed (%s). Restart it: ws kill control, then ws control\n", err)
+		fmt.Fprintf(errOut, "ws: this session's door to ws is closed (%s). Restart its window: ws kill, then ws control or ws dev\n", err)
 		return 1
 	}
 	defer conn.Close()
@@ -219,7 +237,7 @@ func controlBox(w world, cfg config, home string) error {
 	if err := os.Chmod(sock, 0o600); err != nil {
 		return err
 	}
-	go serveDoor(l, self)
+	go serveDoor(l, self, doorAllows)
 
 	username := os.Getenv("USER")
 	if u, err := user.Current(); err == nil {

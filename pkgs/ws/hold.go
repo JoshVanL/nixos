@@ -80,8 +80,9 @@ func holders(root string) []holder {
 		h.PanePID, _ = strconv.Atoi(f[2])
 		// The pane process is bwrap; its child is the first process inside
 		// the sandbox's namespace. The control session's bwrap is one
-		// further down, under the process that keeps its door (door.go).
-		for pid, depth := f[2], 0; depth < 3; depth++ {
+		// further down, under the process that keeps its door (door.go),
+		// and the dev window's two: its pane runs that process from a shell.
+		for pid, depth := f[2], 0; depth < 4; depth++ {
 			// Of every thread: a child is listed under the thread that
 			// started it, and for a Go program (ws keeping the control
 			// session's door) that need not be the first.

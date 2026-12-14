@@ -62,6 +62,9 @@ Used extensively for per-user packages, shell config, vim plugins, git settings,
 ### Specialisations
 Machines can define specialisations (e.g., `transmit`, `vpn-none`, `vpn-tailscale`, `onthemove`) for runtime-switchable configurations.
 
+### Dev window (`ws dev`)
+A session started by `ws dev` runs in a sandbox on this repo. It can read the host's journal (`journalctl`), unit state (`systemctl status|show|cat`), the bump agents' worktrees (`/var/lib/catalyst-agents`), and the read-only `ws` commands (`ws -1`, `peek`, `log`, `view`, `diff`, `project`, `progress`). It cannot switch the system, change units or run other `ws` commands: those are for the user's shell beside it.
+
 ## Machines
 
 | Machine | Arch | Type | Key Roles |

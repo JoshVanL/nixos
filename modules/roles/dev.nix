@@ -44,6 +44,22 @@ in {
         backupDir = "/persist/home/.local/share/ws";
         # Read-only tokens: sessions draft, they never push or post.
         ownerTokens.diagridio = "GH_TOKEN_DIAGRIDIO";
+        # The dev window's session changes this machine, so it may read how
+        # the machine fares. Nothing here is writable, and no credentials:
+        # /persist stays hidden.
+        dev.extraRoBinds = [
+          # journalctl. Readable through the user's wheel group, which the
+          # sandbox keeps.
+          "/var/log/journal"
+          "/run/log/journal"
+          "/etc/machine-id"
+          # systemctl status, show and cat. Changing a unit needs polkit,
+          # which has no agent in the sandbox.
+          "/run/dbus/system_bus_socket"
+          "/run/systemd"
+          # The bump agents' worktrees.
+          "/var/lib/catalyst-agents"
+        ];
         sandbox = {
           enable = true;
           tokens = {

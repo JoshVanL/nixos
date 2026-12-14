@@ -3223,6 +3223,29 @@ func TestDoor(t *testing.T) {
 			t.Errorf("doorAllows(%q) = %v, want %v", cmd, ok, want)
 		}
 	}
+	// The dev window's door: what reads, and nothing else.
+	for cmd, want := range map[string]bool{
+		"":                 true,
+		"-1":               true,
+		"--json":           true,
+		"peek dev":         true,
+		"log":              true,
+		"project":          true,
+		"project new x y":  false,
+		"send docs hi":     false,
+		"kill docs":        false,
+		"start x":          false,
+		"remind 1h x":      false,
+		"account use work": false,
+		"done x":           false,
+		"--refresh":        false,
+		"__dev-box":        false,
+		"--config /x peek": false,
+	} {
+		if ok, _ := devDoorAllows(strings.Fields(cmd)); ok != want {
+			t.Errorf("devDoorAllows(%q) = %v, want %v", cmd, ok, want)
+		}
+	}
 
 	// Through a real socket, with a stand-in for ws that says what it got.
 	dir := t.TempDir()
@@ -3236,7 +3259,7 @@ func TestDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	go serveDoor(l, self)
+	go serveDoor(l, self, doorAllows)
 	// What it prints and what it warns of come back apart, as they left.
 	var out, errs bytes.Buffer
 	if code := throughDoor(sock, []string{"send", "docs", "two words"}, &out, &errs); code != 3 || out.String() != "ran: send docs two words\n" || errs.String() != "a warning\n" {
@@ -3329,6 +3352,7 @@ func TestDevSandbox(t *testing.T) {
 		filepath.Join(home, "sandbox", ".ws", "push.json"): "keys",
 		filepath.Join(root, "proj", "HANDOVER.md"):         "# task\n",
 		filepath.Join(dir, "flake.nix"):                    "{}\n",
+		filepath.Join(home, "hoststate", "log"):            "a line\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -3346,16 +3370,20 @@ func TestDevSandbox(t *testing.T) {
 		say state 'ls "$HOME/sandbox/.ws"'
 		say persist 'ls /persist'
 		say sudo 'sudo -n true'
-		echo "sandbox=$CDGO_SANDBOX"
+		say read_host 'cat "$HOME/hoststate/log"'
+		say write_host 'touch "$HOME/hoststate/new"'
+		echo "sandbox=$CDGO_SANDBOX door=$WS_DOOR"
 	`
-	args := devSandboxArgs(config{Sandbox: true}, home, "tester", os.Getuid(), root, dir, script)
+	cfg := config{Sandbox: true}
+	cfg.Dev.ExtraRoBinds = []string{filepath.Join(home, "hoststate"), filepath.Join(home, "not-there")}
+	args := devSandboxArgs(cfg, home, "tester", os.Getuid(), root, dir, script, "/run/the-door")
 	// Not a login shell here: the user's own start-up files are not the test's.
 	args[slices.Index(args, "-lic")] = "-c"
 	out, err := exec.Command("bwrap", args...).CombinedOutput()
 	if err != nil {
 		t.Skipf("bwrap does not run here: %s: %s", err, out)
 	}
-	for _, want := range []string{"edit=yes", "handover=yes", "write_workspace=no", "ssh=no", "state=no", "persist=no", "sudo=no", "sandbox=1"} {
+	for _, want := range []string{"edit=yes", "handover=yes", "write_workspace=no", "ssh=no", "state=no", "persist=no", "sudo=no", "read_host=yes", "write_host=no", "sandbox=1 door=/run/the-door"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("want %s in:\n%s", want, out)
 		}
@@ -3370,7 +3398,7 @@ func TestDevSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	args = devSandboxArgs(loadConfig(), realHome, os.Getenv("USER"), os.Getuid(), filepath.Join(realHome, "sandbox", "workspace"), real,
-		`nix build --no-link .#nixosConfigurations.$(hostname).config.system.build.toplevel && echo built=yes; go -C pkgs/ws vet . && echo vet=yes`)
+		`nix build --no-link .#nixosConfigurations.$(hostname).config.system.build.toplevel && echo built=yes; go -C pkgs/ws vet . && echo vet=yes`, "")
 	out, _ = exec.Command("bwrap", args...).CombinedOutput()
 	for _, want := range []string{"built=yes", "vet=yes"} {
 		if !strings.Contains(string(out), want) {

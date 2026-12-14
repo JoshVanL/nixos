@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -14,7 +15,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -121,15 +121,20 @@ const devName = "dev"
 // devSandboxArgs are the bwrap arguments for the dev window's Claude: a
 // sandbox as a workspace gets (sandboxArgs) on the configuration's
 // directory, with the workspaces and ws's settings added read-only, since
-// ws is what it works on.
-func devSandboxArgs(cfg config, home, username string, uid int, root, dir, command string) []string {
+// ws is what it works on. It also gets what the settings name of the host
+// to read (the journal, the state of units), and with door, the socket of
+// its door to ws (devDoorAllows), that too.
+func devSandboxArgs(cfg config, home, username string, uid int, root, dir, command, door string) []string {
 	cfg.ContainersStorageConf = "" // no container store in the repository
 	args := sandboxArgs(cfg, home, username, uid, dir, false)
 	args = args[:slices.Index(args, "--chdir")]
-	for _, p := range []string{root, "/etc/ws"} {
-		if exists("", p) {
+	for _, p := range append([]string{root, "/etc/ws", door}, cfg.Dev.ExtraRoBinds...) {
+		if p != "" && exists("", p) {
 			args = append(args, "--ro-bind", p, p)
 		}
+	}
+	if door != "" {
+		args = append(args, "--setenv", "WS_DOOR", door)
 	}
 	return append(args,
 		"--chdir", dir,
@@ -141,8 +146,8 @@ func devSandboxArgs(cfg config, home, username string, uid int, root, dir, comma
 	)
 }
 
-// devBox replaces this process with the dev window's sandbox. It is what
-// the dev holder's first pane runs.
+// devBox opens the dev window's door to ws, then runs its sandbox until
+// that ends. It is what the dev holder's first pane runs.
 func devBox(w world, cfg config, home, dir string) error {
 	if !cfg.Sandbox {
 		return fmt.Errorf("cdgo sandbox is not enabled on this machine")
@@ -182,8 +187,29 @@ func devBox(w world, cfg config, home, dir string) error {
 	if u, err := user.Current(); err == nil {
 		username = u.Username
 	}
-	args := append([]string{"bwrap"}, devSandboxArgs(cfg, home, username, os.Getuid(), w.root, dir, command)...)
-	return syscall.Exec(bwrap, args, env)
+	self, err := exec.LookPath("ws")
+	if err != nil {
+		if self, err = os.Executable(); err != nil {
+			return err
+		}
+	}
+	door := filepath.Join(runDir(), "dev-door.sock")
+	_ = os.Remove(door) // left by a dev window that was killed
+	l, err := net.Listen("unix", door)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(door)
+	defer l.Close()
+	if err := os.Chmod(door, 0o600); err != nil {
+		return err
+	}
+	go serveDoor(l, self, devDoorAllows)
+
+	cmd := exec.Command(bwrap, devSandboxArgs(cfg, home, username, os.Getuid(), w.root, dir, command, door)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = env
+	return cmd.Run()
 }
 
 // hostHolder reports whether a holder is one of ws's own windows on the
