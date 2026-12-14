@@ -1362,6 +1362,20 @@ own review workspace. With none running, this starts one on the pull request
 					}
 				}
 				m = prRE.FindStringSubmatch(pr)
+				// A pull request of a project with tasks is its manager's to
+				// hand out: asked by the user, the round goes to the manager,
+				// which gives it to the task. (Asked by the manager itself, it
+				// goes on to the task below.)
+				if os.Getenv(fromProjectEnv) == "" {
+					st, _ := loadState(statePath)
+					if mgr := managerOfPR(root, pr, readProjects(root), st); mgr != "" {
+						if err := send(root, sessionsDir, home, mgr, "Josh asks for a review round on "+pr+" ("+url+"): give it to its task (ws review "+pr+"), and say with ws status when its result is ready for him."); err != nil {
+							return fmt.Errorf("%s belongs to the project %s, whose manager could not be asked: %w (ws start %s starts it)", pr, mgr, err, mgr)
+						}
+						fmt.Printf("asked %s, the manager of its project, for a round on %s\n", mgr, pr)
+						return nil
+					}
+				}
 				own, err := ownPR(pr)
 				if err != nil {
 					return err

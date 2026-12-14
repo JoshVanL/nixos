@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -227,6 +228,11 @@ func setManagers(w world, names []string, on bool) error {
 		if _, ok := ps[name]; !ok && on {
 			return fmt.Errorf("%s is not a project: ws project new %s '<goal>' makes it one", name, name)
 		}
+		if on && !st.Managers[name] {
+			// Its door opens when its sandbox starts: ws watch restarts a
+			// running one for it once it is idle, as for new instructions.
+			fmt.Fprintf(os.Stderr, "%s is a manager. A session running there gets its door at its next start: ws restarts it by itself once it is idle (ws reload %s does it now).\n", name, name)
+		}
 		if on {
 			st.Managers[name] = true
 		} else {
@@ -277,6 +283,21 @@ func setTasks(w world, name string, workspaces []string, add bool) error {
 	return st.save(w.statePath)
 }
 
+// pullRef finds the pull requests a text names: "#123" or ".../pull/123".
+var pullRef = regexp.MustCompile(`(?:/pull/|#)([0-9]+)\b`)
+
+// managerOfPR is the project whose manager hands out the work on a pull
+// request: one that names it in a wave and has tasks. One that does all
+// its work in its own workspace is reached as any session is.
+func managerOfPR(root, pr string, ps map[string]project, st state) string {
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		if _, named := ps[name].names(pr); named && len(tasksOf(root, ps[name], st)) > 0 {
+			return name
+		}
+	}
+	return ""
+}
+
 // controlDoorAllows is the control session's door: what it may run at all
 // (doorAllows), less directing a project's tasks or pull requests, which
 // goes through the project's manager.
@@ -289,6 +310,17 @@ func controlDoorAllows(w world) func([]string) (bool, string) {
 			return true, ""
 		}
 		target := doorTarget(args)
+		// A session started on several pull requests is a project being
+		// made by hand, with no manager and no tasks: make it one.
+		if ps := readProjects(w.root); args[0] == "start" && target != "" && ps[target].Name == "" {
+			seen := map[string]bool{}
+			for _, m := range pullRef.FindAllStringSubmatch(strings.Join(args[1:], " "), -1) {
+				seen[m[1]] = true
+			}
+			if len(seen) > 1 {
+				return false, fmt.Sprintf("several pull requests that belong together are a project, whose manager gives each to a task: ws project new %s '<the goal>' --pr <owner/repo#n> --pr ... then ws start %s -p '<what is wanted>'", target, target)
+			}
+		}
 		if target == "" {
 			return false, "ws " + args[0] + " needs the name right after it, before any option: ws " + args[0] + " <name> ..."
 		}
@@ -296,14 +328,7 @@ func controlDoorAllows(w world) func([]string) (bool, string) {
 		st, _ := loadState(w.statePath)
 		manager := managerOf(w.root, target, ps, st)
 		if pr, isPR := prKey(target); isPR && manager == "" {
-			for _, name := range slices.Sorted(maps.Keys(ps)) {
-				// Only where the project has tasks: one that does all its
-				// work in its own workspace is reached as before.
-				if _, named := ps[name].names(pr); named && len(tasksOf(w.root, ps[name], st)) > 0 {
-					manager = name
-					break
-				}
-			}
+			manager = managerOfPR(w.root, pr, ps, st)
 		}
 		if manager == "" {
 			return true, ""

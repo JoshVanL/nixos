@@ -87,7 +87,8 @@ func (s screen) grouped(rs []row, footer []string) (lines []string, rowOf []int)
 		g := &treeGroup{title: v.Name, note: wave, project: true, rank: last, first: -1}
 		listed := map[string]bool{}
 		for i, r := range rs {
-			if r.Project != v.Name {
+			// Its own rows, and its tasks: the workspaces its manager directs.
+			if r.Project != v.Name && r.TaskOf != v.Name {
 				continue
 			}
 			inProject[rowKey(r)] = true
@@ -98,6 +99,14 @@ func (s screen) grouped(rs []row, footer []string) (lines []string, rowOf []int)
 				continue
 			}
 			if r.Kind == "github" {
+				add(g, i, r.Name(), tag(r, nil))
+				continue
+			}
+			if r.TaskOf == v.Name {
+				// Reviewing a pull request listed here: part of that row.
+				if r.Parent != "" && leads[r.Parent] {
+					continue
+				}
 				add(g, i, r.Name(), tag(r, nil))
 				continue
 			}
@@ -599,7 +608,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 
 // projectRowsOf is a row per project, to list and act on the projects
 // themselves: the project's own row when it has one, else one made for its
-// workspace. Those that need the user come first. Done projects are left
+// workspace. In the order of the time column, the latest first. Done projects are left
 // out unless all is set.
 func projectRowsOf(views []projectView, rs []row, all bool) []row {
 	var out []row
@@ -614,7 +623,9 @@ func projectRowsOf(views []projectView, rs []row, all bool) []row {
 		r.Parent, r.Lead = "", false
 		out = append(out, r)
 	}
-	slices.SortStableFunc(out, func(a, b row) int { return levelRank(a.Level) - levelRank(b.Level) })
+	// By the time column, the latest first: the projects that moved most
+	// recently are the ones in hand. The dot still says which need the user.
+	slices.SortStableFunc(out, func(a, b row) int { return b.since().Compare(a.since()) })
 	return out
 }
 
@@ -1089,7 +1100,9 @@ func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf [
 		put(-1, s.paint(dim, "No tasks yet."))
 	}
 	put(-1, "")
-	put(-1, s.paint(dim, "enter opens a row · esc back to the projects"))
+	if !s.phone {
+		put(-1, s.paint(dim, "enter opens a row · esc back to the projects"))
+	}
 	for _, f := range footer {
 		if s.width > 0 {
 			f = short(f, s.width)

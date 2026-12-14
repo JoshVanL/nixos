@@ -74,8 +74,10 @@ func ansiHTML(line string) template.HTML {
 	return template.HTML(out.String())
 }
 
-// phoneViews are the views the page offers, as screen.view and its title.
-var phoneViews = [][2]string{{"progress", "Progress"}, {"projects", "Projects"}, {"inbox", "Inbox"}, {"accounts", "Accounts"}, {"reminders", "Reminders"}, {"tree", "Grouped"}, {"recents", "Recents"}, {"", "Urgency"}}
+// phoneViews are the views the page offers, as screen.view and its title,
+// in the order of the tab bar: where the work is first. The control Claude
+// has its tab after Projects, and the dev window the last (server.data).
+var phoneViews = [][2]string{{"inbox", "Inbox"}, {"projects", "Projects"}, {"progress", "Progress"}, {"reminders", "Reminders"}, {"recents", "Recents"}, {"tree", "Grouped"}, {"", "Urgency"}, {"accounts", "Accounts"}}
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.
@@ -131,8 +133,8 @@ func (s *server) rows(now time.Time) ([]row, []projectView, []string) {
 }
 
 type phoneTab struct {
-	ID, Name string
-	On       bool
+	ID, Name, Href string
+	On             bool
 }
 
 // phonePill is a piece of a row's tag, with its colour's class.
@@ -147,6 +149,15 @@ type phoneLine struct {
 	Href, Name, Age, Why, Level string
 	Indent                      bool // a row under its project
 	Segs                        []phonePill
+}
+
+// phoneProject is the head of a project's own page: what it is for, where
+// it stands, and a box to write to its manager.
+type phoneProject struct {
+	Name, Goal string
+	Segs       []phonePill
+	Key        string // the manager's row, to send it a message
+	Manager    string // its sandbox, "" when it has no session running
 }
 
 type phoneField struct {
@@ -168,7 +179,10 @@ type phoneRow struct {
 	// The user's step for it, what the phone says to do about it, and
 	// whether that waits for the desk.
 	Step, StepNote string
-	AtDesk         bool
+	// For a task: whose it is. For a manager: its tasks, as cards.
+	TaskNote string
+	Tasks    []phoneLine
+	AtDesk   bool
 }
 
 // pills is a row's tag as coloured pills.
@@ -199,6 +213,7 @@ type phoneData struct {
 	Tabs               []phoneTab
 	Lines              []phoneLine
 	Row                *phoneRow
+	Project            *phoneProject
 }
 
 func (s *server) data(title, view string) phoneData {
@@ -206,8 +221,14 @@ func (s *server) data(title, view string) phoneData {
 	if loadConfig().Dev.Dir != "" {
 		d.Dev = devName
 	}
-	for _, v := range phoneViews {
-		d.Tabs = append(d.Tabs, phoneTab{ID: v[0], Name: v[1], On: v[0] == view && title == "ws"})
+	for i, v := range phoneViews {
+		d.Tabs = append(d.Tabs, phoneTab{ID: v[0], Name: v[1], Href: "/?v=" + v[0], On: v[0] == view && title == "ws"})
+		if i == 1 { // after Inbox and Projects: the one to talk to about all of it
+			d.Tabs = append(d.Tabs, phoneTab{Name: "Control", Href: "/row?k=" + controlName, On: title == controlName})
+		}
+	}
+	if d.Dev != "" {
+		d.Tabs = append(d.Tabs, phoneTab{Name: "Dev", Href: "/row?k=" + devName, On: title == devName})
 	}
 	return d
 }
@@ -229,8 +250,34 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	rs, views, warn := s.rows(now)
 	// As wide as a phone held upright shows in the list's type.
 	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now), root: s.w.root, phone: true}
+	// One project from the inside (?p=): its manager, tasks and pull
+	// requests, as the terminal's Projects tab shows on Enter.
+	var inside *phoneProject
+	if p := req.URL.Query().Get("p"); view == "projects" && slices.ContainsFunc(views, func(v projectView) bool { return v.Name == p }) {
+		inside = &phoneProject{Name: p}
+	}
 	switch view {
 	case "projects":
+		if inside != nil {
+			sc.project = inside.Name
+			rs = slices.DeleteFunc(slices.Clone(rs), func(r row) bool { return partOf(r, inside.Name) == 0 })
+			slices.SortStableFunc(rs, func(a, b row) int { return partOf(a, inside.Name) - partOf(b, inside.Name) })
+			lead := row{Project: inside.Name}
+			if i := slices.IndexFunc(rs, func(r row) bool { return partOf(r, inside.Name) == 1 }); i >= 0 {
+				lead = rs[i]
+				inside.Key = rowKey(lead)
+				if lead.State != "waiting" { // a question takes keys, on its own page
+					inside.Manager = lead.Sandbox
+				}
+			}
+			inside.Segs = pills(projectTag(lead, views))
+			for _, v := range views {
+				if v.Name == inside.Name {
+					inside.Goal = v.Goal
+				}
+			}
+			break
+		}
 		rs = projectRowsOf(views, rs, sc.all)
 	case "recents":
 		st, _ := loadState(s.w.statePath)
@@ -250,6 +297,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	}
 	d.Note = req.URL.Query().Get("note")
 	d.IsList = true
+	d.Project = inside
 	// The terminal's layout gives the order and the headings; each row is
 	// drawn as a card, once, however many lines it took there.
 	drawn := map[int]bool{}
@@ -270,7 +318,12 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 			// What each view says of a row, as the terminal's does.
 			name, segs, since := r.Name(), tag(r, kids), r.since()
 			reason := why(r, kids)
+			href := "/row?k=" + url.QueryEscape(rowKey(r))
+			// The project its work is part of, where the view does not
+			// say so already.
+			project := projectFor(r, kids)
 			switch {
+			case inside != nil:
 			case view == "inbox":
 				// As the terminal's Inbox: the step first, then a few words.
 				// Only that pill: the rest is on the row's own page.
@@ -279,9 +332,14 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 					colour = dim
 				}
 				segs = []seg{{step, colour}}
+				if project != "" {
+					segs = append([]seg{{project, magenta}}, segs...)
+				}
 				reason = gist(r, kids)
 			case view == "projects":
+				// Into the project: its manager's own page is in there.
 				segs = projectTag(r, views)
+				href = "/?v=projects&p=" + url.QueryEscape(r.Project)
 			case view == "reminders":
 				segs = reminderTag(r, now)
 			case view == "recents" && j < len(sc.recent):
@@ -294,14 +352,18 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 				own := r
 				own.WavesTotal = 0
 				segs = tag(own, nil)
+			case view == "tree" && indent: // under its project's heading
+			case project != "":
+				segs = append([]seg{{project, magenta}}, segs...)
 			}
 			age := ago(now.Sub(since))
 			if left := since.Sub(now); r.Kind == "reminder" && left > 0 {
 				age = until(left)
 			}
-			d.Lines = append(d.Lines, phoneLine{Card: true, Href: "/row?k=" + url.QueryEscape(rowKey(r)),
+			d.Lines = append(d.Lines, phoneLine{Card: true, Href: href,
 				Name: name, Age: age, Why: reason, Level: r.Level, Segs: pills(segs), Indent: indent})
 		case strings.TrimSpace(plain) == "":
+		case inside != nil && strings.HasPrefix(plain, inside.Name): // its name and goal: the page's own head
 		case plain == strings.ToUpper(plain) && !strings.ContainsAny(plain, "·%"): // NEEDS YOU, REVIEWS, ...
 			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(strings.TrimSpace(l)), Head: true})
 		default:
@@ -367,7 +429,29 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	add("Why", why(r, kidsOf(rs, r)))
 	add("Its next step for you", r.NextStep)
 	add("Title", r.Title)
-	add("Project", r.Project)
+	// The project its work is part of, as a way to that project's page.
+	project := projectFor(r, kidsOf(rs, r))
+	hasTasks := func(name string) bool {
+		return name != "" && slices.ContainsFunc(rs, func(t row) bool { return t.TaskOf == name })
+	}
+	if project != "" {
+		p.Fields = append(p.Fields, phoneField{"Project", template.HTML(`<a style="text-decoration:underline" href="/?v=projects&amp;p=` +
+			url.QueryEscape(project) + `">` + html.EscapeString(project) + `</a>`)})
+	}
+	if r.TaskOf != "" {
+		p.TaskNote = "A task of " + r.TaskOf + ". Its manager directs it; what you write here goes straight to this task."
+	}
+	// A manager's page lists its tasks.
+	if r.Kind != "github" && r.Project != "" && r.Project == r.Workspace {
+		for _, t := range rs {
+			if t.TaskOf != r.Project {
+				continue
+			}
+			tk := kidsOf(rs, t)
+			p.Tasks = append(p.Tasks, phoneLine{Card: true, Href: "/row?k=" + url.QueryEscape(rowKey(t)), Name: t.Name(),
+				Age: ago(now.Sub(t.since())), Why: why(t, tk), Level: t.Level, Segs: pills(tag(t, tk))})
+		}
+	}
 	add("Reviews", r.ReviewOf)
 	for _, pr := range []string{r.PR, r.ReviewOf, r.SaidPR} {
 		if v, ok := s.reviewing.Load(pr); ok && pr != "" {
@@ -410,7 +494,12 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 		p.Actions = append(p.Actions, phoneAction{"done", "", "Done"}, phoneAction{"snooze", "", "Snooze 1h"})
 	}
 	if r.PR != "" || r.ReviewOf != "" {
-		p.Actions = append(p.Actions, phoneAction{"review", "", "Review round"})
+		// A project with tasks hands the round out itself (ws review).
+		label := "Review round"
+		if hasTasks(project) {
+			label = "Ask its manager for a review round"
+		}
+		p.Actions = append(p.Actions, phoneAction{"review", "", label})
 	}
 	if r.Sandbox != "" && r.State != "waiting" {
 		p.Actions = append(p.Actions, phoneAction{"next", "", "Ask for my next steps"})

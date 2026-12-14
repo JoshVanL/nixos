@@ -213,6 +213,22 @@ func popup(note string) (urgency, title, body string) {
 	return "normal", "ws", note
 }
 
+// withProject starts a note about a task, or a project's pull request,
+// with the project it is part of: a batch of them reads as one piece of
+// work, on the desktop and on the phone.
+func withProject(title, body string, rs []row) string {
+	for _, r := range rs {
+		if r.Name() != title {
+			continue
+		}
+		if p := projectFor(r, kidsOf(rs, r)); p != "" && !strings.Contains(body, p) {
+			return strings.TrimSuffix(p+" · "+body, " · ")
+		}
+		break
+	}
+	return body
+}
+
 // withPRTitle puts a pull request's title first in a notification about it,
 // or about the session working on or reviewing it: "dapr/dapr#10152" or a
 // workspace's name alone does not say what the change is. The session's
@@ -465,6 +481,7 @@ func watch(w world, home string) {
 			// Best effort: a missing notification daemon must not stop the bar.
 			urgency, title, body := popup(note)
 			body = withPRTitle(title, body, rs, gh)
+			body = withProject(title, body, rs)
 			_ = exec.Command("notify-send", "--app-name=ws", "--urgency="+urgency, "--", title, body).Run()
 			// And to the phone, beside the loop: the network may be slow.
 			if idle, known := desktopIdle(); toPhone(cfg.Phone, urgency, idle, known) {

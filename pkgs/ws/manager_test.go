@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,25 +111,29 @@ func TestManager(t *testing.T) {
 
 	control := controlDoorAllows(w)
 	for cmd, want := range map[string]bool{
-		"send proj pick this up":   true,
-		"send other hello":         true,
-		"send dapr-pr-1 hello":     false,
-		"send -- dapr-pr-1 hello":  false,
-		"start -p more research":   false,
-		"--json account":           false,
-		"--json --refresh":         true,
-		"next research":            false,
-		"start research -p more":   false,
-		"review dapr/dapr#2":       false,
-		"review dapr/dapr#7":       true, // its project has no tasks: reached as before
-		"review dapr/dapr#9":       true,
-		"log dapr-pr-1":            true,
-		"peek research":            true,
-		"project add proj other":   true,
-		"send dev hello":           false,
-		"post dapr/dapr#1":         false,
-		"start proj":               true,
-		"prep dapr/dapr#1 -- -x y": false,
+		"send proj pick this up":  true,
+		"send other hello":        true,
+		"send dapr-pr-1 hello":    false,
+		"send -- dapr-pr-1 hello": false,
+		"start -p more research":  false,
+		"--json account":          false,
+		"--json --refresh":        true,
+		"next research":           false,
+		"start research -p more":  false,
+		"review dapr/dapr#2":      false,
+		"review dapr/dapr#7":      true, // its project has no tasks: reached as before
+		"review dapr/dapr#9":      true,
+		"log dapr-pr-1":           true,
+		"peek research":           true,
+		"project add proj other":  true,
+		"send dev hello":          false,
+		"post dapr/dapr#1":        false,
+		"start proj":              true,
+		"start batch docs -p get-#1719-and-#1730-merged":                        false, // a project by hand
+		"start batch docs -p look-at-https://github.com/o/r/pull/5-and-/pull/6": false,
+		"start batch docs -p fix-#1719":                                         true,
+		"start proj -p do-#1-and-#2":                                            true, // its manager
+		"prep dapr/dapr#1 -- -x y":                                              false,
 	} {
 		ok, why := control(strings.Fields(cmd))
 		if ok != want {
@@ -400,5 +406,171 @@ func TestNewProjectWithPulls(t *testing.T) {
 	// Control is then sent to the manager for them.
 	if ok, why := controlDoorAllows(w)(strings.Fields("prep diagridio/docs#1730")); ok || !strings.Contains(why, "ws send round") {
 		t.Errorf("control prep of a pull request of the project: %v %s", ok, why)
+	}
+}
+
+// The phone pages show which project a row's work is part of, a page for
+// a project from the inside, and send a review round to its manager.
+func TestPhoneProjects(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", SessionID: "m", Workspace: "fairness", Sandbox: "fairness", Project: "fairness", State: "idle", Level: quiet, Since: now, Lead: true},
+		{Kind: "session", SessionID: "t", Workspace: "dapr-pr-1", Sandbox: "dapr-pr-1", State: "idle", Level: act, Since: now, Line: "review staged", TaskOf: "fairness"},
+		{Kind: "github", PR: "dapr/dapr#2", Level: act, Since: now, Project: "fairness", Parent: "fairness", Reason: "review requested"},
+		{Kind: "session", SessionID: "a", Workspace: "alone", Sandbox: "alone", State: "idle", Level: act, Since: now, Line: "a question"},
+	}
+	writeSnapshot(snapshot{At: now, Rows: rs, Views: []projectView{{Name: "fairness", Goal: "Fair queues"}}})
+	var ran [][]string
+	s := &server{w: world{root: root, statePath: filepath.Join(home, "state.json")}, token: "tok", run: func(args ...string) (string, error) {
+		ran = append(ran, args)
+		return "", nil
+	}}
+	get := func(path string) string {
+		rec := httptest.NewRecorder()
+		s.list(rec, httptest.NewRequest("GET", path, nil))
+		return rec.Body.String()
+	}
+	card := func(page, name string) string { // the card of a row, to its end
+		i := strings.Index(page, `<span class="name">`+name+`</span>`)
+		if i < 0 {
+			return ""
+		}
+		rest := page[i:]
+		return rest[:strings.Index(rest, "</a>")]
+	}
+
+	// The tab bar: where the work is first.
+	inbox := get("/")
+	if a, b, c := strings.Index(inbox, ">Inbox</a>"), strings.Index(inbox, ">Projects</a>"), strings.Index(inbox, ">Control</a>"); a < 0 || a > b || b > c || c > strings.Index(inbox, ">Progress</a>") {
+		t.Errorf("tab order: Inbox %d, Projects %d, Control %d", a, b, c)
+	}
+	if c := card(inbox, "dapr-pr-1"); !strings.Contains(c, `<span class="pill m">fairness</span>`) {
+		t.Errorf("the task's card has no project: %s", c)
+	}
+	if c := card(inbox, "alone"); c == "" || strings.Contains(c, "fairness") {
+		t.Errorf("the card of a row of no project: %q", c)
+	}
+
+	// The Projects tab leads into the project, not to its session.
+	if page := get("/?v=projects"); !strings.Contains(page, `href="/?v=projects&amp;p=fairness"`) {
+		t.Errorf("no link into the project:\n%s", page[strings.Index(page, `id="list"`):])
+	}
+	in := get("/?v=projects&p=fairness")
+	for _, want := range []string{"Fair queues", "MANAGER", "TASKS", `<span class="name">dapr-pr-1</span>`, "PULL REQUESTS", `<span class="name">dapr/dapr#2</span>`, "Message the manager of fairness", "‹ Projects"} {
+		if !strings.Contains(in, want) {
+			t.Errorf("the project's page lacks %q", want)
+		}
+	}
+	if strings.Contains(in, `<span class="name">alone</span>`) || strings.Contains(in, "esc back") {
+		t.Error("the project's page lists a row of no project, or the terminal's hint")
+	}
+	if page := get("/?v=projects&p=nonesuch"); !strings.Contains(page, `href="/?v=projects&amp;p=fairness"`) {
+		t.Error("an unknown project did not fall back to the list of projects")
+	}
+
+	// A task's page says whose it is, with the way there; a manager's
+	// lists its tasks.
+	row := func(k string) string {
+		rec := httptest.NewRecorder()
+		s.rowPage(rec, httptest.NewRequest("GET", "/row?k="+url.QueryEscape(k), nil))
+		return rec.Body.String()
+	}
+	task := row(rowKey(rs[1]))
+	if !strings.Contains(task, `href="/?v=projects&amp;p=fairness"`) || !strings.Contains(task, "A task of fairness") {
+		t.Errorf("the task's page:\n%s", task[strings.Index(task, "<main>"):])
+	}
+	if mgr := row(rowKey(rs[0])); !strings.Contains(mgr, "Its tasks") || !strings.Contains(mgr, `<span class="name">dapr-pr-1</span>`) {
+		t.Error("the manager's page does not list its tasks")
+	}
+	if pr := row(rowKey(rs[2])); !strings.Contains(pr, "Ask its manager for a review round") {
+		t.Error("a managed project's pull request offers a plain review round")
+	}
+
+	// In the grouped view a task is under its project, and a note about
+	// it names the project.
+	lines, _ := screen{now: now, width: 100, view: "tree", views: []projectView{{Name: "fairness"}}}.grouped(rs, nil)
+	page := strings.Join(lines, "\n")
+	if at, other := strings.Index(page, "dapr-pr-1"), strings.Index(page, "OTHER"); at < 0 || (other >= 0 && at > other) {
+		t.Errorf("the task is not under its project:\n%s", page)
+	}
+	if got := withProject("dapr-pr-1", "review staged", rs); got != "fairness · review staged" {
+		t.Errorf("withProject = %q", got)
+	}
+	if got := withProject("alone", "a question", rs); got != "a question" {
+		t.Errorf("withProject for a row of no project = %q", got)
+	}
+}
+
+// A review round the user asks for on a pull request of a project with
+// tasks is the manager's to hand out.
+func TestManagerOfPR(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	for _, d := range []string{"round", "docs-pr-1719", "solo"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	if err := newProject(root, "round", "Docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := newProject(root, "solo", "Alone", []string{"o/r#7"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := setManagers(w, []string{"round", "solo"}, true); err != nil {
+		t.Fatal(err)
+	}
+	ps := readProjects(root)
+	st, _ := loadState(w.statePath)
+	for pr, want := range map[string]string{"diagridio/docs#1719": "round", "diagridio/docs#1730": "round", "o/r#7": "", "o/r#8": ""} {
+		if got := managerOfPR(root, pr, ps, st); got != want {
+			t.Errorf("managerOfPR(%s) = %q, want %q", pr, got, want)
+		}
+	}
+}
+
+// A project made a manager while its sandbox runs is restarted for its
+// door, once, and not while the door is there.
+func TestNeedsDoor(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	root := t.TempDir()
+	for _, d := range []string{"proj", "plain"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# Goal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	h := holder{Name: "proj", Workspace: "proj"}
+	if needsDoor(root, h, state{}, now) {
+		t.Error("a project nobody made a manager is restarted for a door")
+	}
+	st := state{Managers: map[string]bool{"proj": true, "plain": true}}
+	if !needsDoor(root, h, st, now) {
+		t.Error("a manager with no door is left as it is")
+	}
+	if needsDoor(root, holder{Name: "plain", Workspace: "plain"}, st, now) {
+		t.Error("a workspace with no PROJECT.md is restarted for a door")
+	}
+	st.Reloaded = map[string]reloaded{"proj": {At: now.Add(-time.Minute).UnixMilli()}}
+	if needsDoor(root, h, st, now) {
+		t.Error("restarted a minute ago, and again")
+	}
+	st.Reloaded = nil
+	sock := projectDoorPath(filepath.Join(root, "proj"))
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if needsDoor(root, h, st, now) {
+		t.Error("a manager with its door is restarted")
 	}
 }

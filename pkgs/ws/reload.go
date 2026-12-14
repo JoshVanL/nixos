@@ -222,7 +222,7 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 		return nil, of, blocked, want // without the record of restarts, restart nothing
 	}
 	for _, h := range holders(w.root) {
-		if !stale(h, want, st) {
+		if !stale(h, want, st) && !needsDoor(w.root, h, st, now) {
 			continue
 		}
 		in := sessionsIn(h, w.sessionsDir)
@@ -273,6 +273,20 @@ func reloadAll(w world, home string, names []string) error {
 		return fmt.Errorf("%d did not start again", failed)
 	}
 	return nil
+}
+
+// needsDoor reports whether a sandbox is that of a project made a manager
+// after it started: its door to ws is opened when it starts, so it is
+// restarted for it, as for new instructions. Not twice in a short while: a
+// door that will not open must not become restarting it over and over.
+func needsDoor(root string, h holder, st state, now time.Time) bool {
+	if h.Workspace == "" || !st.Managers[h.Workspace] || !exists(root, filepath.Join(h.Workspace, "PROJECT.md")) {
+		return false
+	}
+	if _, err := os.Stat(projectDoorPath(filepath.Join(root, h.Workspace))); err == nil {
+		return false
+	}
+	return now.Sub(time.UnixMilli(st.Reloaded[h.Workspace].At)) > 10*time.Minute
 }
 
 // stale reports whether a sandbox runs on instructions other than want and

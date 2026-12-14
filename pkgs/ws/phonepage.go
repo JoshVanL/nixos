@@ -26,6 +26,7 @@ nav a.on{color:var(--fg);box-shadow:inset 0 -3px var(--yellow)}
 .note{background:var(--green);color:#1d2021;font-weight:600;padding:.8em 1em;position:sticky;top:2.9em;z-index:2}
 .note.bad{background:var(--red)}
 #list{padding:.5em .6em 2em}
+.proj~#list{padding-bottom:6em}.proj{padding:.8em .9em 0}.proj h1{font-size:1.25em;margin:.3em 0 .2em;word-break:break-word}.proj p{margin:.2em 0 .5em}
 .head{color:var(--dim);font-size:.8em;font-weight:700;letter-spacing:.06em;margin:1.2em .3em .4em;text-transform:uppercase}
 .info{color:var(--dim);font-size:.85em;margin:.3em .3em;white-space:pre-wrap;word-break:break-word}
 .mono{font:12px ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;padding:.15em .4em}
@@ -201,7 +202,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json">
 <title>{{.Title}}</title><style>{{.CSS}}</style></head><body>
-<nav><a href="/row?k={{.Control}}"{{if eq .Title .Control}} class="on"{{end}}>Control</a>{{if .Dev}}<a href="/row?k={{.Dev}}"{{if eq .Title .Dev}} class="on"{{end}}>Dev</a>{{end}}{{range .Tabs}}<a href="/?v={{.ID}}"{{if .On}} class="on"{{end}}>{{.Name}}</a>{{end}}</nav>
+<nav>{{range .Tabs}}<a href="{{.Href}}"{{if .On}} class="on"{{end}}>{{.Name}}</a>{{end}}</nav>
 <script>
 // Before anything is drawn: the tab bar is put where the tab in use is in
 // sight, and the page takes the side it slides in from. Done later, both
@@ -213,6 +214,10 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 </script>
 {{if .Note}}<div class="note{{if .Bad}} bad{{end}}">{{.Note}}</div>{{end}}
 {{if .PushKey}}<div id="push" hidden style="padding:.8em .8em 0"><button class="go" onclick="wsPush()">Turn on notifications</button> <span class="d" id="pushwhy"></span></div>{{end}}
+{{with .Project}}<div class="proj"><a class="d" href="/?v=projects">‹ Projects</a>
+<h1>{{.Name}}</h1>{{if .Goal}}<p>{{.Goal}}</p>{{end}}
+<div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
+{{if not .Manager}}<p class="d">{{if .Key}}Its manager is not at its prompt: open it under Manager below.{{else}}Its manager has no session. Start it at the desk, or ask Control.{{end}}</p>{{end}}</div>{{end}}
 {{if .IsList}}<div id="list" data-live="always">
 {{range .Lines}}{{if .Card}}<a class="card {{.Level}}{{if .Indent}} in{{end}}" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span><span class="age">{{.Age}}</span></div>
 <div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>{{if .Why}}<div class="why">{{.Why}}</div>{{end}}</a>
@@ -220,6 +225,8 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 {{else if .Mono}}<div class="mono">{{.HTML}}</div>
 {{else}}<div class="info">{{.HTML}}</div>{{end}}{{end}}
 </div>{{end}}
+{{with .Project}}{{if .Manager}}<div class="bar" id="bar" data-live="idle"><form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.Key}}"><input type="hidden" name="a" value="send">
+<div class="row"><textarea name="text" rows="1" placeholder="Message the manager of {{.Name}}"></textarea><button class="go">Send</button></div></form></div>{{end}}{{end}}
 {{if .StartControl}}<main><h1>Control</h1>
 <p class="d">The control Claude is not running. It sees every session and helps you decide what to do next.</p>
 <div class="chips"><form method="post" action="/do"><input type="hidden" name="token" value="{{.Token}}"><input type="hidden" name="k" value="{{.Control}}"><input type="hidden" name="a" value="control"><button class="go">Start the control Claude</button></form></div>
@@ -229,8 +236,11 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <h1>{{.Name}}</h1>
 <div class="pills">{{if .Step}}<span class="pill {{if .AtDesk}}d{{else}}y{{end}}">{{.Step}}</span>{{end}}{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
 {{if .StepNote}}<p class="d">{{.StepNote}}</p>{{end}}
+{{if .TaskNote}}<p class="d">{{.TaskNote}}</p>{{end}}
 {{if .Fields}}<div class="sec">Where it stands</div><dl class="box kv">{{range .Fields}}<dt>{{.K}}</dt><dd>{{.V}}</dd>{{end}}</dl>{{end}}
 {{if .Link}}<div class="chips"><a href="{{.Link}}"><button type="button">Open on GitHub</button></a></div>{{end}}
+{{if .Tasks}}<div class="sec">Its tasks</div>{{range .Tasks}}<a class="card {{.Level}}" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span><span class="age">{{.Age}}</span></div>
+<div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>{{if .Why}}<div class="why">{{.Why}}</div>{{end}}</a>{{end}}{{end}}
 </div>
 <div id="out" data-live="always">
 {{if .Last}}<div class="sec">Claude's last message</div><div class="box msg">{{.LastHTML}}</div>{{end}}
