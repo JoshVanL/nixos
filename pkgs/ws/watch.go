@@ -300,6 +300,12 @@ func bar(c map[string]int, now time.Time) string {
 
 func watch(w world, home string) {
 	wt := &watcher{root: w.root, status: map[string]string{}, level: map[string]string{}, warned: map[string]bool{}}
+	// The build that runs now is the one sandboxes are to follow (live.go).
+	if self, err := os.Executable(); err == nil {
+		if err := noteLive(w.root, self); err != nil {
+			fmt.Fprintf(os.Stderr, "live: %s\n", err)
+		}
+	}
 	accs := accounts{home: home, whois: tokenOwner}
 	var usageAt time.Time
 	var usageText string

@@ -204,3 +204,47 @@ func TestTierGoesWithItsStep(t *testing.T) {
 		t.Errorf("a decision kept a tier: %+v", got)
 	}
 }
+
+// A brief and a tier are added to the standing status, which keeps its
+// step, what to push and next step, and counts as said in this turn.
+func TestAddBrief(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	if err := addBrief(dir, "low", "brief-1.md", now); err == nil {
+		t.Fatal("added to no status")
+	}
+	statusHook("prompt", dir, strings.NewReader("{}"), now.Add(-time.Hour))
+	if err := setStatus(dir, "review", "fixes staged", "then post the replies", "", "o/r#7", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := setAction(dir, "push", []string{"clone=repo,remote=origin,branch=fix,message=fix.commit.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "brief-1.md"), []byte("## What changed\nthis\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A new turn: what was said before it no longer stands by itself.
+	statusHook("prompt", dir, strings.NewReader("{}"), now.Add(-time.Minute))
+	if d, _ := loadDeclared(dir); d.current() {
+		t.Fatal("the old status still counts as said in the new turn")
+	}
+	for _, bad := range [][2]string{{"", "brief-1.md"}, {"low", ""}, {"huge", "brief-1.md"}, {"low", "missing.md"}} {
+		if err := addBrief(dir, bad[0], bad[1], now); err == nil {
+			t.Errorf("taken: risk %q, brief %q", bad[0], bad[1])
+		}
+	}
+	if err := addBrief(dir, "low", "brief-1.md", now); err != nil {
+		t.Fatal(err)
+	}
+	d, ok := loadDeclared(dir)
+	if !ok || !d.current() || d.State != "review" || d.Line != "fixes staged" || d.Next != "then post the replies" || d.PR != "o/r#7" || d.Do != "push" || len(d.Push) != 1 || d.Push[0].Branch != "fix" || d.Risk != "low" || d.Brief != "brief-1.md" {
+		t.Fatalf("after adding: %+v", d)
+	}
+	// Nothing staged: nothing for a brief to describe.
+	if err := setStatus(dir, "waiting", "on CI", "", "ci", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := addBrief(dir, "low", "brief-1.md", now); err == nil {
+		t.Fatal("added to a status with nothing staged")
+	}
+}

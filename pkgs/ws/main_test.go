@@ -1995,10 +1995,10 @@ func TestRestateRows(t *testing.T) {
 			rs[i].Risk, rs[i].Brief = "low", "brief-1.md"
 		}
 	}
-	bare, over, merge := s("no-brief", "blocked", "blocked", "push"), s("pr-over", "review", "review", "post"), s("to-merge", "blocked", "blocked", "merge")
-	bare.Risk, over.PRState = "normal", "merged"
-	rs = append(rs, bare, over, merge)
-	if ask := restateAsk(bare); !strings.Contains(ask, "--brief") || strings.Contains(ask, "\n") || strings.Contains(restateAsk(rs[0]), "has no brief") {
+	bare, over, merge, answered := s("no-brief", "blocked", "blocked", "push"), s("pr-over", "review", "review", "post"), s("to-merge", "blocked", "blocked", "merge"), s("answered", "review", "review", "post")
+	bare.Risk, over.PRState, answered.Reviewed = "normal", "merged", "approved"
+	rs = append(rs, bare, over, merge, answered)
+	if ask := restateAsk(bare); !strings.Contains(ask, "`ws status --brief <that file> --risk low|normal|high`") || strings.Contains(ask, "\n") || strings.Contains(restateAsk(rs[0]), "has no brief") {
 		t.Errorf("what each is asked: %s", ask)
 	}
 	if got := names(restateRows(rs, nil)); got != "no-step,blocked-no-step,no-brief" {

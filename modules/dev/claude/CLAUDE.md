@@ -54,6 +54,7 @@ With `--do post` and `--do push`, also give a brief and a risk tier, so Josh kno
 - `--brief <file>`: a short Markdown file at the top of `$CDGO_WORKSPACE` (`brief-<pull request or topic>.md`) with four headings, a few lines each: `## What changed`, `## Why`, `## How it was checked` (what you ran and what it showed, and what you did not check), `## Look at first` (the one or two places most worth his eyes). For a review you staged: the verdict, the main findings, and how sure you are of each.
 - `--risk low|normal|high`: `low` is docs, comments, tests only or a mechanical change; `normal` is an ordinary change to code, or a review with findings; `high` is an API or data format, security, concurrency, something hard to undo, or more than one repository. When unsure between two, give the higher.
 - Rate it honestly: the tier decides how closely he reads, not whether it goes out. Never rate something lower to get it through.
+- To add them to a status you already said, without saying it again: `ws status --brief <file> --risk <tier>` with nothing else. Your state, line, step and what to push stay as they are. It answers with the tier and the brief; an answer without them means the `ws` in your sandbox is an older one and nothing was recorded.
 
 # Workspaces: what you notice outside your task
 

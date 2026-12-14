@@ -355,6 +355,11 @@ func restateRows(rs []row, names []string) []row {
 		if r.Kind == "github" || r.Sandbox == "" || hostHolder(r.Sandbox) || (r.Do != "" && !noBrief(r)) {
 			continue
 		}
+		// One the user has answered already on GitHub has nothing left to
+		// post: said again, it would come back into the list.
+		if r.Reviewed != "" {
+			continue
+		}
 		if r.Declared != "blocked" && r.Declared != "review" {
 			continue
 		}
@@ -1235,7 +1240,7 @@ func noBrief(r row) bool {
 // restateAsk is what ws restate types into a row's session, in one line.
 func restateAsk(r row) string {
 	if noBrief(r) {
-		return "[ws] What you staged for the user has no brief or risk tier. Write a short Markdown file at the top of your workspace (brief-<pull request or topic>.md) with four headings, a few lines each: `## What changed`, `## Why`, `## How it was checked` (what you ran and what it showed, and what you did not check), `## Look at first`. Then run your last `ws status` once more, exactly as it was (the same state, line, `--do`, `--push` and `--pr`), with `--brief <that file>` and `--risk low|normal|high` added (`ws status --help` says which tier is which; when unsure, the higher). If what you staged has gone out already or its pull request is over, say the status that is true now instead. Do nothing else: no other work, and do not commit, push or post."
+		return "[ws] What you staged for the user has no brief or risk tier. Write a short Markdown file at the top of your workspace (brief-<pull request or topic>.md) with four headings, a few lines each: `## What changed`, `## Why`, `## How it was checked` (what you ran and what it showed, and what you did not check), `## Look at first`. Then run exactly `ws status --brief <that file> --risk low|normal|high`, with nothing else on the line: it adds them to the status you last said, which stays as it is with its step, what to push and next step (`ws status --help` says which tier is which; when unsure, the higher). Its answer must name the tier and the brief, as in `(--do push, low risk, brief brief-x.md)`: if it shows only your status and its age, the `ws` in your sandbox is an older one that did nothing, so say so to the user and change nothing. Only if what you staged has gone out already or its pull request is over, say in full the status that is true now instead. Do nothing else: no other work, and do not commit, push or post."
 	}
-	return "[ws] Say your status again, with the step it leaves the user: run your last `ws status` once more with `--do` added (post, push, merge, ci, decide or read; `ws status --help` explains each). For work to commit and push, name it with `--push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`, writing the commit message to a file at the top of the workspace first. With `--do post` or `--do push`, also give `--brief <file>` and `--risk low|normal|high`. Keep the line to a few words. Do nothing else: no other work, and do not commit or push."
+	return "[ws] Say your status again, with the step it leaves the user: run your last `ws status` once more with `--do` added (post, push, merge, ci, decide or read; `ws status --help` explains each). For work to commit and push, name it with `--push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`, writing the commit message to a file at the top of the workspace first. Keep `--next` and `--pr` if your status had them. With `--do post` or `--do push`, also give `--brief <file>` and `--risk low|normal|high`. Keep the line to a few words. Do nothing else: no other work, and do not commit or push."
 }

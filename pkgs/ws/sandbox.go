@@ -216,12 +216,19 @@ func sandboxArgs(cfg config, home, username string, uid int, dir string, podman 
 		}
 	}
 
+	// The ws the machine runs now, which changes while a sandbox runs: the
+	// folder that holds the link to it, not the link (live.go).
+	if live := liveDir(filepath.Join(home, "sandbox", "workspace")); isDir(live) {
+		args = append(args, "--ro-bind", live, liveMount)
+	}
+
 	return append(args,
 		"--chdir", dir,
 		"--setenv", "HOME", home,
 		"--setenv", "USER", username,
 		"--setenv", "CDGO_SANDBOX", "1",
 		"--setenv", "CDGO_WORKSPACE", dir,
+		"--setenv", liveEnv, liveMount+"/ws",
 		// Claude Code stops a session's background shells when free memory
 		// looks critically low, which on a machine that fills memory with
 		// file cache and compressed swap is all the time. It reads this only

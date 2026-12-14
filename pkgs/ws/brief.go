@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // What a session stages for the user (a review, replies, a push) comes with
@@ -248,3 +249,27 @@ var briefHow = func() string {
 var briefAsk = "What you staged needs a brief and a risk tier, so the user knows what it is before opening it. " +
 	"Run your ws status again with the same words, --do and --push as before, and for it " + briefHow + "\n" +
 	"Then stop, without repeating your answer."
+
+// addBrief gives the status a session last said its brief and risk tier,
+// and says that status again as it stands: the same state, line, step and
+// what to push. For a session that staged a post or a push before it knew
+// to say them, which would otherwise have to repeat its whole status from
+// memory.
+func addBrief(dir, risk, brief string, now time.Time) error {
+	d, ok := loadDeclared(dir)
+	if !ok || d.State == "" {
+		return fmt.Errorf("you have said no status yet: say it in full, ws status <state> \"...\" --do ... --brief ... --risk ...")
+	}
+	if d.Do != "post" && d.Do != "push" {
+		return fmt.Errorf("your status (%s: %s) stages no post or push for the user, so there is nothing for a brief to describe: say your status in full instead", d.State, d.Line)
+	}
+	if risk == "" || brief == "" {
+		return fmt.Errorf("give both: ws status --brief <file> --risk low|normal|high")
+	}
+	if err := checkBrief(dir, d.Do, risk, brief); err != nil {
+		return err
+	}
+	d.Risk, d.Brief = risk, brief
+	d.At, d.SaidTurn = now.UnixMilli(), d.TurnAt
+	return d.save(dir)
+}

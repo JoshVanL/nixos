@@ -30,6 +30,7 @@ import (
 const recent = 14 * 24 * time.Hour
 
 func main() {
+	followLive()
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fatal(err)
@@ -1476,6 +1477,7 @@ With no arguments, print what was last said.`,
 				Example: `  ws status asking "OK to rename the proto field? It breaks the v1 client"
   ws status review "request changes, 3 comments" --do post --pr dapr/dapr#10378 --risk normal --brief brief-10378.md
   ws status blocked "CI fix staged" --do push --push clone=cli,remote=fork,branch=feat-x,message=cli-fix.commit.txt --risk low --brief brief-cli-fix.md
+  ws status --brief brief-cli-fix.md --risk low      add them to the status you last said, which stays as it is
   ws status blocked "green and approved" --do merge --pr dapr/dapr#11299
   ws status review "wave 4 plan" --do read --next "PLAN.md at the top of the workspace"
   ws status waiting "CI on the fix" --on ci --pr dapr/dapr#11290
@@ -1507,6 +1509,19 @@ With no arguments, print what was last said.`,
 				}
 				if dir == "" {
 					return fmt.Errorf("ws status is for a session inside a ws sandbox (CDGO_WORKSPACE is not set)")
+				}
+				// With only a brief and a tier: added to the status as it
+				// stands, which is said again with them.
+				if len(args) == 0 && (*risk != "" || *brief != "") {
+					if *do != "" || len(*pushes) > 0 || *next != "" || *on != "" || *pr != "" {
+						return fmt.Errorf("with no state, only --brief and --risk: they are added to the status you last said, which stays as it is")
+					}
+					if err := addBrief(dir, *risk, *brief, time.Now()); err != nil {
+						return err
+					}
+					d, _ := loadDeclared(dir)
+					fmt.Printf("%s: %s (--do %s, %s risk, brief %s)\n", d.State, d.Line, d.Do, d.Risk, d.Brief)
+					return nil
 				}
 				if len(args) == 0 {
 					d, ok := loadDeclared(dir)
