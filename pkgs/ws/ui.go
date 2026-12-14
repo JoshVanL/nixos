@@ -50,6 +50,11 @@ type ui struct {
 	order     []string // keys of the selectable rows, as last listed
 	shown     []row
 	noPreview bool // the preview pane is hidden
+	// Where the cursor was when a command was run on its row, counted
+	// from 1 (0: not held), and until when it is kept there. The row may
+	// move once its step is done; the cursor stays for the next one.
+	hold      int
+	holdUntil time.Time
 	// Rows snoozed with z, until when: shown so at once, and kept so
 	// while ws snooze, which looks the row up first, is still running.
 	snoozed    map[string]time.Time
@@ -277,6 +282,10 @@ func (m ui) snooze(rs []row, now time.Time) []row {
 	return rs
 }
 
+// holdFor is how long the cursor keeps its place after a command on its
+// row: until the session and GitHub have been read again.
+const holdFor = 30 * time.Second
+
 // snoozeShown is how long a snooze from the list is shown before ws has
 // recorded it.
 const snoozeShown = 20 * time.Second
@@ -433,6 +442,17 @@ func (m *ui) render() {
 				m.order = append(m.order, k)
 			}
 		}
+		// Back from a command: the cursor stays at its place in the list,
+		// whatever row is there now, not with the row it was on.
+		if m.hold > 0 && !m.holdUntil.IsZero() && time.Now().After(m.holdUntil) {
+			m.hold = 0
+		}
+		if m.hold > 0 && len(m.order) > 0 {
+			if want := m.order[min(m.hold, len(m.order))-1]; want != m.sel {
+				m.sel = want
+				continue
+			}
+		}
 		if m.sel != "" || len(m.order) == 0 {
 			break
 		}
@@ -489,6 +509,9 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.Update(msg.note)
 	case noteMsg:
 		m.note = string(msg)
+		if m.hold > 0 {
+			m.holdUntil = time.Now().Add(holdFor)
+		}
 		m.render()
 		// Back from a command, which may have merged or reviewed something:
 		// read GitHub again rather than wait for the watcher's next fetch.
@@ -518,6 +541,7 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 	case tea.MouseMsg:
+		m.hold = 0
 		if msg.Action != tea.MouseActionPress || m.help {
 			break
 		}
@@ -554,6 +578,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 	if k == "ctrl+c" {
 		return m, tea.Quit
 	}
+	m.hold = 0 // any key lets the cursor go
 	// With the keys shown, nothing may act on the row hidden behind them.
 	if m.help {
 		switch k {
@@ -729,6 +754,7 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		}
 		switch {
 		case a.run != nil:
+			m.hold, m.holdUntil = slices.Index(m.order, m.sel)+1, time.Time{}
 			cmd = m.ws(a.run...)
 		case a.quiet != nil:
 			if a.quiet[0] == "done" && r.Kind != "reminder" {

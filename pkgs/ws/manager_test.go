@@ -276,3 +276,43 @@ func TestSnoozeAtOnce(t *testing.T) {
 		t.Error("a snooze from the list outlived its short while")
 	}
 }
+
+// Back from a command on a row, the cursor keeps its place in the list
+// when the row moves down, until a key is pressed.
+func TestCursorKeepsItsPlace(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "a", State: "idle", Level: act, Since: now.Add(-time.Hour), Do: "post"},
+		{Kind: "session", Workspace: "b", State: "idle", Level: act, Since: now, Do: "decide"},
+		{Kind: "session", Workspace: "c", State: "idle", Level: act, Since: now},
+	}
+	m := ui{w: world{statePath: filepath.Join(t.TempDir(), "state.json")}, width: 100, height: 30, now: now, loaded: true, view: "inbox", rs: rs}
+	m.render()
+	first := m.order[0]
+	m.sel = first
+	m.hold = 1 // as Enter on it sets, before its command runs
+	next, _ := m.Update(noteMsg(""))
+	m = next.(ui)
+	// Its step done, the row sorts to the end.
+	moved := slices.Clone(rs)
+	for i := range moved {
+		if rowKey(moved[i]) == first {
+			moved[i].Do, moved[i].Since = "", now
+		}
+	}
+	slices.Reverse(moved)
+	next, _ = m.Update(rowsMsg{rs: moved, now: now})
+	m = next.(ui)
+	if m.order[0] == first {
+		t.Skipf("the row did not move: %v", m.order)
+	}
+	if m.sel != m.order[0] {
+		t.Errorf("the cursor went with its row: on %q, the list starts %v", m.sel, m.order)
+	}
+	// A key lets it go: down moves from there.
+	next, _ = m.key("j")
+	m = next.(ui)
+	if m.hold != 0 || m.sel != m.order[1] {
+		t.Errorf("after j: hold %d, on %q of %v", m.hold, m.sel, m.order)
+	}
+}
