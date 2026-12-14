@@ -544,10 +544,10 @@ func post(w world, name string) error {
 			if err := staged.create(repo, num); err != nil {
 				fmt.Printf("%sNot created: %s%s\n", red, err, reset)
 			} else {
-				url := "https://github.com/" + repo + "/pull/" + num + "/files"
-				fmt.Printf("%sDraft created.%s Nobody else sees it yet.\nRead and edit it at %s, then press \"Finish your review\" there (or run ws post again to submit it from here).\n", green, reset, url)
+				url := "https://github.com/" + repo + "/pull/" + num
+				fmt.Printf("%sDraft created.%s Nobody else sees it yet.\nRead it at %s: its comments show there as pending. \"Finish your review\", on the Files changed tab, submits it (or run ws post again to submit it from here).\n", green, reset, url)
 				if len(staged.Comments) == 0 {
-					fmt.Println("It holds the summary only, so no comments show on the files: the summary is in the \"Finish your review\" box.")
+					fmt.Println("It holds the summary only, so no comments show on the page: the summary is in the \"Finish your review\" box.")
 				}
 				_ = exec.Command("xdg-open", url).Start()
 				// The rest is in the browser: its rows leave the list now,
