@@ -261,17 +261,6 @@ in {
             Commit with the first line 'modules/shell/neovim: update copilot.vim <old> -> <new>'.
           '';
         };
-        ponytail = {
-          cron = mkDefault "45 10 * * 1";
-          instructions = ''
-            Pin: ponytail in modules/dev/claude/default.nix: rev and the fetchFromGitHub sha256. Change only this pin in that file.
-            Latest version: tag_name of https://api.github.com/repos/DietrichGebert/ponytail/releases/latest
-            Source hash: prefetch https://github.com/DietrichGebert/ponytail/archive/refs/tags/TAG.tar.gz with unpack.
-            Build attribute: empty, the whole system.
-            Release notes: the bodies of the GitHub releases between the old and new tag.
-            Commit with the first line 'modules/dev/claude: update ponytail <old> -> <new>'. End the body with the line 'Compare: https://github.com/DietrichGebert/ponytail/compare/<old>...<new>', as this is prompt text a human must read before merging.
-          '';
-        };
         no-ai-slop = {
           cron = mkDefault "0 11 * * 1";
           instructions = ''

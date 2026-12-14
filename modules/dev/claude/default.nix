@@ -11,15 +11,6 @@ let
 
   skillNames = builtins.attrNames (builtins.readDir ./skills);
 
-  # Lazy senior dev mode. Loaded as a skills-directory plugin (ponytail@skills-dir),
-  # so no marketplace or /plugin install step is needed.
-  ponytail = pkgs.fetchFromGitHub {
-    owner = "DietrichGebert";
-    repo = "ponytail";
-    rev = "v5.4.0";
-    sha256 = "sha256-kNRJM+H0I8UQxFu32lFKUZIgwU7jwZzi5vlVH7XzuAg=";
-  };
-
   no-ai-slop = pkgs.fetchFromGitHub {
     owner = "petergyang";
     repo = "no-ai-slop";
@@ -178,7 +169,10 @@ in {
       # then never updated, so changes to CLAUDE.md would not arrive.
       "L+ /keep/home/.claude/CLAUDE.md - - - - ${./CLAUDE.md}"
       "d /keep/home/.claude/skills 0755 ${config.me.username} wheel -"
-      "L+ /keep/home/.claude/skills/ponytail - - - - ${ponytail}"
+      # The link to a plugin no longer installed: /keep outlives a rebuild,
+      # so it would stay and keep the plugin loaded. Drop this line once
+      # every machine has been switched.
+      "r /keep/home/.claude/skills/ponytail"
       "L+ /keep/home/.claude/skills/no-ai-slop - - - - ${no-ai-slop}"
     ] ++ map (name:
       "L+ /keep/home/.claude/skills/${name} - - - - ${./skills}/${name}"
