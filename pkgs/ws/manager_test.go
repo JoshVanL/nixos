@@ -574,3 +574,22 @@ func TestNeedsDoor(t *testing.T) {
 		t.Error("a manager with its door is restarted")
 	}
 }
+
+// The list's own options, in any mix, only read: control runs them
+// without asking, and the door lets nothing else ride along with them.
+func TestListOptionsOnlyRead(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"-1 -s":          true,
+		"-1 -a -w":       true,
+		"-p":             true,
+		"--json -a":      true,
+		"--refresh -1":   true,
+		"-1 send x hi":   false,
+		"-s kill x":      false,
+		"-a project new": false,
+	} {
+		if ok, why := doorAllows(strings.Fields(cmd)); ok != want {
+			t.Errorf("doorAllows(%q) = %v (%s), want %v", cmd, ok, why, want)
+		}
+	}
+}

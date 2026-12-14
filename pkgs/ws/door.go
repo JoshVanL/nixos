@@ -38,7 +38,7 @@ func doorPath(home string) string {
 // doorCommands are the ws commands the control session may run, by their
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
-	"", "--json", "-1", "-w", "-a", "--refresh",
+	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
 	"log", "peek", "view", "diff", "project", "help", "progress",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
@@ -78,7 +78,7 @@ func devDoorAllows(args []string) (bool, string) {
 	if len(args) > 0 {
 		first = args[0]
 	}
-	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "log", "peek", "view", "diff", "project", "progress", "help"}, first) {
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
