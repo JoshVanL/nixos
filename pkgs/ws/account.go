@@ -219,59 +219,18 @@ func (e tooSoon) Error() string {
 }
 
 // anthropicGet fetches one of Anthropic's account endpoints (path, such as
-// /api/oauth/usage) with a login's access token. It goes through curl when
-// there is one: Anthropic has refused Go's own HTTP client with "429 Too
-// Many Requests" for hours on end, after ws once asked too often, while it
-// answered the same token from curl at once.
+// /api/oauth/usage) with a login's access token.
 func anthropicGet(path, tok string) (status int, header http.Header, body []byte, err error) {
-	url := "https://api.anthropic.com" + path
-	curl, lerr := exec.LookPath("curl")
-	if lerr != nil {
-		req, _ := http.NewRequest("GET", url, nil)
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		defer resp.Body.Close()
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return resp.StatusCode, resp.Header, b, err
-	}
-	// The token goes on stdin, not on the command line, which anyone on
-	// the machine can read in /proc.
-	cmd := exec.Command(curl, "-s", "-i", "-m", "15", "-H", "@-", url)
-	cmd.Stdin = strings.NewReader("Authorization: Bearer " + tok + "\nanthropic-beta: oauth-2025-04-20\n")
-	out, err := cmd.Output()
+	req, _ := http.NewRequest("GET", "https://api.anthropic.com"+path, nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("curl %s: %w", path, err)
+		return 0, nil, nil, err
 	}
-	return parseHTTP(out)
-}
-
-// parseHTTP splits curl -i's output into the status, the headers and the
-// body.
-func parseHTTP(out []byte) (int, http.Header, []byte, error) {
-	head, body, ok := strings.Cut(string(out), "\r\n\r\n")
-	if !ok {
-		head, body, ok = strings.Cut(string(out), "\n\n")
-	}
-	lines := strings.Split(strings.ReplaceAll(head, "\r\n", "\n"), "\n")
-	f := strings.Fields(lines[0])
-	if !ok || len(f) < 2 || !strings.HasPrefix(f[0], "HTTP/") {
-		return 0, nil, nil, fmt.Errorf("not an HTTP response: %.80q", out)
-	}
-	status, err := strconv.Atoi(f[1])
-	if err != nil {
-		return 0, nil, nil, fmt.Errorf("not an HTTP status: %q", lines[0])
-	}
-	h := http.Header{}
-	for _, l := range lines[1:] {
-		if k, v, ok := strings.Cut(l, ":"); ok {
-			h.Add(strings.TrimSpace(k), strings.TrimSpace(v))
-		}
-	}
-	return status, h, []byte(body), nil
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, resp.Header, b, err
 }
 
 // fetchUsage asks Anthropic for an account's usage, as /usage shows it.

@@ -4599,22 +4599,6 @@ func TestTrimPending(t *testing.T) {
 	}
 }
 
-// curl -i's output is split into status, headers and body, over HTTP/2 and
-// HTTP/1.1.
-func TestParseHTTP(t *testing.T) {
-	status, h, body, err := parseHTTP([]byte("HTTP/2 429 \r\nretry-after: 1708\r\ncontent-type: application/json\r\n\r\n{\"error\":1}"))
-	if err != nil || status != 429 || h.Get("Retry-After") != "1708" || string(body) != `{"error":1}` {
-		t.Errorf("http/2: %d %v %q %v", status, h, body, err)
-	}
-	status, _, body, err = parseHTTP([]byte("HTTP/1.1 200 OK\r\nX: y\r\n\r\n{}"))
-	if err != nil || status != 200 || string(body) != "{}" {
-		t.Errorf("http/1.1: %d %q %v", status, body, err)
-	}
-	if _, _, _, err := parseHTTP([]byte("curl: (6) Could not resolve host")); err == nil {
-		t.Error("accepted something that is not a response")
-	}
-}
-
 // When a workspace's pending changes are handed to its session.
 func TestWakeDecision(t *testing.T) {
 	now := time.Now()
