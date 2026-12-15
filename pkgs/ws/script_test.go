@@ -395,3 +395,29 @@ func TestWaitsOn(t *testing.T) {
 		t.Fatalf("%+v", got.Waiting)
 	}
 }
+
+// What a key did to a row shows in the list at once, before ws has read
+// everything again.
+func TestKeysShowAtOnce(t *testing.T) {
+	now := time.Now()
+	rs := []row{
+		{Kind: "session", Workspace: "a", Sandbox: "a", Level: act},
+		{Kind: "github", PR: "o/r#7", Level: turn},
+		{Kind: "session", Workspace: "c", Sandbox: "c", Level: waiting, Waits: true},
+		{Kind: "session", Workspace: "d", Sandbox: "d", Level: act},
+	}
+	m := ui{rs: rs}
+	m.mark("a", "wait")
+	m.mark("o/r#7", "done")
+	m.mark("c", "unwait")
+	if len(m.rs) != 3 || m.rs[0].Level != waiting || !m.rs[0].Waits || m.rs[1].Workspace != "c" || m.rs[1].Waits || m.rs[1].Level != act || m.rs[2].Level != act {
+		t.Fatalf("%+v", m.rs)
+	}
+	// It holds over the next read of the list, and not for ever.
+	if got := m.snooze(rs, now); len(got) != 3 || got[0].Level != waiting {
+		t.Fatalf("after a read: %+v", got)
+	}
+	if got := m.snooze(rs, now.Add(time.Minute)); len(got) != 4 || got[0].Level != act {
+		t.Fatalf("later: %+v", got)
+	}
+}

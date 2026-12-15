@@ -64,6 +64,7 @@ type ui struct {
 	// Rows snoozed with z, until when: shown so at once, and kept so
 	// while ws snooze, which looks the row up first, is still running.
 	snoozed    map[string]time.Time
+	local      map[string]localMark // what a key just did to a row (snooze)
 	refreshing bool
 	reviewing  map[string]bool // pull requests with a `ws review` under way
 	loading    bool            // a load is under way; the next tick waits for it
@@ -307,17 +308,56 @@ func keyAction(key string, r row) action {
 // while until what ws reads says so itself. After that the rows are left
 // as read, so that a snooze taken back elsewhere shows.
 func (m ui) snooze(rs []row, now time.Time) []row {
-	if len(m.snoozed) == 0 {
+	if len(m.snoozed) == 0 && len(m.local) == 0 {
 		return rs
 	}
-	rs = slices.Clone(rs)
-	for i, r := range rs {
+	out := make([]row, 0, len(rs))
+	for _, r := range rs {
 		until, ok := m.snoozed[r.Name()]
 		if ok && r.SnoozedUntil.IsZero() && now.Before(until.Add(snoozeShown-time.Hour)) {
-			rs[i].Level, rs[i].SnoozedUntil = quiet, until
+			r.Level, r.SnoozedUntil = quiet, until
+		}
+		// What another key did to the row, shown the moment it is pressed.
+		mark, ok := m.local[r.Name()]
+		if !ok && r.Kind != "github" && r.Workspace != "" {
+			mark, ok = m.local[r.Workspace]
+		}
+		if ok && now.Sub(mark.at) < snoozeShown {
+			switch {
+			case mark.what == "done":
+				continue
+			case mark.what == "wait" && needsUser(r.Level):
+				r.Level, r.Waits, r.Note = waiting, true, waitNote(mark.at, now)
+			case mark.what == "unwait" && r.Waits:
+				r.Level, r.Waits, r.Note = act, false, ""
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// localMark is what a key did to a row a moment ago, shown at once and
+// until what ws reads says so itself.
+type localMark struct {
+	what string // done, wait, unwait
+	at   time.Time
+}
+
+// mark notes what a key did to the named row and shows it now.
+func (m *ui) mark(name, what string) {
+	local := maps.Clone(m.local)
+	if local == nil {
+		local = map[string]localMark{}
+	}
+	for k, v := range local {
+		if time.Since(v.at) > snoozeShown {
+			delete(local, k)
 		}
 	}
-	return rs
+	local[name] = localMark{what: what, at: time.Now()}
+	m.local = local
+	m.rs = m.snooze(m.rs, time.Now())
 }
 
 // holdFor is how long the cursor keeps its place after a command on its
@@ -810,6 +850,11 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		if m.lastDone == "" {
 			m.note = "nothing to undo"
 		} else {
+			if _, ok := m.local[m.lastDone]; ok {
+				local := maps.Clone(m.local)
+				delete(local, m.lastDone)
+				m.local = local
+			}
 			cmd, m.lastDone = m.quiet("back: "+m.lastDone, "undone", m.lastDone), ""
 		}
 	default:
@@ -865,6 +910,16 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			m.hold, m.holdUntil = slices.Index(m.order, m.sel)+1, time.Time{}
 			cmd = m.ws(a.run...)
 		case a.quiet != nil:
+			// Shown now, not when the command has finished and the list
+			// has been read again.
+			switch {
+			case a.quiet[0] == "done":
+				m.mark(a.quiet[1], "done")
+			case a.quiet[0] == "wait" && a.quiet[1] == "--off":
+				m.mark(a.quiet[2], "unwait")
+			case a.quiet[0] == "wait":
+				m.mark(a.quiet[1], "wait")
+			}
 			if a.quiet[0] == "done" && r.Kind != "reminder" {
 				m.lastDone = a.quiet[1]
 			}
