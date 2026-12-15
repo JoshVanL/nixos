@@ -212,9 +212,13 @@ func sandboxArgs(cfg config, home, username string, uid int, dir string, podman 
 		args = append(args, "--bind", f, f)
 	}
 
-	// The Go module cache, read-only.
+	// The Go module cache, one for every sandbox and written by all: a
+	// module is downloaded and unpacked once on the machine, not once per
+	// workspace. Go locks it for use by several at a time, and checks what
+	// it downloads against go.sum; what is already unpacked there is
+	// trusted as it is, by every sandbox alike.
 	if pkg := filepath.Join(home, "go/pkg"); isDir(pkg) {
-		args = append(args, "--dir", filepath.Join(home, "go"), "--ro-bind", pkg, pkg)
+		args = append(args, "--dir", filepath.Join(home, "go"), "--bind", pkg, pkg)
 	}
 	for _, p := range cfg.ExtraRoBinds {
 		if p != "" && exists(p) {

@@ -36,7 +36,7 @@ type tie struct {
 }
 
 const (
-	linksPer  = 20  // links one workspace may hold
+	linksPer  = 100 // links one workspace may hold
 	linkTitle = 160 // characters kept of a title
 )
 

@@ -10,7 +10,7 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
-    sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile projects pollMinutes; };
+    sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -169,6 +169,17 @@ in {
         description = ''
           A file holding a personal API key that may only read. `ws watch`
           reads it at each question; it never enters the store or a sandbox.
+        '';
+      };
+
+      states = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Let a draft set the state of an issue that exists, on the user's
+          yes in `ws post`. Off, issues are left to Linear's own link to
+          GitHub to close, and `ws` says when one stayed open after its
+          pull request merged.
         '';
       };
 

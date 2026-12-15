@@ -262,6 +262,9 @@ type prWatch struct {
 	// what it is linked to (linearpost.go).
 	LinearAsked map[string]int64  `json:"linear_asked,omitempty"`
 	LinearOwed  map[string]string `json:"linear_owed,omitempty"`
+	// When a pull request of a workspace last merged, to check that its
+	// linked issue was closed (linearops.go).
+	LinearMerges map[string]merge `json:"linear_merges,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -486,7 +489,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	if err != nil {
 		return log
 	}
-	var mergedFor []string // the workspaces a pull request of which merged, this round
+	mergedFor := map[string]string{} // the workspaces a pull request of which merged this round, with its title and branch
 	if gh.Pulses != nil && gh.Fetched.After(prw.Fetched) {
 		fresh := settle(prw.Pulses, gh.Pulses, gh, gh.Fetched)
 		// The first read has nothing to compare with: what is wrong already
@@ -541,7 +544,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 				}
 				log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
 				if strings.HasPrefix(e.What, "it merged") {
-					mergedFor = append(mergedFor, ws)
+					mergedFor[ws] += " " + strings.ToLower(fresh[e.PR].Title+" "+fresh[e.PR].HeadRef)
 				}
 			}
 		}
@@ -602,7 +605,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		prw.LinearOwed = map[string]string{}
 	}
 	wasAsked, wasOwed := maps.Clone(prw.LinearAsked), maps.Clone(prw.LinearOwed)
-	for ws, evs := range linearAsks(w.root, st, prw.LinearAsked, prw.LinearOwed, mergedFor, func(ws string) bool {
+	for ws, evs := range linearAsks(w.root, st, prw.LinearAsked, prw.LinearOwed, slices.Sorted(maps.Keys(mergedFor)), func(ws string) bool {
 		_, ok := holderIn(w.root, filepath.Join(w.root, ws))
 		return ok
 	}, now) {
@@ -631,11 +634,52 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		iss = unlinked(iss, liveLinks(w.root, lst.Links))
 	}
 	noteSources(w.statePath, sources())
-	if len(iss) > 0 || len(found) > 0 {
+	// A linked issue still open well after its work merged.
+	if len(mergedFor) > 0 {
+		if prw.LinearMerges == nil {
+			prw.LinearMerges = map[string]merge{}
+		}
+		for ws, said := range mergedFor {
+			m := prw.LinearMerges[ws]
+			if now.Sub(time.UnixMilli(m.At)) > closeAfter {
+				m.Said = "" // an earlier merge, checked already
+			}
+			prw.LinearMerges[ws] = merge{At: now.UnixMilli(), Said: short(m.Said+" "+said, 2000)}
+		}
+		_ = prw.save(w.root)
+	}
+	var open []leftOpen
+	if len(prw.LinearMerges) > 0 {
+		lst, _ := loadState(w.statePath)
+		live, ps := liveLinks(w.root, lst.Links), loadProjects(w.root)
+		ofProject, alone := map[string][]tie{}, map[string]bool{}
+		for ws := range prw.LinearMerges {
+			_, isProject := ps[ws]
+			if m := managerOf(w.root, ws, ps, lst); m != "" {
+				ofProject[ws] = live[m]
+			} else if !isProject {
+				alone[ws] = true
+			}
+		}
+		open = unclosed(live, ofProject, alone, loadRefs(w.root), prw.LinearMerges, now)
+		// Past a week, or with no link left to check, a merge is no longer watched.
+		for ws, m := range prw.LinearMerges {
+			if len(live[ws])+len(ofProject[ws]) == 0 || now.Sub(time.UnixMilli(m.At)) > 7*24*time.Hour {
+				delete(prw.LinearMerges, ws)
+				_ = prw.save(w.root)
+			}
+		}
+	}
+	if len(iss) > 0 || len(found) > 0 || len(open) > 0 {
 		added := 0
 		if err := intakeLocked(w.statePath, func(l *intakeList) (bool, error) {
 			before := len(l.Items)
 			changed := l.takeIn(iss, found, now)
+			for _, o := range open {
+				if l.add(o.Text, "ws: not closed on Linear", o.URL, o.Key, now) > 0 {
+					changed = true
+				}
+			}
 			added = len(l.Items) - before
 			return changed, nil
 		}); err != nil {

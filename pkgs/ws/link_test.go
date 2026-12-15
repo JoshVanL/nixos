@@ -74,7 +74,7 @@ func TestLinks(t *testing.T) {
 	}
 	// No more than a workspace may hold.
 	for i := 0; i < linksPer; i++ {
-		l, _ := linearRef("https://linear.app/acme/issue/MANY-" + string(rune('1'+i%9)) + string(rune('0'+i/9)))
+		l, _ := linearRef(fmt.Sprintf("https://linear.app/acme/issue/MANY-%d", i+1))
 		_, _ = addLink(&st, "full", l, now)
 	}
 	extra, _ := linearRef("https://linear.app/acme/issue/EXTRA-1")
@@ -334,7 +334,7 @@ func TestLinearNotes(t *testing.T) {
 		t.Fatalf("offered: %+v, refused %+v %v", ok, refused, why)
 	}
 	hidden := linearNote{To: notes[0].To, Body: "All landed.\n\x1b[8mhidden\x1b[0m"}
-	if hidden.refusal("wf", st.Links["wf"]) == "" || (linearNote{To: notes[0].To, Body: "tab\tand\nline"}).refusal("wf", st.Links["wf"]) != "" {
+	if hidden.refusal("wf", st.Links["wf"], false) == "" || (linearNote{To: notes[0].To, Body: "tab\tand\nline"}).refusal("wf", st.Links["wf"], false) != "" {
 		t.Error("text that does not show as it is was not told apart")
 	}
 	// What is drafted for Linear is never read as a reply for GitHub.

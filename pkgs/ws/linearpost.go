@@ -33,22 +33,23 @@ import (
 // linearItem is an issue or a project as Linear has it now. All of it but
 // the id was written by other people.
 type linearItem struct {
-	ID       string // Linear's own id, which is what an update is sent to
-	Name     string // an issue's name: ENG-12
-	Title    string
-	State    string
-	Health   string
-	Who      string // an issue's assignee, a project's lead
-	Project  string // the project an issue is in
-	Desc     string
-	URL      string
-	Updated  string
-	Target   string
-	Progress float64
+	ID        string // Linear's own id, which is what an update is sent to
+	Name      string // an issue's name: ENG-12
+	Title     string
+	State     string
+	StateType string // of an issue: unstarted, started, completed, canceled, ...
+	Health    string
+	Who       string // an issue's assignee, a project's lead
+	Project   string // the project an issue is in
+	Desc      string
+	URL       string
+	Updated   string
+	Target    string
+	Progress  float64
 }
 
 const (
-	linearIssueQuery   = `query Ref($id: String!) { issue(id: $id) { id identifier title description url updatedAt state { name } assignee { name } project { name } } }`
+	linearIssueQuery   = `query Ref($id: String!) { issue(id: $id) { id identifier title description url updatedAt state { name type } assignee { name } project { name } } }`
 	linearProjectQuery = `query Ref($id: String!) { project(id: $id) { id name description url health progress targetDate updatedAt status { name } lead { name } } }`
 	linearComment      = `mutation Post($id: String!, $body: String!) { commentCreate(input: {issueId: $id, body: $body}) { success comment { url } } }`
 	linearUpdate       = `mutation Post($id: String!, $body: String!, $health: ProjectUpdateHealthType) { projectUpdateCreate(input: {projectId: $id, body: $body, health: $health}) { success projectUpdate { url } } }`
@@ -63,6 +64,8 @@ const (
 
 type named struct {
 	Name string `json:"name"`
+	Type string `json:"type"` // of an issue's state
+
 }
 
 // linearRead asks Linear for a linked item. The answer must be the item
@@ -88,6 +91,9 @@ func linearRead(ctx context.Context, api, key string, t tie) (linearItem, error)
 		i := got.Data.Issue
 		it = linearItem{ID: i.ID, Name: t.ID, Title: i.Title, Desc: i.Description, URL: i.URL, Updated: i.UpdatedAt,
 			State: nameOf(i.State), Who: nameOf(i.Assignee), Project: nameOf(i.Project)}
+		if i.State != nil {
+			it.StateType = i.State.Type
+		}
 	case "project":
 		var got struct {
 			Data struct {
@@ -192,8 +198,9 @@ func plainLines(s string) string {
 type refNote struct {
 	Title string `json:"title,omitempty"`
 	State string `json:"state,omitempty"`
-	At    int64  `json:"at"`            // when Linear was last asked, Unix milliseconds
-	Err   string `json:"err,omitempty"` // what it said, when it did not answer with the item
+	Type  string `json:"type,omitempty"` // of an issue's state: started, completed, ...
+	At    int64  `json:"at"`             // when Linear was last asked, Unix milliseconds
+	Err   string `json:"err,omitempty"`  // what it said, when it did not answer with the item
 }
 
 func (l tie) key() string {
@@ -238,11 +245,11 @@ func readRefs(root string, links map[string][]tie, now time.Time, ask func(tie) 
 			continue
 		}
 		asked++
-		n := refNote{At: now.UnixMilli(), Title: notes[k].Title, State: notes[k].State}
+		n := refNote{At: now.UnixMilli(), Title: notes[k].Title, State: notes[k].State, Type: notes[k].Type}
 		if it, err := ask(want[k]); err != nil {
 			n.Err = short(err.Error(), 200)
 		} else {
-			n.Title, n.State = one(it.Title, linkTitle), one(it.State, 40)
+			n.Title, n.State, n.Type = one(it.Title, linkTitle), one(it.State, 40), one(it.StateType, 20)
 		}
 		notes[k], changed = n, true
 	}
@@ -314,6 +321,13 @@ type linearNote struct {
 	Label  string
 	Body   string
 	File   string
+	// What it is to do when that is not a comment or an update
+	// (linearops.go): create, content, summary, move, state.
+	Op     string
+	Title  string // of an issue to create
+	State  string // the state to create it in, or to set
+	Team   string // the team's key, for a project with several
+	MoveTo tie    // the project an issue is moved to
 }
 
 var (
@@ -337,7 +351,11 @@ func parseLinearNotes(file, text string) []linearNote {
 		for len(body) > 0 && strings.TrimSpace(body[0]) == "" {
 			body = body[1:]
 		}
-		if len(body) > 0 && cur.To.Kind == "project" {
+		body = noteOp(cur, body)
+		for len(body) > 0 && strings.TrimSpace(body[0]) == "" {
+			body = body[1:]
+		}
+		if len(body) > 0 && cur.To.Kind == "project" && cur.Op == "" {
 			if m := linearHealth.FindStringSubmatch(body[0]); m != nil {
 				cur.Health = linearHealths[strings.ToLower(strings.ReplaceAll(m[1], " ", ""))]
 				body = body[1:]
@@ -390,7 +408,7 @@ func findLinearNotes(dir string) []linearNote {
 
 // key names a draft by what it says and where it goes.
 func (n linearNote) key() string {
-	sum := sha256.Sum256([]byte(n.To.key() + "\x00" + n.Health + "\x00" + n.Body))
+	sum := sha256.Sum256([]byte(strings.Join([]string{n.To.key(), n.Health, n.Body, n.Op, n.Title, n.State, n.Team, n.MoveTo.key()}, "\x00")))
 	return "linear:" + hex.EncodeToString(sum[:8])
 }
 
@@ -405,7 +423,7 @@ func unprintable(s string) bool {
 // refusal is why a draft is not offered to the user, "" when it is: it
 // must go to an item the workspace's work is linked to, and be text that
 // shows as it is.
-func (n linearNote) refusal(ws string, allowed []tie) string {
+func (n linearNote) refusal(ws string, allowed []tie, states bool) string {
 	switch {
 	case !slices.ContainsFunc(allowed, n.To.same):
 		return fmt.Sprintf("%s is not linked to %s or its project. If it is the same work: ws link %s %s", n.To.URL, ws, ws, n.To.URL)
@@ -413,6 +431,8 @@ func (n linearNote) refusal(ws string, allowed []tie) string {
 		return fmt.Sprintf("it is longer than %d characters", linearText)
 	case unprintable(n.Body):
 		return "it holds characters that do not show (control or direction codes)"
+	case n.Op != "":
+		return n.opRefusal(ws, allowed, states)
 	}
 	return ""
 }
@@ -426,8 +446,9 @@ func offered(root, ws string) (ok []linearNote, refused []linearNote, why []stri
 	}
 	st, _ := loadState(filepath.Join(filepath.Dir(root), ".ws", "state.json"))
 	allowed := linksFor(root, ws, st)
+	states := loadConfig().Sources.Linear.States
 	for _, n := range notes {
-		if r := n.refusal(ws, allowed); r != "" {
+		if r := n.refusal(ws, allowed, states); r != "" {
 			refused, why = append(refused, n), append(why, r)
 			continue
 		}
@@ -457,7 +478,7 @@ func pendingLinear(dir string) []linearNote {
 	posted := loadPosted(dir)
 	var out []linearNote
 	for _, n := range notes {
-		if _, ok := posted[n.key()]; !ok && n.Body != "" {
+		if _, ok := posted[n.key()]; !ok && (n.Body != "" || n.Op != "") {
 			out = append(out, n)
 		}
 	}
@@ -526,6 +547,9 @@ func postLinear(w world, ws string, sc *script) error {
 		return err
 	}
 	allowed := linksFor(w.root, ws, st)
+	if sc != nil {
+		linearSeenFile = filepath.Join(filepath.Dir(refsPath(w.root)), "linear-seen.json")
+	}
 	in := bufio.NewReader(os.Stdin)
 	ask := func(prompt string) string {
 		fmt.Print(prompt)
@@ -534,7 +558,7 @@ func postLinear(w world, ws string, sc *script) error {
 	}
 	printBrief(os.Stdout, dir, "")
 	fmt.Printf("%s%s drafted for Linear by %s.%s Each is asked for by itself, and y posts it at once, as you.\n", bold, plural(len(notes), "update"), ws, reset)
-	posted, read := 0, askRef(cfg)
+	posted := 0
 	defer func() {
 		if posted == 0 {
 			return
@@ -550,36 +574,38 @@ func postLinear(w world, ws string, sc *script) error {
 	}()
 	for i, n := range notes {
 		fmt.Printf("\n%s%d of %d%s  from %s\n", bold, i+1, len(notes), reset, plain(filepath.Base(n.File)))
-		if why := n.refusal(ws, allowed); why != "" {
+		if why := n.refusal(ws, allowed, cfg.States); why != "" {
 			fmt.Printf("  Not offered: %s\n", why)
 			continue
 		}
-		it, err := read(n.To)
+		rkey, err := linearSecret(cfg.ReadKeyFile)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		plan, err := planLinear(ctx, linearAt, rkey, n, cfg.States)
+		cancel()
 		if err != nil {
 			fmt.Printf("  Not offered: %s\n", err)
 			continue
 		}
-		what := "A comment on " + it.Name
-		if n.To.Kind == "project" {
-			what = "An update on the project"
-			if n.Health != "" {
-				what += ", health " + n.Health
-			}
-		}
-		state := ""
-		if it.State != "" {
-			state = " (" + one(it.State, 40) + ")"
-		}
-		fmt.Printf("  %s %q%s\n  %s\n\n", what, one(it.Title, linkTitle), state, link(n.To.URL))
+		fmt.Println(plan.head)
 		body := n.Body
+		// A move and a state have no text of their own to change.
+		texted := n.Op != "move" && n.Op != "state"
 	asking:
 		for {
-			fmt.Println(indent(body))
+			if body != "" && texted {
+				fmt.Println(indent(body))
+			}
 			a := ""
-			if sc != nil {
-				a = sc.ask(os.Stdout, n.key(), choice{"y", "Post it to Linear, as you"})
-			} else {
-				a = ask("\nPost it to Linear? [y] yes  [n] no  [e] edit first  [q] stop: ")
+			switch {
+			case sc != nil:
+				a = sc.ask(os.Stdout, n.key(), choice{"y", plan.label})
+			case texted:
+				a = ask("\nDo it on Linear? [y] yes  [n] no  [e] edit first  [q] stop: ")
+			default:
+				a = ask("\nDo it on Linear? [y] yes  [n] no  [q] stop: ")
 			}
 			switch a {
 			case "y", "yes":
@@ -588,39 +614,67 @@ func postLinear(w world, ws string, sc *script) error {
 					return err
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-				sent := n
-				sent.Body = body
-				made, err := linearSend(ctx, "", key, sent, it.ID)
+				made, added, err := plan.do(ctx, key, body)
 				cancel()
+				// What was kept of Linear no longer describes it.
+				if n.Op != "" && n.Op != "create" {
+					forgetSeen()
+				}
 				if err != nil {
 					return err
 				}
 				posted++
 				if err := markPostedKeys(dir, n.key()); err != nil {
-					return fmt.Errorf("posted, but not noted as posted (it would be offered again): %w", err)
+					return fmt.Errorf("done, but not noted as done (it would be offered again): %w", err)
 				}
-				fmt.Printf("  posted: %s\n", link(made))
+				fmt.Printf("  done: %s\n", link(made))
+				// An issue made here is this workspace's from now on, so
+				// that what is said on it later can go the same way.
+				if added != nil {
+					err := verifyLocked(w.statePath, func() error {
+						st, err := loadState(w.statePath)
+						if err != nil {
+							return err
+						}
+						added.Dir = dirID(dir)
+						if _, err := addLink(&st, ws, *added, time.Now()); err != nil {
+							return err
+						}
+						return st.save(w.statePath)
+					})
+					if err != nil {
+						fmt.Printf("  made, but not linked to %s: %s\n", ws, err)
+					} else {
+						fmt.Printf("  linked to %s\n", ws)
+					}
+				}
 				break asking
 			case "e", "edit":
+				if !texted {
+					continue
+				}
 				text, err := edit(body)
 				if err != nil {
 					fmt.Println("  " + err.Error())
 					continue
 				}
-				if text = strings.TrimSpace(text); text == "" || len([]rune(text)) > linearText || unprintable(text) {
+				text = strings.TrimSpace(text)
+				changed := n
+				changed.Body = text
+				if (text == "" && n.Op != "create") || len([]rune(text)) > linearText || unprintable(text) || changed.opRefusal(ws, allowed, cfg.States) != "" {
 					fmt.Println("  Empty, too long or with characters that do not show: left as it was.")
 					continue
 				}
 				body = text
 			case "q", "quit":
-				fmt.Printf("\n%d posted. ws post %s again for what is left.\n", posted, ws)
+				fmt.Printf("\n%d done. ws post %s again for what is left.\n", posted, ws)
 				return nil
 			case "n", "no":
 				break asking
 			}
 		}
 	}
-	fmt.Printf("\n%d posted.\n", posted)
+	fmt.Printf("\n%d done.\n", posted)
 	return nil
 }
 

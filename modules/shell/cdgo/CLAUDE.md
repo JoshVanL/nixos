@@ -23,6 +23,7 @@ You are running inside a bubblewrap (bwrap) sandbox. Its /tmp is a private tmpfs
 
 ## Go
 
+- The Go module cache (`~/go/pkg/mod`) and build cache (`~/.cache/go-build`) are shared by every sandbox and kept across restarts. Use them as they are: never set `GOPATH`, `GOMODCACHE`, `GOCACHE` or `GOFLAGS=-modcacherw` to somewhere of your own (such as `/tmp`), which downloads and unpacks every module again and fills the disk. Never delete or edit anything in them, and never run `go clean -modcache` or `go clean -cache`.
 - Run `golangci-lint run ./...` when editing Go files to catch lint issues early.
 - Do not over-comment code. Only add comments where the logic is not self-evident.
 
