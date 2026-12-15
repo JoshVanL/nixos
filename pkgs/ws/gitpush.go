@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -79,8 +80,8 @@ func (p pushSpec) validate() error {
 	switch {
 	case p.Clone == "" || p.Remote == "" || p.Branch == "":
 		return fmt.Errorf("--push needs clone, remote and branch: %s", pushForm)
-	case p.Clone == "." || p.Clone == ".." || strings.ContainsAny(p.Clone, "/\\"):
-		return fmt.Errorf("--push: clone %q must be the name of a directory at the top of the workspace", p.Clone)
+	case p.Clone == "." || strings.Contains(p.Clone, "\\") || !filepath.IsLocal(p.Clone):
+		return fmt.Errorf("--push: clone %q must be a directory inside the workspace, by its path from the top", p.Clone)
 	case strings.ContainsAny(p.Remote, ":/\\"):
 		return fmt.Errorf("--push: remote %q must be the name of a remote (as git remote lists it), not an address", p.Remote)
 	case strings.ContainsAny(p.Branch, ":\\~^?*["):
@@ -149,7 +150,8 @@ type pushWork struct {
 	URL       string   // where the remote is: what is pushed to
 	Text      []byte   // the commit message, read once
 	Changed   []string // tracked files with uncommitted changes
-	Untracked []string // new files, not ignored
+	Untracked []string // new files, not ignored, that the session did not add
+	Added     []string // new files the session added (git add): among Changed
 	Nested    []string // repositories inside the clone: never added
 	Ahead     []string // commits the remote branch lacks, newest first, a line each, at most aheadShown
 	AheadAll  int      // how many it lacks in all
@@ -199,10 +201,18 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if err := p.validate(); err != nil {
 		return w, err
 	}
-	w = pushWork{pushSpec: p, Dir: filepath.Join(workspace, p.Clone)}
-	if fi, err := os.Lstat(w.Dir); err != nil || !fi.IsDir() || !exists(w.Dir, ".git") {
-		return w, fmt.Errorf("%s is not a repository at the top of the workspace", p.Clone)
+	// The clone may be deeper in the workspace, or reached by a link in
+	// it: where that leads is worked out once, has to be inside the
+	// workspace, and is what is used from here on, never the link.
+	w = pushWork{pushSpec: p}
+	real, e := filepath.EvalSymlinks(filepath.Join(workspace, p.Clone))
+	if fi, e2 := os.Lstat(real); e != nil || e2 != nil || !fi.IsDir() || !exists(real, ".git") {
+		return w, fmt.Errorf("%s is not a repository in the workspace", p.Clone)
 	}
+	if !under(real, workspace) {
+		return w, fmt.Errorf("%s leads outside the workspace", p.Clone)
+	}
+	w.Dir = real
 	// From the clone itself, read in the jail: where its objects are, the
 	// commit it is at, and the address of the remote.
 	common, err := gitIn(w.Dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -330,6 +340,22 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 					paths = append(paths, entries[i])
 				}
 			}
+		}
+	}
+	// A new file the session added to the clone's own index (git add) is
+	// part of its change, as its commit message says: committed with the
+	// rest on a yes, and shown with it. Left out without [a] are only the
+	// files nobody named.
+	if len(w.Untracked) > 0 {
+		if added, e := gitIn(w.Dir, "diff", "--cached", "--name-only", "--diff-filter=A", "-z", "--no-renames"); e == nil {
+			named := strings.Split(string(added), "\x00")
+			w.Untracked = slices.DeleteFunc(w.Untracked, func(f string) bool {
+				if !slices.Contains(named, f) {
+					return false
+				}
+				w.Changed, w.Added, paths = append(w.Changed, f), append(w.Added, f), append(paths, f)
+				return true
+			})
 		}
 	}
 	if len(w.Changed) > 0 && w.Text == nil {
@@ -629,9 +655,12 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			if commits {
 				stat, _ := w.out("", "diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD", w.tree)
 				fmt.Fprintf(out, "Uncommitted, to be committed (%d files):\n%s\n", len(w.Changed), indent(plain(stat)))
+				if len(w.Added) > 0 {
+					fmt.Fprintf(out, "Of those, new files the session added (%d):\n%s\n", len(w.Added), indent(names(w.Added)))
+				}
 			}
 			if len(w.Untracked) > 0 {
-				fmt.Fprintf(out, "%sNew files, left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(names(w.Untracked)))
+				fmt.Fprintf(out, "%sOther new files, which the session did not add: left out unless you choose [a] (%d):%s\n%s\n", yellow, len(w.Untracked), reset, indent(names(w.Untracked)))
 			}
 			if len(w.Nested) > 0 {
 				fmt.Fprintf(out, "%sRepositories inside the clone, never added:%s\n%s\n", yellow, reset, indent(names(w.Nested)))

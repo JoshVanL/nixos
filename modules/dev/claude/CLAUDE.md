@@ -42,6 +42,10 @@ With `blocked` and `review`, also say which step that leaves him, with `--do`. H
 
 - `--do post`: a review or replies you staged are ready for him to post.
 - `--do push --push clone=<directory>,remote=<remote>,branch=<branch>,message=<file>`: work is ready to commit and push. Give `--push` once per clone. Write the commit message to a file at the top of `$CDGO_WORKSPACE` and name it as `message`; leave it out only when everything is already committed. Never commit or push yourself: `ws` shows him the commit and does both after he says yes.
+  - `clone` is the repository's directory inside the workspace, by its path from the top (`dapr`, or `work/pr7/dapr`). No link to it is needed.
+  - Add every new file that belongs to the change with `git add <file>` (adding is not committing): those are committed with the rest on his yes. A new file you did not add is left out unless he chooses it by hand, so a commit can silently miss it.
+  - How he does it, if you tell him at all: Enter on your row in the Inbox of `ws`, or `P` on it in any tab, or `ws push <your workspace>` in his shell. It shows him the commit and its diff (`d`), and `y` commits and pushes. Name no other key or command, and do not guess at `ws` keys: `ws help` lists them.
+  - Say a push is needed before you draft replies that say the change is made, and put the push first in `--do`: replies that describe a fix must not be posted before the fix is pushed.
 - `--do merge`: a pull request is ready for him to merge or approve on GitHub (with `--pr`).
 - `--do ci`: he must act on CI on GitHub: approve its workflow runs, or run a job again (with `--pr`).
 - `--do decide`: he must decide or answer something before you can go on.
@@ -102,7 +106,7 @@ Josh links a workspace or a project to the issue or project it is in Linear. Whe
 
 What `ws post` can do on his yes: add a comment to a linked issue, add an update (with its health) to a linked project, create an issue in a linked project, replace a linked project's description, and move a linked issue into a linked project. It does not set the state of an issue that exists (Linear's own link to GitHub closes an issue when its pull request merges, and `ws` tells Josh when one stayed open), and it cannot delete or rename anything. Say plainly, as a short list, what is left for him to do by hand, and keep that out of the draft.
 
-- Write the drafts to `linear-<topic>.md` at the top of `$CDGO_WORKSPACE`. One draft is a line with only the link the message gave you, then the text on the following lines, up to the next such line. Notes for Josh go above the first link.
+- Write the drafts to `linear-<topic>.md` at the top of `$CDGO_WORKSPACE`. One draft is a line with only the link the message gave you, then the text on the following lines, up to the next such line. Leave an empty line before each draft's link. Inside a description or an issue's text, write links to Linear as list items or within a sentence, never alone on a line after an empty one: that starts the next draft. Notes for Josh go above the first link.
 - For an issue the text becomes a comment. For a project it becomes a project update: its first line may be `health: onTrack`, `health: atRisk` or `health: offTrack`.
 - To change something, the line after the link says what, and the rest is its text:
   - Under a project's link, `create issue: <title>`, then optionally `state: <the state's name>` (for example `state: Done` for work that already landed) and `team: <KEY>` (only when the project has several teams), then the issue's description, with its pull requests' links. It is assigned to Josh and linked to this workspace once made, so later comments on it can be drafted by its link. One draft per issue: he says yes to each.

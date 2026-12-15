@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,29 +203,48 @@ func TestLinearOps(t *testing.T) {
 	}
 }
 
-// An issue still open well after its workspace's pull request merged is
-// named, once it was read again since, and not when it is closed.
+// An issue still open well after a pull request about it merged is named,
+// once it was read again since: the one issue of a workspace of its own,
+// or one the pull request's title or branch names. Not one that is closed,
+// and not the other issues of a project.
 func TestUnclosed(t *testing.T) {
 	now := time.Now()
-	a, _ := linearRef("https://linear.app/acme/issue/ENG-1")
-	b, _ := linearRef("https://linear.app/acme/issue/ENG-2")
-	c, _ := linearRef("https://linear.app/acme/issue/ENG-3")
-	p, _ := linearRef("https://linear.app/acme/project/pq-0a1b2c3d4e5f")
-	links := map[string][]tie{"wf": {a, b, c, p}, "fresh": {a}}
+	ref := func(u string) tie { l, _ := linearRef(u); return l }
+	a, b, c := ref("https://linear.app/acme/issue/ENG-1"), ref("https://linear.app/acme/issue/ENG-2"), ref("https://linear.app/acme/issue/ENG-3")
+	d, p := ref("https://linear.app/acme/issue/ENG-12"), ref("https://linear.app/acme/project/pq-0a1b2c3d4e5f")
 	old := now.Add(-8 * time.Hour).UnixMilli()
-	merged := map[string]int64{"wf": old, "fresh": now.Add(-time.Hour).UnixMilli()}
+	open := refNote{State: "In Progress", Type: "started", At: now.UnixMilli(), Title: "One"}
 	refs := map[string]refNote{
-		a.key(): {State: "In Progress", Type: "started", At: now.UnixMilli(), Title: "One"},
+		a.key(): open, c.key(): open, d.key(): open,
 		b.key(): {State: "Done", Type: "completed", At: now.UnixMilli()},
-		c.key(): {State: "Todo", Type: "unstarted", At: old}, // not read since the merge
 		p.key(): {State: "Started", At: now.UnixMilli()},
 	}
-	got := unclosed(links, refs, merged, now)
-	if len(got) != 1 || !strings.Contains(got[0].Text, `ENG-1 is still "In Progress"`) || !strings.Contains(got[0].Text, "of wf merged") || got[0].URL != a.URL {
-		t.Fatalf("%+v", got)
+	own := map[string][]tie{"solo": {a, p}, "closed": {b}, "fresh": {a}, "mgr": {a, c, d}, "many": {a, c}}
+	project := map[string][]tie{"task": {a, c, d}}
+	alone := map[string]bool{"solo": true, "closed": true, "fresh": true, "many": true}
+	merged := map[string]merge{
+		"solo":   {At: old},
+		"closed": {At: old},
+		"fresh":  {At: now.Add(-time.Hour).UnixMilli()},
+		"mgr":    {At: old, Said: " fix the thing josh/eng-12-fix"},
+		"task":   {At: old, Said: " [ENG-3] wave two feature/x"},
+		"many":   {At: old, Said: " a fix eng-120"},
+	}
+	var got []string
+	for _, o := range unclosed(own, project, alone, refs, merged, now) {
+		got = append(got, o.Key[:strings.LastIndex(o.Key, ":")])
+	}
+	want := []string{"unclosed:mgr:" + d.key(), "unclosed:solo:" + a.key(), "unclosed:task:" + c.key()}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v\nwant %v", got, want)
+	}
+	// Not read since the merge: said at a later round.
+	refs[a.key()] = refNote{State: "Todo", Type: "unstarted", At: old}
+	if left := unclosed(own, project, alone, refs, map[string]merge{"solo": {At: old}}, now); len(left) != 0 {
+		t.Fatalf("named before Linear was asked again: %+v", left)
 	}
 	var l intakeList
-	if l.add(got[0].Text, "ws", got[0].URL, got[0].Key, now) == 0 || l.add(got[0].Text, "ws", got[0].URL, got[0].Key, now) != 0 {
+	if l.add("x is open", "ws", a.URL, "unclosed:k", now) == 0 || l.add("x is open", "ws", a.URL, "unclosed:k", now) != 0 {
 		t.Error("said twice, or not at all")
 	}
 }
@@ -263,5 +285,56 @@ func TestSeen(t *testing.T) {
 	_, _ = seen("project x", get)
 	if _, _ = seen("project x", get); asked != 5 {
 		t.Fatalf("kept with nowhere to keep it: %d", asked)
+	}
+}
+
+// What was posted before drafts could change things keeps its key; a long
+// text keeps the links inside it; and a description changed on Linear
+// since it was shown is not replaced.
+func TestLinearOpsKept(t *testing.T) {
+	const proj = "https://linear.app/acme/project/pq-0a1b2c3d4e5f"
+	pt, _ := linearRef(proj)
+	plainNote := linearNote{To: pt, Health: "onTrack", Body: "All good."}
+	sum := sha256.Sum256([]byte(pt.key() + "\x00onTrack\x00All good."))
+	if plainNote.key() != "linear:"+hex.EncodeToString(sum[:8]) {
+		t.Error("an update posted before would be offered again")
+	}
+	notes := parseLinearNotes("linear-x.md", strings.Join([]string{
+		proj, "set description", "", "Overview.", "## Issues", "- https://linear.app/acme/issue/ENG-12", "https://linear.app/acme/issue/ENG-13", "## Risks", "None.", "",
+		"https://linear.app/acme/issue/ENG-12", "A comment.", "- https://linear.app/acme/issue/ENG-14", "split here",
+	}, "\n"))
+	if len(notes) != 3 || notes[0].Op != "content" || !strings.Contains(notes[0].Body, "ENG-13") || !strings.HasSuffix(notes[0].Body, "None.") ||
+		notes[1].Body != "A comment." || notes[2].To.ID != "ENG-14" {
+		t.Fatalf("%d drafts: %+v", len(notes), notes)
+	}
+
+	content, writes := "old long text", 0
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ Query string }
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		if strings.Contains(q.Query, "projectUpdate(") {
+			writes++
+			fmt.Fprint(w, `{"data":{"projectUpdate":{"success":true,"project":{"url":"`+proj+`"}}}}`)
+			return
+		}
+		b, _ := json.Marshal(content)
+		fmt.Fprint(w, `{"data":{"project":{"id":"aaaaaaaa-1111-2222-3333-444455556666","name":"PQ","url":"`+proj+`","description":"","content":`+string(b)+`,"teams":{"nodes":[]}}}}`)
+	}))
+	defer api.Close()
+	ctx := context.Background()
+	p, err := planLinear(ctx, api.URL, "readkey", notes[0], false)
+	if err != nil || p.seen != "old long text" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	content = "a colleague's new text"
+	if _, _, err := p.do(ctx, "writekey", "mine"); err == nil || !strings.Contains(err.Error(), "changed on Linear") || writes != 0 {
+		t.Fatalf("a text never shown was replaced: %v, %d writes", err, writes)
+	}
+	later, _ := planLinear(ctx, api.URL, "readkey", notes[0], false)
+	if askID(notes[0].key(), later.seen) == askID(notes[0].key(), p.seen) {
+		t.Error("a yes to the old text holds for the new one")
+	}
+	if _, _, err := later.do(ctx, "writekey", "mine"); err != nil || writes != 1 {
+		t.Fatalf("%v, %d writes", err, writes)
 	}
 }

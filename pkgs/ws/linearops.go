@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"regexp"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -204,6 +204,9 @@ func stateOf(ctx context.Context, api, key, team, name string) (linearState, err
 type linearPlan struct {
 	head  string
 	label string // what the button on the phone says
+	// What of Linear was shown that a yes would lose: a yes from the
+	// phone holds only for this.
+	seen string
 	// do makes the change with the key that may write, and gives the link
 	// to what was made or changed, and the issue it made, if it made one.
 	do func(ctx context.Context, key, body string) (made string, added *tie, err error)
@@ -342,9 +345,19 @@ func planLinear(ctx context.Context, api, key string, n linearNote, states bool)
 		if n.Op == "summary" {
 			field, name, old = "description", "summary line", p.Description
 		}
-		return linearPlan{label: "Replace the project's " + name,
+		return linearPlan{label: "Replace the project's " + name, seen: old,
 			head: fmt.Sprintf("  Replace the %s of project %q\n  %s\n  What it says now, which is lost:\n%s\n  What it would say:\n", name, one(p.Name, linkTitle), link(n.To.URL), was(old)),
 			do: func(ctx context.Context, wkey, body string) (string, *tie, error) {
+				// What is lost is what was shown: asked again now, with
+				// the key that reads, and left alone when it has changed.
+				forgetSeen()
+				now, err := askProject(ctx, api, key, n.To)
+				if err != nil {
+					return "", nil, err
+				}
+				if is := map[string]string{"content": now.Content, "description": now.Description}[field]; is != old {
+					return "", nil, fmt.Errorf("the project's %s was changed on Linear since it was shown to you: nothing is replaced. Run it again to see what it says now", name)
+				}
 				made, err := changed(ctx, wkey, linearProjectEdit, map[string]any{"id": p.ID, "input": map[string]any{field: body}}, "projectUpdate")
 				return made, nil, err
 			}}, nil

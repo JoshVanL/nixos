@@ -365,9 +365,22 @@ func parseLinearNotes(file, text string) []linearNote {
 		out = append(out, *cur)
 		cur, body = nil, nil
 	}
+	// Inside a draft that creates an issue or replaces a text, which may
+	// be long Markdown with links of its own, only a link alone on its
+	// line, with no bullet, after an empty line starts the next draft.
+	long := func() bool {
+		for _, l := range body {
+			if strings.TrimSpace(l) != "" {
+				return opCreate.MatchString(l) || opContent.MatchString(l) || opSummary.MatchString(l)
+			}
+		}
+		return false
+	}
+	bare := regexp.MustCompile(`^<?https://`)
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
 		if m := linearNoteLink.FindStringSubmatch(line); m != nil {
-			if t, ok := linearRef(m[1]); ok {
+			inText := cur != nil && long() && (!bare.MatchString(line) || strings.TrimSpace(body[len(body)-1]) != "")
+			if t, ok := linearRef(m[1]); ok && !inText {
 				flush()
 				cur = &linearNote{To: t, Label: m[2], File: file}
 				continue
@@ -408,7 +421,13 @@ func findLinearNotes(dir string) []linearNote {
 
 // key names a draft by what it says and where it goes.
 func (n linearNote) key() string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{n.To.key(), n.Health, n.Body, n.Op, n.Title, n.State, n.Team, n.MoveTo.key()}, "\x00")))
+	// A comment or an update is keyed as it always was: what was posted
+	// before drafts could change things is not offered again.
+	parts := []string{n.To.key(), n.Health, n.Body}
+	if n.Op != "" {
+		parts = append(parts, n.Op, n.Title, n.State, n.Team, n.MoveTo.key())
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return "linear:" + hex.EncodeToString(sum[:8])
 }
 
@@ -601,7 +620,7 @@ func postLinear(w world, ws string, sc *script) error {
 			a := ""
 			switch {
 			case sc != nil:
-				a = sc.ask(os.Stdout, n.key(), choice{"y", plan.label})
+				a = sc.ask(os.Stdout, askID(n.key(), plan.seen), choice{"y", plan.label})
 			case texted:
 				a = ask("\nDo it on Linear? [y] yes  [n] no  [e] edit first  [q] stop: ")
 			default:

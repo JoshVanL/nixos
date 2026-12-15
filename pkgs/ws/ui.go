@@ -257,7 +257,7 @@ func keyAction(key string, r row) action {
 		return action{quiet: []string{"review", pr}}
 	case "v", "f", "P":
 		if pr == "" {
-			return action{note: "v, f and P are for a pull request: pick a pull request or a review of one"}
+			return action{note: "v, f and P are for a pull request (P also pushes a row that has a commit ready): pick a pull request or a review of one"}
 		}
 		return action{run: []string{map[string]string{"v": "view", "f": "diff", "P": "post"}[key], pr}}
 	case "b":
@@ -834,6 +834,16 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			r.ReviewOf = wavePR(m.views, r.Project)
 		}
 		a := keyAction(k, r)
+		// P is "send what is ready" on any row, in any view: what was
+		// drafted is posted, and what was prepared is committed and pushed,
+		// each shown first and done after a y.
+		if k == "P" {
+			if step := stepOf(r, kidsOf(m.rs, r), m.w.root); step == "push" || (step == "post" && r.Tracker) {
+				if run := doCommand(step, r, kidsOf(m.rs, r)); run != nil {
+					a = action{run: []string{"do", rowKey(r)}}
+				}
+			}
+		}
 		// In the Inbox, Enter does the row's step (ws do), not only opens it.
 		if k == "enter" && m.view == "inbox" {
 			if run := doCommand(stepOf(r, kidsOf(m.rs, r), m.w.root), r, kidsOf(m.rs, r)); run != nil {
@@ -905,7 +915,10 @@ const uiHelp = `
                  none: on someone else's it stages its review for P; on yours
                  it goes through the review comments (replies drafted for P)
                  and then checks and fixes failing CI
-  P              post what was drafted for the pull request, each after you
+  P              send what is ready. On a row with a commit prepared: show
+                 the commit and its diff, then commit and push after your y
+                 (ws push). Otherwise:
+                 post what was drafted for the pull request, each after you
                  confirm: replies, and a staged review, which is created as a
                  draft only you see and opened in the browser to submit
   b              open the pull request in the browser

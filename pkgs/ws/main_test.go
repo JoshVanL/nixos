@@ -2314,6 +2314,42 @@ func TestPushWorkspace(t *testing.T) {
 		return out.String(), pushed
 	}
 
+	// A new file the session added with git add is part of the change: a
+	// yes commits it. One nobody named stays left out.
+	write(filepath.Join(clone, "added.go"), "package x\n")
+	git(clone, "-c", "core.fsmonitor=false", "-c", "filter.evil.clean=cat", "-c", "filter.evil.smudge=cat", "add", "added.go")
+	if w, err := spec.check(ws); err != nil || !slices.Contains(w.Added, "added.go") || slices.Contains(w.Untracked, "added.go") ||
+		!slices.Contains(w.Untracked, "scratch.log") || !slices.Contains(w.Changed, "added.go") {
+		t.Fatalf("a file the session added: %+v %v", w, err)
+	} else {
+		if names, _ := w.out("", "ls-tree", "-r", "--name-only", w.tree); !strings.Contains(names, "added.go") || strings.Contains(names, "scratch.log") {
+			t.Fatalf("what a yes commits: %q", names)
+		}
+		w.cleanup()
+	}
+	git(clone, "-c", "core.fsmonitor=false", "-c", "filter.evil.clean=cat", "-c", "filter.evil.smudge=cat", "rm", "-q", "--cached", "added.go")
+	_ = os.Remove(filepath.Join(clone, "added.go"))
+
+	// A clone deeper in the workspace, or behind a link that stays in it,
+	// is taken by where it really is. One that leads outside is refused.
+	if err := os.MkdirAll(filepath.Join(ws, "deep", "er"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(filepath.Join("..", "..", "cli"), filepath.Join(ws, "deep", "er", "cli"))
+	_ = os.Symlink(filepath.Join("deep", "er", "cli"), filepath.Join(ws, "cli-link"))
+	_ = os.Symlink(t.TempDir(), filepath.Join(ws, "out-link"))
+	for name, ok := range map[string]bool{"cli-link": true, "deep/er/cli": true, "out-link": false, "../cli": false, "/etc": false, "nothing": false} {
+		linked := spec
+		linked.Clone = name
+		w, err := linked.check(ws)
+		if (err == nil) != ok || (ok && w.Dir != clone) {
+			t.Fatalf("clone %q: dir %q, %v", name, w.Dir, err)
+		}
+		if err == nil {
+			w.cleanup()
+		}
+	}
+
 	// No is no: nothing runs.
 	if out, pushed := push("n\n", spec); len(pushed) != 0 || len(ran()) != 0 || !strings.Contains(out, "Skipped") {
 		t.Fatalf("after no: pushed %v, ran %v", pushed, ran())
