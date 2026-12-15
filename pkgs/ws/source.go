@@ -24,7 +24,9 @@ type sourceItem struct {
 	Key  string // the source's own name for it, which never changes: it comes in once
 	Text string // as the list shows it
 	From string // where from, as the list says it
-	URL  string
+	// Which source said so; filled in where the sources are asked.
+	Source string
+	URL    string
 }
 
 // source is a place work comes in from.
@@ -238,6 +240,9 @@ func takeSources(as []*sourceAsker, now time.Time) []sourceItem {
 	var out []sourceItem
 	for _, a := range as {
 		if items, ok := a.take(now); ok {
+			for i := range items {
+				items[i].Source = a.src.Name()
+			}
 			out = append(out, items...)
 		}
 	}

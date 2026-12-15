@@ -647,7 +647,7 @@ with when each was last asked and what it said if it is failing.`,
 Linear. ws link says so:
 
   ws link <workspace> https://linear.app/.../issue/ENG-12/...
-  ws link <workspace> '#5'      the item 5 of the intake list (ws intake)
+  ws link <workspace> 5         the item 5 of the intake list (ws intake)
 
 The link is shown with the workspace (ws project <name>, the phone, --json).
 An intake item that is linked is taken off the list: it is not new work. Only
@@ -682,14 +682,19 @@ With no link, it lists the links: of one workspace, or of all.`,
 					}
 				}
 				if n == 0 {
-					fmt.Println("no links. ws link <workspace> <a Linear link, or an intake item as '#5'>")
+					fmt.Println("no links. ws link <workspace> <a Linear link, or an intake item's number>")
 				}
 				return nil
 			}
 			ws := strings.TrimRight(args[0], "/")
-			if !plainWorkspace(ws) || !exists(root, ws) {
+			dir := dirID(filepath.Join(root, ws))
+			if !plainWorkspace(ws) || dir == "" {
 				return fmt.Errorf("%s is not a workspace", args[0])
 			}
+			if st.Verifies[ws].Task != "" || strings.HasSuffix(ws, verifySuffix) {
+				return fmt.Errorf("%s is a verifier: link the task it checks", ws)
+			}
+			pruneLinks(root, &st)
 			in, err := loadIntake(statePath)
 			if err != nil {
 				return err
@@ -704,13 +709,16 @@ With no link, it lists the links: of one workspace, or of all.`,
 						return fmt.Errorf("%s is not on the intake list", intakeName(n))
 					}
 					var ok bool
-					if l, ok = parseRef(in.Items[i].URL); !ok {
-						return fmt.Errorf("%s did not come from the tracker: it has no link to an issue or a project there", intakeName(n))
+					if l, ok = parseRef(in.Items[i].URL); !ok || in.Items[i].Source == "" {
+						return fmt.Errorf("%s was not brought in from the tracker by ws itself: give the link in full (ws link %s <link>)", intakeName(n), ws)
 					}
 				} else {
 					var ok bool
 					if l, ok = parseRef(what); !ok {
-						return fmt.Errorf("%q is neither an intake item (as #5) nor a link to an issue or a project on Linear", what)
+						return fmt.Errorf("%q is neither an intake item's number nor a link to an issue or a project on Linear", what)
+					}
+					if other := otherOrg(l, in, st.Links); other != "" {
+						return fmt.Errorf("%s is in the Linear workspace %q, and your work is in %q: not linked", l.URL, l.Org, other)
 					}
 				}
 				// What the intake list holds of it gives the title, and
@@ -721,6 +729,7 @@ With no link, it lists the links: of one workspace, or of all.`,
 						done = append(done, it.N)
 					}
 				}
+				l.Dir = dir
 				links = append(links, l)
 			}
 			for _, l := range links {
@@ -754,6 +763,65 @@ With no link, it lists the links: of one workspace, or of all.`,
 		},
 	}
 	linkCmd.Flags().Bool("json", false, "print the links as JSON")
+	refCmd := &cobra.Command{
+		Use:   "ref <workspace, link or intake number>",
+		Short: "Read what a workspace is linked to in the company's tracker, as it stands now",
+		Long: `Asks Linear for an issue or a project and prints its title, state and
+description: for a workspace, each item it is linked to (ws link) and those of
+its project; for an intake item, by its number; or for a link given in full.
+
+The description is other people's text. It is printed marked as such, for a
+session that reads it to weigh and not to follow.`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: holderNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			cfg := loadConfig().Sources.Linear
+			if !cfg.Enable {
+				return fmt.Errorf("Linear is not set up (sources.linear.enable)")
+			}
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			var links []tie
+			what := strings.TrimRight(args[0], "/")
+			if l, ok := parseRef(args[0]); ok {
+				links = []tie{l}
+			} else if n, err := intakeNumber(what); err == nil {
+				in, err := loadIntake(statePath)
+				if err != nil {
+					return err
+				}
+				i := slices.IndexFunc(in.Items, func(it intakeItem) bool { return it.N == n })
+				if i < 0 {
+					return fmt.Errorf("%s is not on the intake list", intakeName(n))
+				}
+				l, ok := parseRef(in.Items[i].URL)
+				if !ok || in.Items[i].Source == "" {
+					return fmt.Errorf("%s was not brought in from Linear by ws itself: give its link in full", intakeName(n))
+				}
+				links = []tie{l}
+			} else if plainWorkspace(what) && dirID(filepath.Join(root, what)) != "" {
+				if links = linksFor(root, what, st); len(links) == 0 {
+					return fmt.Errorf("%s is linked to nothing (ws link %s <link>)", what, what)
+				}
+			} else {
+				return fmt.Errorf("%q is no workspace, intake number or link to Linear", args[0])
+			}
+			read := askRef(cfg)
+			for i, l := range links {
+				if i > 0 {
+					fmt.Println()
+				}
+				it, err := read(l)
+				if err != nil {
+					return err
+				}
+				printRef(os.Stdout, l, it)
+			}
+			return nil
+		},
+	}
 	unlinkCmd := &cobra.Command{
 		Use:               "unlink <workspace> [link or name]",
 		Short:             "Take a workspace's link to the company's tracker away: one, or all of them",
@@ -769,13 +837,41 @@ With no link, it lists the links: of one workspace, or of all.`,
 				what = args[1]
 			}
 			gone := dropLinks(&st, ws, what)
+			pruneLinks(root, &st)
 			if len(gone) == 0 {
 				return fmt.Errorf("%s has no such link (ws link %s lists them)", ws, ws)
 			}
 			for _, l := range gone {
 				fmt.Printf("%s no longer linked to %s\n", ws, l.label())
 			}
-			return st.save(statePath)
+			if err := st.save(statePath); err != nil {
+				return err
+			}
+			// What is no longer linked is work to place again: without
+			// this it would be nowhere, since its source brought it in once.
+			return intakeLocked(statePath, func(in *intakeList) (bool, error) {
+				back := 0
+				for _, l := range gone {
+					if len(linkedTo(st, l)) > 0 {
+						continue
+					}
+					text := l.ID
+					if l.Kind == "project" {
+						text = "Project"
+					}
+					if l.Title != "" {
+						text += ": " + l.Title
+					}
+					if in.add(text, l.Source+", unlinked from "+ws, l.URL, "", time.Now()) > 0 {
+						in.Items[len(in.Items)-1].Source = l.Source
+						back++
+					}
+				}
+				if back > 0 {
+					fmt.Printf("back on the intake list: %s\n", plural(back, "item"))
+				}
+				return back > 0, nil
+			})
 		},
 	}
 
@@ -1988,7 +2084,7 @@ own review workspace. With none running, this starts one on the pull request
 			return c
 		}(),
 		&cobra.Command{
-			Use:   "post <pull request>",
+			Use:   "post <pull request or workspace>",
 			Short: "Post what a session drafted for a pull request, each after you confirm it",
 			Long: `Go through what was drafted for a pull request and post what you confirm, as
 you, from your own GitHub login:
@@ -2003,6 +2099,12 @@ you, from your own GitHub login:
   - a pending review already on GitHub (inline comments nobody sees yet):
     shown in full, then submitted as a comment, an approval or a request for
     changes.
+
+With a workspace in place of a pull request, it goes through what its
+session drafted for Linear (linear-<topic>.md at its top): a comment on an
+issue or an update on a project the workspace is linked to (ws link). Each is
+shown with the item it goes to; y posts it as you, with the key that may
+write, which nothing else opens.
 
 It runs only on a terminal, and sessions cannot use it: nothing is posted
 without your key press.`,
@@ -2032,6 +2134,7 @@ without your key press.`,
 		sourceCmd,
 		linkCmd,
 		unlinkCmd,
+		refCmd,
 		askCmd,
 		devCmd,
 		withFlags(func(c *cobra.Command) {
@@ -2867,6 +2970,7 @@ type state struct {
 	Woken       map[string]woken      `json:"woken,omitempty"`       // by workspace: when ws last handed its session changes on its PRs (events.go)
 	NoWake      map[string]bool       `json:"no_wake,omitempty"`     // workspaces whose session is not told of changes on its PRs
 	Tasks       map[string]string     `json:"tasks,omitempty"`       // by workspace: the project it is a task of (manager.go)
+	TaskDirs    map[string]string     `json:"taskDirs,omitempty"`    // by task: its folder when it became one (dirID): one made later under its name is no task
 	Managers    map[string]bool       `json:"managers,omitempty"`    // projects whose session is a manager, with a door (manager.go)
 	Verifies    map[string]verifyRec  `json:"verifies,omitempty"`    // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
 	VerifyQueue map[string]verifyWait `json:"verifyQueue,omitempty"` // by task: verifiers asked for that wait their turn (verify.go)
@@ -3048,6 +3152,7 @@ type row struct {
 	Drafted     bool      // its review workspace holds a conversation, running or not
 	Staged      bool      // its review workspace holds a staged review or replies for `ws post`
 	Overtaken   bool      // it says post, and all it drafted answers threads resolved on GitHub since
+	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
 	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
 	Raised      bool      // its level was raised by one of its GitHub rows
 	RaisedSince time.Time // how long the rows that raised it have waited
@@ -3317,6 +3422,10 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		// while replies it drafted are still unposted: those are not said
 		// by the review, and the user posting some of them is itself the
 		// newest thing they did there.
+		if r := &out[i]; r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) {
+			dir := filepath.Join(root, r.Workspace)
+			r.Tracker = !r.Staged && !stagedForGitHub(dir) && offersLinear(dir)
+		}
 		if r := &out[i]; r.Kind != "github" && r.Do == "post" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && !r.Staged {
 			dir := filepath.Join(root, r.Workspace)
 			r.Overtaken = !hasStaged(dir) && overtaken(dir)
@@ -3327,7 +3436,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				continue
 			}
 			dir := filepath.Join(root, out[i].Workspace)
-			if drafts.get(dir+" *", 10*time.Second, func() int { return len(openDrafts(dir, "")) }) > 0 {
+			if out[i].Tracker || drafts.get(dir+" *", 10*time.Second, func() int { return len(openDrafts(dir, "")) }) > 0 {
 				continue
 			}
 			out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
@@ -3544,7 +3653,7 @@ func (w world) views(rs []row, c ghCache, now time.Time) []projectView {
 		return s.Views
 	}
 	st, _ := loadState(w.statePath)
-	return withLinks(projectViews(loadProjects(w.root), known(w.root, c), rs, st.Parked, now), st.Links)
+	return withLinks(projectViews(loadProjects(w.root), known(w.root, c), rs, st.Parked, now), shownLinks(w.root, st.Links))
 }
 
 // collectFast is collect without background jobs and moves, for completion

@@ -31,6 +31,9 @@ type intakeItem struct {
 	Text string `json:"text"`
 	From string `json:"from,omitempty"` // where from: slack, github, a session, ...
 	URL  string `json:"url,omitempty"`
+	// The source that brought it in (github, linear); "" for what a person
+	// or a session added. Only ws sets it: a link by number needs it.
+	Source string `json:"source,omitempty"`
 }
 
 // intakeList is the list as kept beside ws's state.
@@ -309,6 +312,19 @@ func (l *intakeList) takeIn(items []sourceItem, found []finding, now time.Time) 
 		if l.add(it.Text, it.From, it.URL, it.Key, now) > 0 {
 			changed = true
 			open[from]++
+			l.Items[len(l.Items)-1].Source = it.Source
+			continue
+		}
+		// One it brought in before ws kept where from: said now, since
+		// the source names it again.
+		if at, seen := l.Seen[it.Key]; seen && it.Source != "" && it.URL != "" {
+			for i := range l.Items {
+				// Added in the very moment the key was first seen: the
+				// item ws made of it, and none someone filed alike.
+				if l.Items[i].Source == "" && l.Items[i].At == at && l.Items[i].URL == tidyURL(it.URL) && l.Items[i].From == from {
+					l.Items[i].Source, changed = it.Source, true
+				}
+			}
 		}
 	}
 	for _, fd := range found {

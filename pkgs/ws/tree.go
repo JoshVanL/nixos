@@ -330,6 +330,10 @@ func stepPR(step string, r row, kids []row) string {
 func doCommand(step string, r row, kids []row) []string {
 	name, pr := target(r), stepPR(step, r, kids)
 	switch {
+	case step == "post" && r.Tracker && r.Workspace != "" && !filepath.IsAbs(r.Workspace):
+		// An update for the tracker is all it has to post: that goes by
+		// workspace, whatever pull request the row is about.
+		return []string{"post", r.Workspace}
 	case step == "post" && pr != "":
 		return []string{"post", pr}
 	case step == "push" && r.Workspace != "" && !filepath.IsAbs(r.Workspace):
@@ -429,7 +433,10 @@ func actionHint(a string) string {
 // staged review not yet created, or a file of replies.
 var stagedIn memo[bool]
 
-func hasStaged(dir string) bool {
+func hasStaged(dir string) bool { return stagedForGitHub(dir) || offersLinear(dir) }
+
+// stagedForGitHub is hasStaged without what is drafted for the tracker.
+func stagedForGitHub(dir string) bool {
 	return stagedIn.get(dir, 10*time.Second, func() bool {
 		// Replies not yet posted: one posted stays in its file.
 		if len(openDrafts(dir, "")) > 0 {

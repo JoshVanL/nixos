@@ -36,10 +36,11 @@
     # `ws dev`: Claude and a shell on this configuration, on the host.
     shell.cdgo.dev.dir = "/keep/etc/nixos";
     # Linear as a source of work for ws: my issues and the projects I lead
-    # come in on the intake list. The key may only read.
+    # come in on the intake list, and updates go back after my yes.
     shell.cdgo.sources.linear = {
       enable = true;
       readKeyFile = "/persist/etc/linear/read";
+      writeKeyFile = "/persist/etc/linear/write";
     };
     # The ws list and its notifications on the phone, over Tailscale.
     shell.cdgo.phone = {

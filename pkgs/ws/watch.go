@@ -322,7 +322,8 @@ func watch(w world, home string) {
 	}
 	// Sandboxes on older instructions (reload.go): one is restarted at a
 	// time, beside the loop, and what is left is said in the list.
-	var reloading, verifying, threading atomic.Bool
+	var reloading, verifying, threading, reffing atomic.Bool
+	var refsAt time.Time
 	var reloadNote atomic.Value
 	cfg := loadConfig()
 	briefing := make(chan struct{}, 1)
@@ -388,6 +389,27 @@ func watch(w world, home string) {
 				defer threading.Store(false)
 				readThreads(w.root, time.Now(), askThreads)
 			}()
+		}
+		// Where what is linked to the tracker stands there, for the list
+		// (linearpost.go).
+		if now.Sub(refsAt) > 5*time.Minute && !reffing.Load() {
+			refsAt = now
+			if lc := loadConfig().Sources.Linear; lc.Enable {
+				reffing.Store(true)
+				go func() {
+					defer reffing.Store(false)
+					_ = verifyLocked(w.statePath, func() error {
+						st, err := loadState(w.statePath)
+						if err != nil || !stampDirs(w.root, &st) {
+							return err
+						}
+						return st.save(w.statePath)
+					})
+					if st, err := loadState(w.statePath); err == nil {
+						readRefs(w.root, liveLinks(w.root, st.Links), time.Now(), askRef(lc))
+					}
+				}()
+			}
 		}
 		// A verifier that waited its turn is started when there is room,
 		// one a round of this.
@@ -475,7 +497,7 @@ func watch(w world, home string) {
 		} else {
 			wt.toldStopped = false
 		}
-		views := withLinks(projectViews(ps, known(w.root, gh), rs, st.Parked, now), st.Links)
+		views := withLinks(projectViews(ps, known(w.root, gh), rs, st.Parked, now), shownLinks(w.root, st.Links))
 		writeSnapshot(snapshot{At: now, Rows: rs, Views: views, Warn: warn})
 
 		// What happened since the last look, for the scoreboard

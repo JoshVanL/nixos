@@ -168,6 +168,16 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 				return no(foundOnlyLists)
 			}
 			return true, ""
+		case "ref":
+			// What the project or one of its tasks is linked to, and
+			// nothing it names itself.
+			if _, err := intakeNumber(target); len(args) != 2 || err == nil {
+				return no("ws ref takes the project's name or one of its tasks: ws ref " + name)
+			}
+			if target == name {
+				return true, ""
+			}
+			return task()
 		case "log", "peek", "verify":
 			return task()
 		case "view", "diff", "review", "prep":
@@ -284,6 +294,7 @@ func setTasks(w world, name string, workspaces []string, add bool) error {
 		switch {
 		case !add:
 			if st.Tasks[ws] == name {
+				delete(st.TaskDirs, ws)
 				delete(st.Tasks, ws)
 			}
 			continue
@@ -296,6 +307,10 @@ func setTasks(w world, name string, workspaces []string, add bool) error {
 		case st.Tasks[ws] != "" && st.Tasks[ws] != name && ps[st.Tasks[ws]].Name != "":
 			return fmt.Errorf("%s is already a task of %s: ws project drop %s %s first", ws, st.Tasks[ws], st.Tasks[ws], ws)
 		}
+		if st.TaskDirs == nil {
+			st.TaskDirs = map[string]string{}
+		}
+		st.TaskDirs[ws] = dirID(filepath.Join(w.root, ws))
 		st.Tasks[ws] = name
 		st.Managers[name] = true // given tasks by the user: a manager
 	}

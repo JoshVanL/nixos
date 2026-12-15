@@ -129,7 +129,7 @@ func (m ui) load() tea.Cmd {
 		hs := holders(w.root)
 		rs := rows(w.root, ps, liveSessions(w.sessionsDir), jobs, hs, c, st, now)
 		w.fill(rs)
-		return rowsMsg{rs: rs, gh: c, views: withLinks(projectViews(ps, known(w.root, c), rs, st.Parked, now), st.Links), warn: warnings(w.statePath, hs), now: now}
+		return rowsMsg{rs: rs, gh: c, views: withLinks(projectViews(ps, known(w.root, c), rs, st.Parked, now), shownLinks(w.root, st.Links)), warn: warnings(w.statePath, hs), now: now}
 	}
 }
 

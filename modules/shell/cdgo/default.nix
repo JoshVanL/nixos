@@ -10,7 +10,7 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
-    sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile projects pollMinutes; };
+    sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -172,6 +172,16 @@ in {
         '';
       };
 
+      writeKeyFile = mkOption {
+        type = types.str;
+        default = "";
+        example = "/persist/etc/linear/write";
+        description = ''
+          A file holding a personal API key that may write. Only `ws post`
+          opens it, after the user confirmed what is posted: the watcher and
+          the sessions never do. Empty: nothing is posted to Linear.
+        '';
+      };
 
       projects = mkOption {
         type = types.bool;

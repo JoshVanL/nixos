@@ -107,6 +107,9 @@ type prEvent struct {
 	// Task marks what a task of the project said (PR is then the task's
 	// workspace), for its manager: no change on a pull request.
 	Task bool `json:"task,omitempty"`
+	// Note marks what ws itself asks of the session, in What as a whole
+	// sentence: no change on a pull request, and not from a task.
+	Note bool `json:"note,omitempty"`
 }
 
 func failing(checks string) bool { return checks == "FAILURE" || checks == "ERROR" }
@@ -255,6 +258,10 @@ type prWatch struct {
 	// By workspace: the time of the newest finding taken from it
 	// (found.go).
 	Found map[string]int64 `json:"found,omitempty"`
+	// By workspace: when its session was last asked for an update to
+	// what it is linked to (linearpost.go).
+	LinearAsked map[string]int64  `json:"linear_asked,omitempty"`
+	LinearOwed  map[string]string `json:"linear_owed,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -297,9 +304,14 @@ func wokenFor(evs []prEvent) string {
 // wakeText is the message a session is handed.
 func wakeText(evs []prEvent) string {
 	var parts, tasks []string
+	var notes []string
 	for _, e := range evs {
 		if e.Task {
 			tasks = append(tasks, e.PR+" "+e.What)
+			continue
+		}
+		if e.Note {
+			notes = append(notes, "[ws] "+e.What)
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s: %s (%s)", e.PR, e.What, e.URL))
@@ -313,6 +325,7 @@ func wakeText(evs []prEvent) string {
 		out = append(out, "[ws] Changes in your project, from its tasks: "+strings.Join(tasks, "; ")+
 			". Read what each did (ws log <task>), give it its next step if it has one (ws send <task> '...'), and keep PROJECT.md current.")
 	}
+	out = append(out, notes...)
 	return strings.Join(out, " ") + " Finish by saying where this stands with ws status."
 }
 
@@ -473,6 +486,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	if err != nil {
 		return log
 	}
+	var mergedFor []string // the workspaces a pull request of which merged, this round
 	if gh.Pulses != nil && gh.Fetched.After(prw.Fetched) {
 		fresh := settle(prw.Pulses, gh.Pulses, gh, gh.Fetched)
 		// The first read has nothing to compare with: what is wrong already
@@ -526,6 +540,9 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 					prw.Log[ws] = prw.Log[ws][n-20:]
 				}
 				log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
+				if strings.HasPrefix(e.What, "it merged") {
+					mergedFor = append(mergedFor, ws)
+				}
 			}
 		}
 		prw.Fetched, prw.Pulses = gh.Fetched, fresh
@@ -576,6 +593,25 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		}
 		_ = prw.save(w.root)
 	}
+	// What is linked to the tracker is asked for an update: when a pull
+	// request of it merged, and weekly (linearpost.go).
+	if prw.LinearAsked == nil {
+		prw.LinearAsked = map[string]int64{}
+	}
+	if prw.LinearOwed == nil {
+		prw.LinearOwed = map[string]string{}
+	}
+	wasAsked, wasOwed := maps.Clone(prw.LinearAsked), maps.Clone(prw.LinearOwed)
+	for ws, evs := range linearAsks(w.root, st, prw.LinearAsked, prw.LinearOwed, mergedFor, func(ws string) bool {
+		_, ok := holderIn(w.root, filepath.Join(w.root, ws))
+		return ok
+	}, now) {
+		prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
+		log = append(log, fmt.Sprintf("%s: asked for an update to Linear", ws))
+	}
+	if !maps.Equal(wasAsked, prw.LinearAsked) || !maps.Equal(wasOwed, prw.LinearOwed) {
+		_ = prw.save(w.root)
+	}
 	// What ran beside this loop has to tell sessions (verify.go).
 	if gave := giveUps.take(); len(gave) > 0 {
 		for ws, evs := range gave {
@@ -589,6 +625,11 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	// What comes in by itself goes on the intake list: what the sources
 	// say is waiting (source.go), and what a session of no project found.
 	iss := takeSources(sources(), now)
+	if len(iss) > 0 {
+		// What is linked to a workspace is work there is, not work coming in.
+		lst, _ := loadState(w.statePath)
+		iss = unlinked(iss, liveLinks(w.root, lst.Links))
+	}
 	noteSources(w.statePath, sources())
 	if len(iss) > 0 || len(found) > 0 {
 		added := 0

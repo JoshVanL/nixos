@@ -518,7 +518,7 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 			}
 		}
 		st, _ := loadState(w.statePath)
-		views = withLinks(projectViews(ps, known(w.root, c), rs, st.Parked, s.now), st.Links)
+		views = withLinks(projectViews(ps, known(w.root, c), rs, st.Parked, s.now), shownLinks(w.root, st.Links))
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")

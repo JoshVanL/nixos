@@ -25,6 +25,7 @@ type linearConfig struct {
 	Enable        bool   `json:"enable"`
 	WorkspaceFile string `json:"workspaceFile"` // a file holding its name in links (linear.app/<name>/...); "" for any
 	ReadKeyFile   string `json:"readKeyFile"`   // a personal API key that may only read
+	WriteKeyFile  string `json:"writeKeyFile"`  // a key that may write: opened by ws post alone, after the user said yes
 	Projects      bool   `json:"projects"`      // whether the projects the user leads come in
 	PollMinutes   int    `json:"pollMinutes"`
 }

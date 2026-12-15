@@ -39,7 +39,7 @@ func doorPath(home string) string {
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
-	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link",
+	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
@@ -70,9 +70,19 @@ func doorAllows(args []string) (bool, string) {
 	if first == "link" {
 		for i, a := range args[1:] {
 			if _, err := intakeNumber(a); strings.HasPrefix(a, "-") && a != "--json" || i > 0 && err != nil {
-				return false, "the control session links a workspace only to an item of the intake list, by its number: ws link <workspace> #<n>. A link given in full is the user's to make"
+				return false, "the control session links a workspace only to an item of the intake list, by its number: ws link <workspace> <n>. A link given in full is the user's to make"
 			}
 		}
+	}
+	// What it reads of the tracker is what the user linked or ws brought
+	// in: a link of its own choosing is not read for it.
+	if first == "ref" {
+		if len(args) != 2 || strings.HasPrefix(args[1], "-") || strings.Contains(args[1], "/") {
+			return false, "the control session reads a workspace's links or an intake item: ws ref <workspace>, ws ref <n>"
+		}
+	}
+	if first == "source" && !listOnly(args[1:], []string{"--json"}) {
+		return false, "ws source only lists: ws source, ws source --json"
 	}
 	// Logging in to another account is the user's, at a terminal.
 	if first == "account" && len(args) > 1 && !slices.Contains([]string{"--json", "use", "save"}, args[1]) {
@@ -96,7 +106,7 @@ func devDoorAllows(args []string) (bool, string) {
 	if len(args) > 0 {
 		first = args[0]
 	}
-	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "help"}, first) {
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "source", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
@@ -104,6 +114,9 @@ func devDoorAllows(args []string) (bool, string) {
 	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists
+	}
+	if first == "source" && !listOnly(args[1:], []string{"--json"}) {
+		return false, "ws source only lists: ws source, ws source --json"
 	}
 	if first == "intake" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "in the dev window ws intake only lists: run the rest in the shell beside it"

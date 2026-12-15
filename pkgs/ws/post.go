@@ -111,9 +111,11 @@ func findDrafts(dir, pr string) []draft {
 			}
 			return nil
 		}
+		// Nor is what was drafted for the tracker, which names pull
+		// requests in passing (linearpost.go).
 		// A brief is for the user to read, not to post, whatever links it
 		// holds.
-		if !strings.HasSuffix(path, ".md") || isBrief(path) {
+		if !strings.HasSuffix(path, ".md") || isBrief(path) || strings.HasPrefix(filepath.Base(path), "linear-") {
 			return nil
 		}
 		b, err := os.ReadFile(path)
@@ -172,17 +174,29 @@ func loadPosted(dir string) map[string]int64 {
 	if b, err := os.ReadFile(postedPath(dir)); err == nil {
 		_ = json.Unmarshal(b, &out)
 	}
+	if out == nil { // the file is the session's to write: it may hold "null"
+		out = map[string]int64{}
+	}
 	return out
 }
 
 // markPosted records drafts as posted.
 func markPosted(dir string, ds ...draft) error {
-	if len(ds) == 0 {
+	keys := make([]string, 0, len(ds))
+	for _, d := range ds {
+		keys = append(keys, d.key())
+	}
+	return markPostedKeys(dir, keys...)
+}
+
+// markPostedKeys records what was posted by its key.
+func markPostedKeys(dir string, keys ...string) error {
+	if len(keys) == 0 {
 		return nil
 	}
 	posted := loadPosted(dir)
-	for _, d := range ds {
-		posted[d.key()] = time.Now().Unix()
+	for _, k := range keys {
+		posted[k] = time.Now().Unix()
 	}
 	b, _ := json.MarshalIndent(posted, "", "  ")
 	if err := os.MkdirAll(filepath.Dir(postedPath(dir)), 0o755); err != nil {
@@ -335,6 +349,12 @@ func quote(s string, n int) string {
 // post walks the user through what was drafted for a pull request and posts
 // what they confirm.
 func post(w world, name string) error {
+	// A workspace, and no pull request: what it drafted for Linear.
+	if _, isPR := prKey(name); !isPR {
+		if ws := strings.TrimRight(name, "/"); plainWorkspace(ws) && dirID(filepath.Join(w.root, ws)) != "" {
+			return postLinear(w, ws)
+		}
+	}
 	pr, ok := prKey(name)
 	if !ok {
 		return fmt.Errorf("%q is not a pull request (owner/repo#number, or its URL)", name)
@@ -368,6 +388,16 @@ func post(w world, name string) error {
 		places = append(places, workspaceOf(w.root, dir))
 	}
 	wsName, wsDir, ds, already, staged, hasStaged := toPost(w.root, pr, places)
+	// What it also drafted for the tracker is said at the end: that is
+	// posted by workspace.
+	defer func() {
+		for _, n := range append([]string{wsName}, places...) {
+			if n != "" && offersLinear(filepath.Join(w.root, n)) {
+				fmt.Printf("%s also drafted an update for Linear: ws post %s\n", n, n)
+				return
+			}
+		}
+	}()
 	if already > 0 {
 		fmt.Printf("%s%d replies or comments drafted for %s are already posted, and not shown again.%s\n", dim, already, pr, reset)
 	}
