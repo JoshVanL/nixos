@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -281,5 +282,67 @@ func TestGitHubGlance(t *testing.T) {
 	asked = nil
 	if get(now.Add(3*time.Minute+ghFullEvery)) != "B" || strings.Join(asked, " ") != "glance full" {
 		t.Fatalf("once the full answer is old: %v", asked)
+	}
+}
+
+// The workspaces are reached through a link (~/sandbox is one), and a
+// worktree names its repository by the path it was made under: the linked
+// one. ws reads such a clone all the same, in its jail.
+func TestPushWorktreeThroughLink(t *testing.T) {
+	if bwrap, err := jailProbe(); err != nil || bwrap == "" {
+		t.Skip("no jail here")
+	}
+	real := filepath.Join(t.TempDir(), "keep")
+	link := filepath.Join(t.TempDir(), "home-sandbox")
+	ws := filepath.Join(link, "workspace", "proj")
+	if err := os.MkdirAll(filepath.Join(real, "workspace", "proj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	git := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command(gitPath(), append([]string{"-C", dir, "-c", "user.name=x", "-c", "user.email=x@x.invalid", "-c", "init.defaultBranch=main"}, args...)...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	clone := filepath.Join(ws, "dapr")
+	if err := os.MkdirAll(clone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(clone, "init", "-q")
+	git(clone, "commit", "-q", "--allow-empty", "-m", "first")
+	git(clone, "remote", "add", "fork", "https://github.com/someone/dapr")
+	if err := os.MkdirAll(filepath.Join(ws, "pq", "pr"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Made under the linked path, as a session in its sandbox makes one.
+	tree := filepath.Join(ws, "pq", "pr", "dapr")
+	git(clone, "worktree", "add", "-q", "-b", "feat", tree, "HEAD")
+	// In its sandbox the linked path is the only one there is, so that is
+	// what git wrote down. Here git saw through the link: put it back.
+	if err := os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: "+filepath.Join(clone, ".git", "worktrees", "dapr")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clone, ".git", "worktrees", "dapr", "gitdir"), []byte(filepath.Join(tree, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := pushWork{pushSpec: pushSpec{Clone: "pq/pr/dapr", Remote: "fork", Branch: "feat"}}
+	w.Dir, _ = filepath.EvalSymlinks(tree)
+	w.Root, _ = filepath.EvalSymlinks(ws)
+	w.As = ws
+	common, err := w.in("rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(common)), "/dapr/.git") {
+		t.Fatalf("the worktree's repository was not reached: %q %v", common, err)
+	}
+	if url, err := w.in("config", "--get", "remote.fork.url"); err != nil || strings.TrimSpace(string(url)) != "https://github.com/someone/dapr" {
+		t.Fatalf("its remote: %q %v", url, err)
+	}
+	// Without the linked name in the jail, this is what failed.
+	w.As = ""
+	if _, err := w.in("rev-parse", "--git-common-dir"); err == nil {
+		t.Error("the test does not show the fault it is for")
 	}
 }

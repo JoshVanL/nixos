@@ -2553,7 +2553,9 @@ func TestPushWorkspace(t *testing.T) {
 		t.Error("a remote name with a control character is accepted")
 	}
 
-	// A repository inside the clone is never stepped into: one that is
+	// A repository inside the clone is never stepped into: one that is tracked
+	// (a submodule) stays as the last commit has it, and the rest is pushed;
+	// was: one that is
 	// tracked (a submodule) makes the clone refused, and one that is only
 	// there is listed and left out, with its planted program not run.
 	nested := filepath.Join(clone, "inner")
@@ -2571,7 +2573,7 @@ func TestPushWorkspace(t *testing.T) {
 	git(nested, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "filter.evil.clean=cat", "commit", "-q", "--allow-empty", "-m", "inner")
 	git(clone, append(off, "-c", "protocol.file.allow=always", "update-index", "--add", "--cacheinfo", "160000,"+git(nested, "rev-parse", "HEAD")+",inner")...)
 	git(clone, append(off, "commit", "-q", "-m", "a submodule")...)
-	if out, pushed := push("y\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"}); len(pushed) != 0 || !strings.Contains(out, "a repository inside it") {
+	if out, pushed := push("d\ny\n", pushSpec{Clone: "cli", Remote: "origin", Branch: "raced", Message: "fix.commit.txt"}); len(pushed) != 1 || !strings.Contains(out, "(submodules): they are not looked into") {
 		t.Errorf("a clone with a submodule: pushed %v\n%s", pushed, out)
 	}
 	if exists("", planted) {

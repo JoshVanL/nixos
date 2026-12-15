@@ -86,13 +86,17 @@ func gitPath() string {
 // bound read-only. Git never takes the index lock: a session may be working
 // in the clone at the same moment.
 func jailedGit(ctx context.Context, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
-	return jailedGitIn(ctx, filepath.Dir(clone), clone, write, also, args...)
+	return jailedGitIn(ctx, filepath.Dir(clone), "", clone, write, also, args...)
 }
 
 // jailedGitIn is jailedGit for a clone anywhere below workspace, which is
 // what the jail holds: a clone deeper down, or a worktree of another clone
 // of the workspace, reaches its repository there and nothing beyond it.
-func jailedGitIn(ctx context.Context, workspace, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
+//
+// as is another path the workspace goes by, when it is reached through a
+// link (~/sandbox is one): a worktree names its repository by the path it
+// was made under, so the workspace is in the jail under that name too.
+func jailedGitIn(ctx context.Context, workspace, as, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
 	bwrap, err := jailProbe()
 	if err != nil {
 		return nil, err
@@ -112,6 +116,9 @@ func jailedGitIn(ctx context.Context, workspace, clone string, write bool, also 
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
 		"--ro-bind", "/nix/store", "/nix/store",
 		bind, workspace, workspace,
+	}
+	if as != "" && as != workspace {
+		jail = append(jail, bind, workspace, as)
 	}
 	for _, p := range also {
 		jail = append(jail, "--ro-bind", p, p)
