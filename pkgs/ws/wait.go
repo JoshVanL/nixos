@@ -81,3 +81,37 @@ func setWaiting(statePath string, off bool, names ...string) error {
 func waitNote(since time.Time, now time.Time) string {
 	return fmt.Sprintf("you set it to wait for GitHub %s ago: it comes back when something happens there (W takes that back)", ago(now.Sub(since)))
 }
+
+// ownMarks lays what the user has just done over rows read a moment
+// earlier (the watcher's last picture of the list): what they marked
+// done is gone, what they snoozed is quiet, and what they set to wait for
+// GitHub waits. The list then shows a key's effect when it comes back
+// from a command, not at the watcher's next round.
+func ownMarks(rs []row, st state, now time.Time) []row {
+	if len(st.Parked) == 0 && len(st.Snoozed) == 0 && len(st.Waiting) == 0 {
+		return rs
+	}
+	out := make([]row, 0, len(rs))
+	for _, r := range rs {
+		key := r.Name()
+		if r.Kind != "github" && r.Workspace != "" {
+			key = r.Workspace
+		}
+		if at, ok := st.Parked[key]; ok && r.Kind != "job" && r.Kind != "reminder" && !r.Since.After(time.UnixMilli(at)) {
+			continue
+		}
+		if until, ok := st.Snoozed[r.Name()]; ok && now.UnixMilli() < until && r.SnoozedUntil.IsZero() {
+			r.Level, r.SnoozedUntil = quiet, time.UnixMilli(until)
+		}
+		since, waits := waitsOn(st, r)
+		switch {
+		case waits && needsUser(r.Level):
+			r.Level, r.Waits, r.Note = waiting, true, waitNote(since, now)
+		case !waits && r.Waits:
+			// Taken back: its own level is read again in a moment.
+			r.Level, r.Waits, r.Note = act, false, ""
+		}
+		out = append(out, r)
+	}
+	return out
+}

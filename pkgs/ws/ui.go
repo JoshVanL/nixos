@@ -120,6 +120,10 @@ func (m ui) load() tea.Cmd {
 		c, _ := loadGitHub()
 		// The watcher's snapshot when there is one: instant.
 		if s, ok := w.latest(now); ok {
+			// With what the user did since that picture was taken.
+			if st, err := loadState(w.statePath); err == nil {
+				s.Rows = ownMarks(s.Rows, st, now)
+			}
 			return rowsMsg{rs: s.Rows, gh: c, views: s.Views, warn: s.Warn, now: now}
 		}
 		st, err := loadState(w.statePath)

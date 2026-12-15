@@ -421,3 +421,31 @@ func TestKeysShowAtOnce(t *testing.T) {
 		t.Fatalf("later: %+v", got)
 	}
 }
+
+// What the user did since the watcher last drew the list shows when the
+// list is read from that drawing.
+func TestOwnMarks(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	rs := []row{
+		{Kind: "session", Workspace: "gone", Sandbox: "gone", Level: act, Since: old},
+		{Kind: "github", PR: "o/r#7", Level: turn, Since: old},
+		{Kind: "session", Workspace: "nap", Sandbox: "nap", Level: act, Since: old},
+		{Kind: "session", Workspace: "back", Sandbox: "back", Level: waiting, Waits: true, Since: old},
+		{Kind: "session", Workspace: "same", Sandbox: "same", Level: act, Since: old},
+		{Kind: "session", Workspace: "woke", Sandbox: "woke", Level: act, Since: now},
+	}
+	st := state{
+		Parked:  map[string]int64{"gone": now.UnixMilli(), "woke": now.Add(-time.Minute).UnixMilli()},
+		Snoozed: map[string]int64{"nap": now.Add(time.Hour).UnixMilli()},
+		Waiting: map[string]int64{"o/r#7": now.UnixMilli()},
+	}
+	got := ownMarks(rs, st, now)
+	if len(got) != 5 || got[0].PR != "o/r#7" || got[0].Level != waiting || !got[0].Waits || got[1].Level != quiet ||
+		got[2].Waits || got[2].Level != act || got[3].Level != act || got[4].Workspace != "woke" {
+		t.Fatalf("%+v", got)
+	}
+	if same := ownMarks(rs, state{}, now); len(same) != len(rs) {
+		t.Fatal("rows lost with nothing marked")
+	}
+}
