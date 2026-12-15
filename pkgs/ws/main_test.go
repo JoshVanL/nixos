@@ -2338,7 +2338,9 @@ func TestPushWorkspace(t *testing.T) {
 	_ = os.Symlink(filepath.Join("..", "..", "cli"), filepath.Join(ws, "deep", "er", "cli"))
 	_ = os.Symlink(filepath.Join("deep", "er", "cli"), filepath.Join(ws, "cli-link"))
 	_ = os.Symlink(t.TempDir(), filepath.Join(ws, "out-link"))
-	for name, ok := range map[string]bool{"cli-link": true, "deep/er/cli": true, "out-link": false, "../cli": false, "/etc": false, "nothing": false} {
+	_ = os.Symlink(".", filepath.Join(ws, "self"))
+	for name, ok := range map[string]bool{"cli-link": true, "deep/er/cli": true, "out-link": false, "../cli": false, "/etc": false, "nothing": false,
+		"./": false, "cli/..": false, "self": false} {
 		linked := spec
 		linked.Clone = name
 		w, err := linked.check(ws)
@@ -2349,6 +2351,22 @@ func TestPushWorkspace(t *testing.T) {
 			w.cleanup()
 		}
 	}
+
+	// A worktree of the clone, deeper in the workspace: its repository is
+	// the clone's, which the jail must hold too.
+	tree := filepath.Join(ws, "work", "pr7", "cli")
+	if err := os.MkdirAll(filepath.Dir(tree), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(clone, "-c", "core.fsmonitor=false", "-c", "filter.evil.clean=cat", "-c", "filter.evil.smudge=cat", "worktree", "add", "-q", "--detach", tree, "HEAD")
+	deeper := spec
+	deeper.Clone, deeper.Message = "work/pr7/cli", ""
+	if w, err := deeper.check(ws); err != nil || w.Dir != tree || w.Root != ws {
+		t.Fatalf("a worktree deeper in the workspace: %+v %v", w, err)
+	} else {
+		w.cleanup()
+	}
+	git(clone, "-c", "core.fsmonitor=false", "worktree", "remove", "--force", tree)
 
 	// No is no: nothing runs.
 	if out, pushed := push("n\n", spec); len(pushed) != 0 || len(ran()) != 0 || !strings.Contains(out, "Skipped") {

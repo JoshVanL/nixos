@@ -86,6 +86,13 @@ func gitPath() string {
 // bound read-only. Git never takes the index lock: a session may be working
 // in the clone at the same moment.
 func jailedGit(ctx context.Context, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
+	return jailedGitIn(ctx, filepath.Dir(clone), clone, write, also, args...)
+}
+
+// jailedGitIn is jailedGit for a clone anywhere below workspace, which is
+// what the jail holds: a clone deeper down, or a worktree of another clone
+// of the workspace, reaches its repository there and nothing beyond it.
+func jailedGitIn(ctx context.Context, workspace, clone string, write bool, also []string, args ...string) (*exec.Cmd, error) {
 	bwrap, err := jailProbe()
 	if err != nil {
 		return nil, err
@@ -96,7 +103,6 @@ func jailedGit(ctx context.Context, clone string, write bool, also []string, arg
 		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 		return cmd, nil
 	}
-	workspace := filepath.Dir(clone)
 	bind := "--ro-bind"
 	if write {
 		bind = "--bind"

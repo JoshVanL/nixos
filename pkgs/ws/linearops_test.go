@@ -300,11 +300,14 @@ func TestLinearOpsKept(t *testing.T) {
 		t.Error("an update posted before would be offered again")
 	}
 	notes := parseLinearNotes("linear-x.md", strings.Join([]string{
-		proj, "set description", "", "Overview.", "## Issues", "- https://linear.app/acme/issue/ENG-12", "https://linear.app/acme/issue/ENG-13", "## Risks", "None.", "",
-		"https://linear.app/acme/issue/ENG-12", "A comment.", "- https://linear.app/acme/issue/ENG-14", "split here",
+		proj, "set description", "", "Overview.", "## Issues", "- https://linear.app/acme/issue/ENG-12", "", "* https://linear.app/acme/issue/ENG-13", "## Risks", "None.",
+		proj, "create issue: B",
+		"- " + proj, "create issue: C", "text",
+		"https://linear.app/acme/issue/ENG-12", "create issue: only words here", "- https://linear.app/acme/issue/ENG-14", "split here",
 	}, "\n"))
-	if len(notes) != 3 || notes[0].Op != "content" || !strings.Contains(notes[0].Body, "ENG-13") || !strings.HasSuffix(notes[0].Body, "None.") ||
-		notes[1].Body != "A comment." || notes[2].To.ID != "ENG-14" {
+	if len(notes) != 5 || notes[0].Op != "content" || !strings.Contains(notes[0].Body, "ENG-13") || !strings.HasSuffix(notes[0].Body, "None.") ||
+		notes[1].Title != "B" || notes[2].Title != "C" || notes[2].Body != "text" ||
+		notes[3].Op != "" || notes[3].Body != "create issue: only words here" || notes[4].To.ID != "ENG-14" {
 		t.Fatalf("%d drafts: %+v", len(notes), notes)
 	}
 
@@ -336,5 +339,34 @@ func TestLinearOpsKept(t *testing.T) {
 	}
 	if _, _, err := later.do(ctx, "writekey", "mine"); err != nil || writes != 1 {
 		t.Fatalf("%v, %d writes", err, writes)
+	}
+}
+
+// What a git index holds is printed without what git notes of the files'
+// times, and differs once a file is added.
+func TestIndexPrint(t *testing.T) {
+	entry := func(ctime byte, sha byte, name string) []byte {
+		e := make([]byte, 62)
+		e[0], e[27], e[40] = ctime, 0o44, sha
+		e[61] = byte(len(name))
+		e = append(e, name...)
+		return append(e, make([]byte, 8-len(e)%8)...)
+	}
+	index := func(es ...[]byte) []byte {
+		b := []byte{'D', 'I', 'R', 'C', 0, 0, 0, 2, 0, 0, 0, byte(len(es))}
+		for _, e := range es {
+			b = append(b, e...)
+		}
+		return append(b, make([]byte, 20)...)
+	}
+	base := indexPrint(index(entry(1, 7, "a.go"), entry(1, 8, "dir/b.go")))
+	if base != indexPrint(index(entry(9, 7, "a.go"), entry(5, 8, "dir/b.go"))) {
+		t.Error("a look at the files changed the print")
+	}
+	if base == indexPrint(index(entry(1, 7, "a.go"), entry(1, 8, "dir/b.go"), entry(1, 9, "new.sh"))) || base == indexPrint(index(entry(1, 7, "a.go"), entry(1, 6, "dir/b.go"))) {
+		t.Error("a file added or changed in the index is not seen")
+	}
+	if indexPrint([]byte("junk")) != sha256.Sum256([]byte("junk")) {
+		t.Error("what is not read as an index is not printed whole")
 	}
 }

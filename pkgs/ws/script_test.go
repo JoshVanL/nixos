@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -242,5 +243,43 @@ func TestRightLines(t *testing.T) {
 	}
 	if got[9] || got[14] || got[40] || got[43] || len(got) != 6 {
 		t.Errorf("lines outside the patch taken: %v", got)
+	}
+}
+
+// The watcher's searches: a cheap glance each time, and the full search
+// only when the glance changed or the last full answer is old.
+func TestGitHubGlance(t *testing.T) {
+	var asked []string
+	state := "A"
+	ask := func(_, query, _ string, out any) error {
+		if query == ghGlance {
+			asked = append(asked, "glance")
+			return json.Unmarshal([]byte(`{"data":{"search":{"issueCount":1,"nodes":[{"updatedAt":"`+state+`"}]}}}`), out)
+		}
+		asked = append(asked, "full")
+		return json.Unmarshal([]byte(`{"data":{"viewer":{"login":"me"},"search":{"nodes":[{"url":"https://github.com/o/r/pull/1","title":"`+state+`"}]}}}`), out)
+	}
+	now := time.Now()
+	get := func(at time.Time) string {
+		t.Helper()
+		var r ghResult
+		if err := ghSearchKept("tok", "is:pr test-"+t.Name(), &r, at, ask); err != nil || len(r.Data.Search.Nodes) != 1 {
+			t.Fatalf("%+v %v", r, err)
+		}
+		return r.Data.Search.Nodes[0].Title
+	}
+	if get(now) != "A" || get(now.Add(time.Minute)) != "A" || get(now.Add(2*time.Minute)) != "A" {
+		t.Fatal("wrong answer")
+	}
+	if got := strings.Join(asked, " "); got != "glance full glance glance" {
+		t.Fatalf("unchanged: %s", got)
+	}
+	state, asked = "B", nil
+	if get(now.Add(3*time.Minute)) != "B" || strings.Join(asked, " ") != "glance full" {
+		t.Fatalf("after a change: %v", asked)
+	}
+	asked = nil
+	if get(now.Add(3*time.Minute+ghFullEvery)) != "B" || strings.Join(asked, " ") != "glance full" {
+		t.Fatalf("once the full answer is old: %v", asked)
 	}
 }

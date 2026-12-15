@@ -838,7 +838,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		// drafted is posted, and what was prepared is committed and pushed,
 		// each shown first and done after a y.
 		if k == "P" {
-			if step := stepOf(r, kidsOf(m.rs, r), m.w.root); step == "push" || (step == "post" && r.Tracker) {
+			// A push only when the session named what to push: a step
+			// ws worked out by itself leaves P posting, as it was.
+			if step := stepOf(r, kidsOf(m.rs, r), m.w.root); (step == "push" && r.Do == "push" && len(r.Push) > 0) || (step == "post" && r.Tracker) {
 				if run := doCommand(step, r, kidsOf(m.rs, r)); run != nil {
 					a = action{run: []string{"do", rowKey(r)}}
 				}

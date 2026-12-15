@@ -366,9 +366,15 @@ func parseLinearNotes(file, text string) []linearNote {
 		cur, body = nil, nil
 	}
 	// Inside a draft that creates an issue or replaces a text, which may
-	// be long Markdown with links of its own, only a link alone on its
-	// line, with no bullet, after an empty line starts the next draft.
+	// be long Markdown with links of its own, a link written as a list
+	// item is part of the text, unless what follows it says it heads a
+	// draft (a line that says what to do, or a health). A link alone on
+	// its line, or as a heading, starts the next draft as everywhere.
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
 	long := func() bool {
+		if cur == nil || cur.To.Kind != "project" {
+			return false
+		}
 		for _, l := range body {
 			if strings.TrimSpace(l) != "" {
 				return opCreate.MatchString(l) || opContent.MatchString(l) || opSummary.MatchString(l)
@@ -376,10 +382,18 @@ func parseLinearNotes(file, text string) []linearNote {
 		}
 		return false
 	}
-	bare := regexp.MustCompile(`^<?https://`)
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+	heads := func(i int) bool {
+		for _, l := range lines[i+1:] {
+			if strings.TrimSpace(l) != "" {
+				return opCreate.MatchString(l) || opContent.MatchString(l) || opSummary.MatchString(l) || opMove.MatchString(l) || opState.MatchString(l) || linearHealth.MatchString(l)
+			}
+		}
+		return false
+	}
+	item := regexp.MustCompile(`^\s*[-*]\s`)
+	for i, line := range lines {
 		if m := linearNoteLink.FindStringSubmatch(line); m != nil {
-			inText := cur != nil && long() && (!bare.MatchString(line) || strings.TrimSpace(body[len(body)-1]) != "")
+			inText := item.MatchString(line) && long() && !heads(i)
 			if t, ok := linearRef(m[1]); ok && !inText {
 				flush()
 				cur = &linearNote{To: t, Label: m[2], File: file}
@@ -497,7 +511,13 @@ func pendingLinear(dir string) []linearNote {
 	posted := loadPosted(dir)
 	var out []linearNote
 	for _, n := range notes {
-		if _, ok := posted[n.key()]; !ok && (n.Body != "" || n.Op != "") {
+		_, ok := posted[n.key()]
+		if !ok && n.Op == "" {
+			// As one build keyed a comment or an update it posted.
+			sum := sha256.Sum256([]byte(strings.Join([]string{n.To.key(), n.Health, n.Body, "", "", "", "", tie{}.key()}, "\x00")))
+			_, ok = posted["linear:"+hex.EncodeToString(sum[:8])]
+		}
+		if !ok && (n.Body != "" || n.Op != "") {
 			out = append(out, n)
 		}
 	}

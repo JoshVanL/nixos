@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -297,14 +299,37 @@ func stagedPrint(dir string, d declared, deep bool) string {
 		}
 		fmt.Fprintf(h, "push %q %q %q %q\n", p.Clone, p.Remote, p.Branch, p.Message)
 		named("message", p.Message)
+		// Where the clone keeps its repository: its .git, or for a
+		// worktree the folder that file names. What is added there (git
+		// add) is among what a yes commits, so the index is in the print.
+		gitDir := filepath.Join(p.Clone, ".git")
+		if b, err := readRegular(root, gitDir, 4<<10, false); err == nil {
+			to, _ := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
+			real, _ := filepath.EvalSymlinks(dir)
+			if rel, err := filepath.Rel(real, to); err == nil && filepath.IsLocal(rel) {
+				gitDir = rel
+			} else if rel, err := filepath.Rel(dir, to); err == nil && filepath.IsLocal(rel) {
+				gitDir = rel
+			} else {
+				whole = false // a repository that is not read: not vouched for
+			}
+		}
+		if b, err := readRegular(root, filepath.Join(gitDir, "index"), 256<<20, false); err == nil {
+			fmt.Fprintf(h, "index %x\n", indexPrint(b))
+		}
 		for _, ref := range []string{"HEAD", "packed-refs"} {
-			b, err := readRegular(root, filepath.Join(p.Clone, ".git", ref), 64<<20, false)
+			b, err := readRegular(root, filepath.Join(gitDir, ref), 64<<20, false)
 			if err != nil {
 				continue
 			}
 			fmt.Fprintf(h, "%s %x\n", ref, sha256.Sum256(b))
 			if to, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "ref: "); ok && filepath.IsLocal(to) {
-				tip, _ := readRegular(root, filepath.Join(p.Clone, ".git", to), 1<<10, false)
+				tip, _ := readRegular(root, filepath.Join(gitDir, to), 1<<10, false)
+				if len(tip) == 0 { // a worktree's branch is in the repository it belongs to
+					if c, err := readRegular(root, filepath.Join(gitDir, "commondir"), 4<<10, false); err == nil {
+						tip, _ = readRegular(root, filepath.Join(gitDir, strings.TrimSpace(string(c)), to), 1<<10, false)
+					}
+				}
 				fmt.Fprintf(h, "tip %q\n", strings.TrimSpace(string(tip)))
 			}
 		}
@@ -650,3 +675,41 @@ func (h *handOver) take() map[string][]prEvent {
 
 // giveUps is what managers are to be told of verifiers that did not start.
 var giveUps handOver
+
+// indexPrint is a print of what a git index holds: each entry's mode,
+// content and name, without the times and sizes git notes beside them,
+// which change whenever git looks at the files (git status). An index it
+// cannot read that way (path compression, another hash) is printed whole.
+func indexPrint(b []byte) [32]byte {
+	whole := sha256.Sum256(b)
+	if len(b) < 12 || string(b[:4]) != "DIRC" {
+		return whole
+	}
+	version, n := binary.BigEndian.Uint32(b[4:8]), int(binary.BigEndian.Uint32(b[8:12]))
+	if version != 2 && version != 3 {
+		return whole
+	}
+	h := sha256.New()
+	at := 12
+	for i := 0; i < n; i++ {
+		if at+62 > len(b) {
+			return whole
+		}
+		mode, sha, flags := b[at+24:at+28], b[at+40:at+60], binary.BigEndian.Uint16(b[at+60:at+62])
+		name := at + 62
+		if version == 3 && flags&0x4000 != 0 {
+			name += 2
+		}
+		end := bytes.IndexByte(b[min(name, len(b)):], 0)
+		if end < 0 {
+			return whole
+		}
+		end += name
+		fmt.Fprintf(h, "%x %x %d %q\n", mode, sha, flags>>12&3, b[name:end])
+		// An entry is padded with 1 to 8 NULs to a multiple of 8 bytes.
+		at += (end - at + 8) / 8 * 8
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}

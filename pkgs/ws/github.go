@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -291,7 +292,7 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 		var err error
 		for i, q := range searches {
 			if err == nil {
-				err = ghSearch(tok, ghQuery, q, &results[i])
+				err = ghSearchKept(tok, q, &results[i], now, ghSearch)
 			}
 		}
 		if err != nil {
@@ -304,7 +305,7 @@ func fetchGitHub(now time.Time) ([]ghItem, []myPR, map[string]prPulse, error) {
 		// requests of strangers. The inbox does not depend on this one.
 		if q := teamRequests(loadConfig().ReviewAuthors, since); q != "" {
 			var team ghResult
-			if err := ghSearch(tok, ghQuery, q, &team); err == nil {
+			if err := ghSearchKept(tok, q, &team, now, ghSearch); err == nil {
 				results[0].Data.Search.Nodes = append(results[0].Data.Search.Nodes, team.Data.Search.Nodes...)
 			} else {
 				fmt.Fprintf(os.Stderr, "ws: reviews asked of your teams not read: %s\n", err)
@@ -574,4 +575,68 @@ func prWorkspace(root string, it ghItem, heads cloneHeads) string {
 		}
 	}
 	return ""
+}
+
+// The full search asks for every pull request's reviews, comments and
+// threads, which GitHub counts as 33 of the 5000 points an hour a login
+// has for all its sessions: four of them a minute used up the hour's
+// allowance by themselves. So each is preceded by a glance that costs one
+// point (which pull requests, when each last changed, its newest commit
+// and that commit's checks), and the full search is run only when the
+// glance differs from the last one, or after ghFullEvery.
+const ghGlance = `query($q: String!) {
+  search(query: $q, type: ISSUE, first: 50) {
+    issueCount
+    nodes { ... on PullRequest { url updatedAt headRefOid mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
+  }
+}`
+
+// ghFullEvery is how long a full answer stands in for a new one while the
+// glance says nothing changed: what a glance does not see (a thread
+// resolved, say) is that late at most.
+const ghFullEvery = 10 * time.Minute
+
+type ghKept struct {
+	glance string
+	at     time.Time
+	full   []byte
+}
+
+var ghKeep = struct {
+	sync.Mutex
+	m map[string]ghKept
+}{m: map[string]ghKept{}}
+
+// ghSearchKept is ghSearch of the full query for the watcher, which asks
+// every minute: answered from what the last full search said while a
+// glance shows no change. ask is ghSearch.
+func ghSearchKept(tok, q string, out *ghResult, now time.Time, ask func(tok, query, q string, out any) error) error {
+	key := tok + "\x00" + q
+	var glance json.RawMessage
+	if err := ask(tok, ghGlance, q, &glance); err != nil {
+		return err
+	}
+	ghKeep.Lock()
+	kept, ok := ghKeep.m[key]
+	ghKeep.Unlock()
+	if ok && kept.glance == string(glance) && now.Sub(kept.at) < ghFullEvery && now.After(kept.at.Add(-time.Minute)) {
+		return json.Unmarshal(kept.full, out)
+	}
+	var full json.RawMessage
+	if err := ask(tok, ghQuery, q, &full); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(full, out); err != nil {
+		return err
+	}
+	ghKeep.Lock()
+	// Searches of days gone by are not kept.
+	for k, v := range ghKeep.m {
+		if now.Sub(v.at) > 2*ghFullEvery {
+			delete(ghKeep.m, k)
+		}
+	}
+	ghKeep.m[key] = ghKept{glance: string(glance), at: now, full: full}
+	ghKeep.Unlock()
+	return nil
 }

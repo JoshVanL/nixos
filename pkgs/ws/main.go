@@ -2366,6 +2366,11 @@ gave as your next step.`,
 						fmt.Printf("%sThe session was not told (%s): tell it, or its status stays as it was.%s\n", dim, e, reset)
 					}
 				}
+				// What was drafted to post is the next thing, and its row
+				// may still say push.
+				if err == nil && sc == nil && stagedForGitHub(dir) {
+					fmt.Printf("\n%s also has something drafted to post: P on its row, or ws post <pull request>.\n", name)
+				}
 				// All of it pushed: the row leaves the list now, not when
 				// its session has said so.
 				if err == nil && len(pushed) == len(d.Push) {

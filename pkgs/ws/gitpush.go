@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Sessions never commit or push: the work they leave is the user's to send.
@@ -146,7 +148,8 @@ const aheadShown = 30
 // is to send and the repository of ws's own to send it from.
 type pushWork struct {
 	pushSpec
-	Dir       string   // the clone
+	Dir       string   // the clone, where it really is
+	Root      string   // its workspace, where that really is
 	URL       string   // where the remote is: what is pushed to
 	Text      []byte   // the commit message, read once
 	Changed   []string // tracked files with uncommitted changes
@@ -209,13 +212,17 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if fi, e2 := os.Lstat(real); e != nil || e2 != nil || !fi.IsDir() || !exists(real, ".git") {
 		return w, fmt.Errorf("%s is not a repository in the workspace", p.Clone)
 	}
-	if !under(real, workspace) {
-		return w, fmt.Errorf("%s leads outside the workspace", p.Clone)
+	base, e := filepath.EvalSymlinks(workspace)
+	if e != nil {
+		return w, e
 	}
-	w.Dir = real
+	if rel, e := filepath.Rel(base, real); e != nil || !filepath.IsLocal(rel) || rel == "." {
+		return w, fmt.Errorf("%s is not a clone inside the workspace: it is the workspace itself, or leads outside it", p.Clone)
+	}
+	w.Dir, w.Root = real, base
 	// From the clone itself, read in the jail: where its objects are, the
 	// commit it is at, and the address of the remote.
-	common, err := gitIn(w.Dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, err := w.in("rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return w, fmt.Errorf("%s: not a git repository ws can read: %w", p.Clone, err)
 	}
@@ -223,7 +230,7 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if !under(objects, workspace) {
 		return w, fmt.Errorf("%s keeps its repository outside the workspace", p.Clone)
 	}
-	head, err := gitIn(w.Dir, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+	head, err := w.in("rev-parse", "-q", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return w, fmt.Errorf("%s has no commit yet", p.Clone)
 	}
@@ -231,9 +238,9 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	if !regexp.MustCompile(`^[0-9a-f]{40,64}$`).MatchString(w.was) {
 		return w, fmt.Errorf("%s: its HEAD does not read as a commit", p.Clone)
 	}
-	url, _ := gitIn(w.Dir, "config", "--get", "remote."+p.Remote+".pushurl")
+	url, _ := w.in("config", "--get", "remote."+p.Remote+".pushurl")
 	if len(bytes.TrimSpace(url)) == 0 {
-		if url, err = gitIn(w.Dir, "config", "--get", "remote."+p.Remote+".url"); err != nil {
+		if url, err = w.in("config", "--get", "remote."+p.Remote+".url"); err != nil {
 			return w, fmt.Errorf("%s has no remote named %q", p.Clone, p.Remote)
 		}
 	}
@@ -346,16 +353,18 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	// part of its change, as its commit message says: committed with the
 	// rest on a yes, and shown with it. Left out without [a] are only the
 	// files nobody named.
-	if len(w.Untracked) > 0 {
-		if added, e := gitIn(w.Dir, "diff", "--cached", "--name-only", "--diff-filter=A", "-z", "--no-renames"); e == nil {
-			named := strings.Split(string(added), "\x00")
-			w.Untracked = slices.DeleteFunc(w.Untracked, func(f string) bool {
-				if !slices.Contains(named, f) {
-					return false
-				}
-				w.Changed, w.Added, paths = append(w.Changed, f), append(w.Added, f), append(paths, f)
-				return true
-			})
+	if added, e := w.in("diff", "--cached", "--name-only", "--diff-filter=A", "-z", "--no-renames"); e == nil {
+		for _, f := range strings.Split(string(added), "\x00") {
+			// One that git status does not list is ignored by a
+			// .gitignore and was added all the same (git add -f).
+			if f == "" || slices.Contains(w.Changed, f) {
+				continue
+			}
+			if fi, e := os.Lstat(filepath.Join(w.Dir, f)); e != nil || fi.IsDir() || !filepath.IsLocal(f) {
+				continue
+			}
+			w.Untracked = slices.DeleteFunc(w.Untracked, func(u string) bool { return u == f })
+			w.Changed, w.Added, paths = append(w.Changed, f), append(w.Added, f), append(paths, f)
 		}
 	}
 	if len(w.Changed) > 0 && w.Text == nil {
@@ -556,14 +565,14 @@ func (w pushWork) lineUp(sha string) bool {
 	if w.git("bundle", "create", "-q", bundle, "refs/heads/ws-push", "^"+w.was).Run() != nil {
 		return false
 	}
-	if now, err := gitIn(w.Dir, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(string(now)) != w.was {
+	if now, err := w.in("rev-parse", "HEAD"); err != nil || strings.TrimSpace(string(now)) != w.was {
 		return false
 	}
-	if _, err := gitWrite(w.Dir, []string{w.gitDir}, "fetch", "-q", bundle, "refs/heads/ws-push"); err != nil {
+	if _, err := w.write([]string{w.gitDir}, "fetch", "-q", bundle, "refs/heads/ws-push"); err != nil {
 		return false
 	}
 	// Mixed: the branch and index move to the commit, the files stay.
-	_, err := gitWrite(w.Dir, nil, "reset", "-q", sha)
+	_, err := w.write(nil, "reset", "-q", sha)
 	return err == nil
 }
 
@@ -754,4 +763,27 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 		}
 	}
 	return pushed, nil
+}
+
+// in runs git in the clone, jailed with its workspace, to read it.
+func (w pushWork) in(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd, err := jailedGitIn(ctx, w.Root, w.Dir, false, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.Output()
+}
+
+// write runs git in the clone, jailed with its workspace, where it may
+// change the clone. also are further paths it may read.
+func (w pushWork) write(also []string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd, err := jailedGitIn(ctx, w.Root, w.Dir, true, also, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.CombinedOutput()
 }
