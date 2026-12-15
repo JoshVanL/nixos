@@ -10,7 +10,7 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
-    sources.linear = { inherit (cfg.sources.linear) enable workspace readKeyFile teams projects pollMinutes; };
+    sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -150,13 +150,15 @@ in {
         projects they lead come in on the intake list
       '';
 
-      workspace = mkOption {
+      workspaceFile = mkOption {
         type = types.str;
         default = "";
-        example = "acme";
+        example = "/persist/etc/linear/workspace";
         description = ''
-          The workspace's name in its links (`linear.app/<this>/...`). Only
-          links into this workspace are taken as Linear's.
+          A file holding the workspace's name as its links have it
+          (`linear.app/<this>/...`), so that the name itself stays out of
+          this configuration. With it, only links into that workspace are
+          taken as Linear's; without, any link on linear.app.
         '';
       };
 
@@ -170,12 +172,6 @@ in {
         '';
       };
 
-      teams = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        example = [ "ENG" ];
-        description = "The keys of the teams whose issues come in; empty for all.";
-      };
 
       projects = mkOption {
         type = types.bool;

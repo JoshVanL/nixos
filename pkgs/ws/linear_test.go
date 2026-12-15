@@ -38,14 +38,18 @@ func TestLinearIntake(t *testing.T) {
 	defer srv.Close()
 	left := ""
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
-	src := linearSource{cfg: linearConfig{Enable: true, Workspace: "acme", ReadKeyFile: keyFile, Teams: []string{"eng"}, Projects: true},
+	wsFile := filepath.Join(dir, "workspace")
+	if err := os.WriteFile(wsFile, []byte("acme\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := linearSource{cfg: linearConfig{Enable: true, WorkspaceFile: wsFile, ReadKeyFile: keyFile, Projects: true},
 		api: srv.URL, now: func() time.Time { return now }, left: func(l string) { left = l }}
 
 	answer = `{"data":{"viewer":{"assignedIssues":{"nodes":[
-		{"id":"11111111-aaaa-bbbb-cccc-000000000001","identifier":"ENG-12","title":"Fix the \u001b[31mretry\u001b[0m count","url":"https://linear.app/acme/issue/ENG-12/fix","team":{"key":"ENG"}},
-		{"id":"11111111-aaaa-bbbb-cccc-000000000002","identifier":"OPS-3","title":"Another team's","url":"https://linear.app/acme/issue/OPS-3/x","team":{"key":"OPS"}},
-		{"id":"11111111-aaaa-bbbb-cccc-000000000003","identifier":"ENG-13","title":"Link elsewhere","url":"https://linear.app/other/issue/ENG-13/x","team":{"key":"ENG"}},
-		{"id":"not an id","identifier":"ENG-14","title":"No id","url":"https://linear.app/acme/issue/ENG-14/x","team":{"key":"ENG"}}]}},
+		{"id":"11111111-aaaa-bbbb-cccc-000000000001","identifier":"ENG-12","title":"Fix the \u001b[31mretry\u001b[0m count","url":"https://linear.app/acme/issue/ENG-12/fix"},
+		{"id":"11111111-aaaa-bbbb-cccc-000000000002","identifier":"OPS-3","title":"Another team's","url":"https://linear.app/acme/issue/OPS-3/x"},
+		{"id":"11111111-aaaa-bbbb-cccc-000000000003","identifier":"ENG-13","title":"Link elsewhere","url":"https://linear.app/other/issue/ENG-13/x"},
+		{"id":"not an id","identifier":"ENG-14","title":"No id","url":"https://linear.app/acme/issue/ENG-14/x"}]}},
 		"projects":{"nodes":[{"id":"22222222-aaaa-bbbb-cccc-000000000001","name":"Workflows GA","url":"https://linear.app/acme/project/workflows-ga-272f50ef9250"}]}}}`
 	items, err := src.Intake(context.Background())
 	if err != nil {
@@ -60,21 +64,21 @@ func TestLinearIntake(t *testing.T) {
 	if asked.Variables["since"] != "2026-11-15T10:00:00Z" || asked.Variables["projects"] != true || !strings.Contains(asked.Query, "isMe") {
 		t.Errorf("asked: %v", asked.Variables)
 	}
-	if len(items) != 3 {
+	if len(items) != 4 {
 		t.Fatalf("items: %+v", items)
 	}
 	if it := items[0]; it.Key != "linear issue 11111111-aaaa-bbbb-cccc-000000000001" || it.URL != "https://linear.app/acme/issue/ENG-12/fix" || !strings.HasPrefix(it.Text, "ENG-12: Fix the ") || it.From != "linear, assigned to you" {
 		t.Errorf("the issue: %+v", it)
 	}
-	if it := items[1]; it.Key != "linear issue 11111111-aaaa-bbbb-cccc-000000000003" || it.URL != "" {
+	if it := items[2]; it.Key != "linear issue 11111111-aaaa-bbbb-cccc-000000000003" || it.URL != "" {
 		t.Errorf("a link out of the workspace was kept: %+v", it)
 	}
-	if it := items[2]; it.Key != "linear project 22222222-aaaa-bbbb-cccc-000000000001" || it.Text != "Project: Workflows GA" || it.From != "linear, a project you lead" {
+	if it := items[3]; it.Key != "linear project 22222222-aaaa-bbbb-cccc-000000000001" || it.Text != "Project: Workflows GA" || it.From != "linear, a project you lead" {
 		t.Errorf("the project: %+v", it)
 	}
 	// On the list: once each, and no escape sequence of a title survives.
 	var l intakeList
-	if !l.takeIn(items, nil, now) || len(l.Items) != 3 || strings.ContainsRune(l.Items[0].Text, 0x1b) {
+	if !l.takeIn(items, nil, now) || len(l.Items) != 4 || strings.ContainsRune(l.Items[0].Text, 0x1b) {
 		t.Fatalf("taken in: %+v", l.Items)
 	}
 	if l.takeIn(items, nil, now) {
@@ -82,7 +86,7 @@ func TestLinearIntake(t *testing.T) {
 	}
 	// Without projects, none are asked for or taken.
 	src.cfg.Projects = false
-	if items, err = src.Intake(context.Background()); err != nil || len(items) != 2 || asked.Variables["projects"] != false {
+	if items, err = src.Intake(context.Background()); err != nil || len(items) != 3 || asked.Variables["projects"] != false {
 		t.Errorf("without projects: %v %v", items, err)
 	}
 
@@ -118,6 +122,23 @@ func TestLinearIntake(t *testing.T) {
 		if _, err := src.Intake(context.Background()); err == nil {
 			t.Errorf("a key file holding %q was taken", bad)
 		}
+	}
+	// A workspace file that holds no name: nothing is asked, so that
+	// links are not taken more widely than was meant. With none set,
+	// any link on linear.app counts.
+	if err := os.WriteFile(keyFile, []byte("lin_api_secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, answer = http.StatusOK, `{"data":{"viewer":{"assignedIssues":{"nodes":[{"id":"11111111-aaaa-bbbb-cccc-000000000009","identifier":"X-1","title":"t","url":"https://linear.app/other/issue/X-1/t"}]}}}}`
+	if err := os.WriteFile(wsFile, []byte("two words"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Intake(context.Background()); err == nil {
+		t.Error("asked with a workspace file that holds no name")
+	}
+	src.cfg.WorkspaceFile = ""
+	if items, err := src.Intake(context.Background()); err != nil || len(items) != 1 || items[0].URL == "" {
+		t.Errorf("with no workspace file: %v %v", items, err)
 	}
 	src.cfg.ReadKeyFile = ""
 	if _, err := src.Intake(context.Background()); err == nil {

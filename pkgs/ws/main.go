@@ -627,8 +627,9 @@ with when each was last asked and what it said if it is failing.`,
 		Short: "Have a fresh session check a task's work before it reaches you",
 		Long: `Start a verifier for a task: a new session in a workspace of its own
 (<task>-verify), which sees the task's workspace read-only and is told only
-what the task was asked to do. It reads what the task staged, runs what
-proves it in a copy, and says "passes: ..." or "fails: ..." with ws status,
+what the task was asked to do. It reads what the task staged and checks it
+against the code, without building or testing it (CI does that once it is
+pushed), and says "passes: ..." or "fails: ..." with ws status,
 writing the detail to VERDICT.md. It fixes nothing and posts nothing.
 
 A project's manager runs this for its own tasks before it lets their work

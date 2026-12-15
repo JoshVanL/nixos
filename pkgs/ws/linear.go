@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,12 +22,11 @@ import (
 
 // linearConfig is the config's sources.linear.
 type linearConfig struct {
-	Enable      bool     `json:"enable"`
-	Workspace   string   `json:"workspace"`   // its name in links: linear.app/<workspace>/...
-	ReadKeyFile string   `json:"readKeyFile"` // a personal API key that may only read
-	Teams       []string `json:"teams"`       // the keys of the teams that count; none for all
-	Projects    bool     `json:"projects"`    // whether the projects the user leads come in
-	PollMinutes int      `json:"pollMinutes"`
+	Enable        bool   `json:"enable"`
+	WorkspaceFile string `json:"workspaceFile"` // a file holding its name in links (linear.app/<name>/...); "" for any
+	ReadKeyFile   string `json:"readKeyFile"`   // a personal API key that may only read
+	Projects      bool   `json:"projects"`      // whether the projects the user leads come in
+	PollMinutes   int    `json:"pollMinutes"`
 }
 
 const (
@@ -81,12 +79,39 @@ func linearSecret(path string) (string, error) {
 	return key, nil
 }
 
+// linearWorkspace reads the workspace's name from its file: the name is
+// the company's, and is kept out of the configuration, which is public.
+// With no file set there is no name, and any link on linear.app counts.
+// A file that is set and does not hold a name is an error: links must not
+// be taken more widely than was meant.
+func linearWorkspace(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("the workspace file cannot be read: %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, linearKey))
+	if err != nil {
+		return "", fmt.Errorf("the workspace file cannot be read: %w", err)
+	}
+	name := strings.TrimSpace(string(b))
+	if name == "" || strings.ContainsFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	}) {
+		return "", fmt.Errorf("%s does not hold a workspace's name: one word, as in linear.app/<name>/", path)
+	}
+	return name, nil
+}
+
 // linearQuery is what is asked: the user's open issues that moved lately,
 // and the projects they lead.
 const linearQuery = `query Intake($since: DateTimeOrDuration!, $n: Int!, $projects: Boolean!) {
   viewer {
     assignedIssues(first: $n, orderBy: updatedAt, filter: {updatedAt: {gt: $since}, state: {type: {nin: ["completed", "canceled", "duplicate"]}}}) {
-      nodes { id identifier title url team { key } }
+      nodes { id identifier title url }
     }
   }
   projects(first: $n, orderBy: updatedAt, filter: {lead: {isMe: {eq: true}}, status: {type: {nin: ["completed", "canceled"]}}}) @include(if: $projects) {
@@ -104,9 +129,6 @@ type linearAnswer struct {
 					Identifier string `json:"identifier"`
 					Title      string `json:"title"`
 					URL        string `json:"url"`
-					Team       struct {
-						Key string `json:"key"`
-					} `json:"team"`
 				} `json:"nodes"`
 			} `json:"assignedIssues"`
 		} `json:"viewer"`
@@ -208,6 +230,10 @@ func linearID(id string) string {
 }
 
 func (s linearSource) Intake(ctx context.Context) ([]sourceItem, error) {
+	workspace, err := linearWorkspace(s.cfg.WorkspaceFile)
+	if err != nil {
+		return nil, err
+	}
 	key, err := linearSecret(s.cfg.ReadKeyFile)
 	if err != nil {
 		return nil, err
@@ -228,33 +254,30 @@ func (s linearSource) Intake(ctx context.Context) ([]sourceItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	return linearItems(s.cfg, got), nil
+	return linearItems(workspace, s.cfg.Projects, got), nil
 }
 
 // linearItems is an answer as what comes in. The key of each is Linear's
 // own id for it, which stays when an issue is renamed or moves team. What
 // other people wrote (titles, names) is only ever shown and quoted.
-func linearItems(cfg linearConfig, got linearAnswer) []sourceItem {
+func linearItems(workspace string, projects bool, got linearAnswer) []sourceItem {
 	var out []sourceItem
 	for _, is := range got.Data.Viewer.AssignedIssues.Nodes {
 		id := linearID(is.ID)
 		if id == "" || len(out) >= linearTake {
 			continue
 		}
-		if len(cfg.Teams) > 0 && !slices.ContainsFunc(cfg.Teams, func(t string) bool { return strings.EqualFold(t, is.Team.Key) }) {
-			continue
-		}
 		name := short(strings.Join(strings.Fields(plain(is.Identifier)), ""), 30)
 		out = append(out, sourceItem{Key: "linear issue " + id, Text: strings.TrimPrefix(name+": "+is.Title, ": "),
-			From: "linear, assigned to you", URL: linearLink(cfg.Workspace, is.URL)})
+			From: "linear, assigned to you", URL: linearLink(workspace, is.URL)})
 	}
-	if !cfg.Projects {
+	if !projects {
 		return out
 	}
 	for i, p := range got.Data.Projects.Nodes {
 		if id := linearID(p.ID); id != "" && i < linearTake {
 			out = append(out, sourceItem{Key: "linear project " + id, Text: "Project: " + p.Name,
-				From: "linear, a project you lead", URL: linearLink(cfg.Workspace, p.URL)})
+				From: "linear, a project you lead", URL: linearLink(workspace, p.URL)})
 		}
 	}
 	return out

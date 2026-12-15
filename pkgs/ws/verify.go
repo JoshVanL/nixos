@@ -102,7 +102,7 @@ func verifyPrompt(root, task, asked, id string) string {
 
 1. Read what it staged: the uncommitted changes and new commits in its clones (git -C <clone> status, diff, log), or the review and replies it drafted (pr*-review/, replies-*.md at the top of its workspace).
 2. Does it do what was asked, all of it, and nothing that was not asked? Is what its brief claims true?
-3. Run what proves it: the tests, the build or the linter that cover the change. Its workspace is read-only, so copy the clone into your own workspace first (cp -a) and run there. Say exactly what you ran.
+3. Check it by reading, and run nothing heavy: no build, no tests, no linter, no containers. CI does that once it is pushed, and this machine is shared with many other sessions. What you may run is what reads: git, grep, gh pr view, gh pr checks. If its brief says tests passed, do not run them again: check that those tests exist and cover the change, and say in your verdict that the run itself was not repeated. If the pull request has CI results, read them.
 4. For a drafted review or replies: is each claim right against the code? Open the lines it cites.
 
 Do not fix anything, and do not push, post or comment. Then say the outcome in one line, which its manager is told:
@@ -112,7 +112,7 @@ Do not fix anything, and do not push, post or comment. Then say the outcome in o
 
 Keep "(check ` + id + `)" at the end exactly as it is: it says which request your verdict answers.
 
-and write the detail (what you ran, what you found, with file and line) to VERDICT.md at the top of your workspace. When you could not check something, say fails or name it in the line: never passes on what you did not check.`)
+and write the detail (what you read, what you found, with file and line) to VERDICT.md at the top of your workspace. When you could not check something, say fails or name it in the line: never passes on what you did not check.`)
 	return b.String()
 }
 
@@ -400,8 +400,8 @@ func newCheck() string {
 	return hex.EncodeToString(b[:])
 }
 
-// A verifier builds and tests what it checks. A manager asks for one per
-// staged item, and a dozen at once leave the machine no room for anything
+// A verifier is a whole session, and a manager asks for one per
+// staged item: a dozen starting at once leave the machine no room for anything
 // else, the list included. So only a few work at a time, and the rest
 // wait their turn.
 
