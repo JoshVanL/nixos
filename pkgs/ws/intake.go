@@ -200,7 +200,7 @@ func (s screen) intakeList(rs []row, footer []string) (lines []string, rowOf []i
 	}
 	if !s.phone && len(rs) > 0 {
 		put(-1, "")
-		put(-1, s.paint(dim, "enter hands it to the control Claude · d done · i or esc back"))
+		put(-1, s.paint(dim, "enter hands it to the control Claude · m match all from Linear to your work · d done · i or esc back"))
 	}
 	for _, f := range footer {
 		if s.width > 0 {

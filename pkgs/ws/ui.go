@@ -226,8 +226,12 @@ func keyAction(key string, r row) action {
 			return action{quiet: []string{"intake", "give", r.Name()}, note: r.Name() + " handed to the control Claude: c goes to it"}
 		case "d":
 			return action{quiet: []string{"intake", "done", r.Name()}, note: "off the intake list: " + r.Name()}
+		case "m":
+			// Every item that came from the tracker at once, to be matched
+			// to the work there is.
+			return action{quiet: []string{"intake", "match"}, note: "the items from Linear handed to the control Claude to match to your work: c goes to it"}
 		}
-		return action{note: "an intake item: enter hands it to the control Claude, d when it is dealt with"}
+		return action{note: "an intake item: enter hands it to the control Claude, m has all from Linear matched to your work, d when it is dealt with"}
 	}
 	outside := fmt.Sprintf("%s runs in a plain terminal, outside ws: go to its window", r.Name())
 	if r.Kind == "reminder" {
