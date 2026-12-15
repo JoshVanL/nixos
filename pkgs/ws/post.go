@@ -410,6 +410,15 @@ func post(w world, name string, sc *script) error {
 	}
 	// The way across to the session that drafted this: to have it changed,
 	// not only refused. What is left is offered again by the next ws post.
+	// The user has done their part: nothing more is asked here, and the
+	// row waits until something happens on the pull request.
+	wait := func() error {
+		if err := setWaiting(w.statePath, false, pr, wsName); err != nil {
+			return err
+		}
+		fmt.Println("Left as it is. It waits for GitHub now, and comes back when something happens there (ws wait --off takes that back).")
+		return nil
+	}
 	talk := func() error {
 		fmt.Printf("\n%d posted. Opening the session (Ctrl+\\ leaves it); run ws post %s again for what is left.\n", posted, pr)
 		if wsName != "" {
@@ -503,13 +512,7 @@ func post(w world, name string, sc *script) error {
 		for {
 			switch q("Post this publicly now as @"+me.Login+"? [y]es  [n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login}) {
 			case "w", "wait":
-				// Nothing posted, and nothing left for the user here until
-				// something happens on the pull request.
-				if err := setWaiting(w.statePath, false, pr, wsName); err != nil {
-					return err
-				}
-				fmt.Printf("%d posted. It waits for GitHub now, and comes back when something happens there (ws wait --off takes that back).\n", posted)
-				return nil
+				return wait()
 			case "o", "open":
 				return talk()
 			case "y", "yes":
@@ -574,10 +577,13 @@ func post(w world, name string, sc *script) error {
 			if sc != nil {
 				second = true
 			} else {
-				a = ask("Create a second review anyway? [y]es  [N]o  [o]pen session: ")
+				a = ask("Create a second review anyway? [y]es  [N]o  [w]ait for GitHub  [o]pen session: ")
 			}
 			if a == "o" || a == "open" {
 				return talk()
+			}
+			if a == "w" || a == "wait" {
+				return wait()
 			}
 			if a != "y" && a != "yes" {
 				fmt.Println("Left as it is. To drop the staged one: remove " + staged.Dir)
@@ -604,10 +610,13 @@ func post(w world, name string, sc *script) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		a := q("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o  [o]pen session: ",
+		a := q("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o  [w]ait for GitHub  [o]pen session: ",
 			askID("staged", pr, staged.Body, fmt.Sprintf("%+v %v %s", staged.Comments, second, head.Head.SHA)), choice{"y", stagedLabel[second]})
 		if a == "o" || a == "open" {
 			return talk()
+		}
+		if a == "w" || a == "wait" {
+			return wait()
 		}
 		if a == "y" || a == "yes" {
 			if err := staged.create(repo, num); err != nil {
@@ -646,10 +655,13 @@ func post(w world, name string, sc *script) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		a := q("\nSubmit it as @"+me.Login+"? [c]omment  [a]pprove  [r]equest changes  [n]o  [o]pen session: ", fmt.Sprintf("pending-%d", r.ID),
+		a := q("\nSubmit it as @"+me.Login+"? [c]omment  [a]pprove  [r]equest changes  [n]o  [w]ait for GitHub  [o]pen session: ", fmt.Sprintf("pending-%d", r.ID),
 			choice{"c", "Submit as a comment"}, choice{"a", "Approve"}, choice{"r", "Request changes"})
 		if a == "o" || a == "open" {
 			return talk()
+		}
+		if a == "w" || a == "wait" {
+			return wait()
 		}
 		event := map[string]string{"c": "COMMENT", "a": "APPROVE", "r": "REQUEST_CHANGES"}[a]
 		if event == "" {
