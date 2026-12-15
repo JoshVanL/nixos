@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -44,11 +43,12 @@ type intakeList struct {
 }
 
 const (
-	intakeText = 2000                 // characters of one item
-	intakeSeen = 180 * 24 * time.Hour // how long what came in by itself is remembered
-	intakeMax  = 500                  // items on the list: what comes in by itself beyond that waits
-	intakeFrom = 10                   // open items one session's findings may hold at a time
-	intakeURL  = 500                  // characters of an item's link
+	intakeText   = 2000                 // characters of one item
+	intakeSeen   = 180 * 24 * time.Hour // how long what came in by itself is remembered
+	intakeMax    = 500                  // items on the list: what comes in by itself beyond that waits
+	intakeFrom   = 10                   // open items one session's findings may hold at a time
+	intakeSource = 50                   // open items one source may hold at a time, per kind
+	intakeURL    = 500                  // characters of an item's link
 )
 
 func intakePath(statePath string) string {
@@ -256,8 +256,8 @@ type ghIssue struct {
 
 // assignedIssues asks GitHub for the open issues assigned to the user. It
 // gives up after a while.
-func assignedIssues() ([]ghIssue, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func assignedIssues(ctx context.Context) ([]ghIssue, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	b, err := exec.CommandContext(ctx, "gh", "api", "-X", "GET", "search/issues",
 		"-f", "q=is:issue is:open archived:false assignee:@me updated:>="+time.Now().Add(-issuesRecent).Format("2006-01-02"), "-f", "per_page=50", "-f", "sort=updated").Output()
@@ -291,13 +291,24 @@ func parseIssues(b []byte) ([]ghIssue, error) {
 	return out, nil
 }
 
-// takeIn adds to the list what came in by itself: the issues assigned to
-// the user, and what sessions of no project found. It reports whether the
+// takeIn adds to the list what came in by itself: what the sources say is
+// waiting for the user, and what sessions of no project found. It reports whether the
 // list changed.
-func (l *intakeList) takeIn(issues []ghIssue, found []finding, now time.Time) (changed bool) {
-	for _, is := range issues {
-		if l.add(is.Key+": "+is.Title, "github, assigned to you", is.URL, "issue "+strings.ToLower(is.Key), now) > 0 {
+func (l *intakeList) takeIn(items []sourceItem, found []finding, now time.Time) (changed bool) {
+	// One source cannot fill the list: beyond intakeSource open items of
+	// its own, what it has waits, unseen, for room.
+	open := map[string]int{}
+	for _, it := range l.Items {
+		open[it.From]++
+	}
+	for _, it := range items {
+		from := short(strings.Join(strings.Fields(plain(it.From)), " "), 80) // as add keeps it
+		if it.Key == "" || open[from] >= intakeSource {
+			continue
+		}
+		if l.add(it.Text, it.From, it.URL, it.Key, now) > 0 {
 			changed = true
+			open[from]++
 		}
 	}
 	for _, fd := range found {
@@ -370,43 +381,6 @@ const issuesEvery = 10 * time.Minute
 // issuesRecent is how lately an issue must have moved to come in: what
 // has sat assigned and untouched for longer is not news.
 const issuesRecent = 30 * 24 * time.Hour
-
-// issueAsker asks GitHub beside the watcher's loop, which must never wait
-// on the network: take starts a question when one is due and answers with
-// what an earlier one brought back.
-type issueAsker struct {
-	mu    sync.Mutex
-	at    time.Time
-	busy  bool
-	got   []ghIssue
-	fresh bool
-	from  func() ([]ghIssue, error)
-}
-
-func (a *issueAsker) take(now time.Time) (issues []ghIssue, ok bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.fresh {
-		issues, a.got, a.fresh = a.got, nil, false
-		return issues, true
-	}
-	if !a.busy && now.Sub(a.at) >= issuesEvery {
-		a.busy, a.at = true, now
-		go func() {
-			got, err := a.from()
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			a.busy = false
-			if err == nil {
-				a.got, a.fresh = got, true
-			}
-		}()
-	}
-	return nil, false
-}
-
-// issues is the watcher's asker.
-var issues = &issueAsker{from: assignedIssues}
 
 // tidyURL is a link as kept: one web address, or nothing. Whatever else
 // was given as a link (words, more than one line) is not one.

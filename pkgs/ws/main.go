@@ -589,6 +589,39 @@ the intake: enter hands an item to control, d marks it done.`,
 	intakeCmd.Flags().String("url", "", "a link to it")
 	intakeCmd.Flags().Bool("json", false, "print the list as JSON")
 
+	sourceCmd := &cobra.Command{
+		Use:   "source",
+		Short: "Where work comes in from by itself, and how each source stands",
+		Long: `ws watch asks each source what is waiting for you and puts it on the intake
+list, once each: GitHub for the issues assigned to you, and, when the config
+has it, Linear for your issues and the projects you lead. This lists them,
+with when each was last asked and what it said if it is failing.`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, _ []string) error {
+			b, err := os.ReadFile(sourcesPath(statePath))
+			if os.IsNotExist(err) {
+				return fmt.Errorf("ws watch has not asked a source yet (is it running? systemctl --user status ws-watch)")
+			}
+			if err != nil {
+				return err
+			}
+			if j, _ := c.Flags().GetBool("json"); j {
+				_, err := os.Stdout.Write(b)
+				return err
+			}
+			var ns []sourceNote
+			if err := json.Unmarshal(b, &ns); err != nil {
+				return fmt.Errorf("%s: %w", sourcesPath(statePath), err)
+			}
+			for _, n := range ns {
+				fmt.Println(n.line(time.Now()))
+			}
+			return nil
+		},
+	}
+	sourceCmd.Flags().Bool("json", false, "print them as JSON")
+
 	verifyCmd := &cobra.Command{
 		Use:   "verify <task> [what it was asked to do]",
 		Short: "Have a fresh session check a task's work before it reaches you",
@@ -646,44 +679,58 @@ workspace.`,
 			d, _ := loadDeclared(filepath.Join(root, task))
 			rec := verifyRec{Task: task, ID: newCheck(),
 				Quick: stagedPrint(filepath.Join(root, task), d, false), Deep: stagedPrint(filepath.Join(root, task), d, true)}
-			// Recorded before its workspace is made: one that this stops
-			// half way through is still the task's verifier at the next try.
-			if st, err = loadState(statePath); err != nil {
-				return err
-			}
-			if st.Verifies == nil {
-				st.Verifies = map[string]verifyRec{}
-			}
-			if exists(root, name) && st.Verifies[name].Task != task { // made meanwhile
-				return fmt.Errorf("%s exists already and is not %s's verifier: rename or remove it first", name, task)
-			}
 			asked := ""
 			if len(args) > 1 {
 				asked = args[1]
 			}
-			// With as many at work as the machine takes, this one waits
-			// its turn: the watcher starts it.
-			if limit := verifyLimit(cfg); limit > 0 {
-				if busy := verifiersAtWork(root, st, holders(root), name); len(busy) >= limit {
-					rec.At, rec.Queued = time.Now().UnixMilli(), true
-					if r := []rune(asked); len(r) > verifyAsked {
-						asked = string(r[:verifyAsked])
-					}
-					rec.Asked = asked
-					st.Verifies[name] = rec
-					if err := st.save(statePath); err != nil {
-						return err
-					}
-					fmt.Printf("queued: %d verifiers are at work (%s), which is as many as run at once. ws starts %s when one of them has said its verdict, and you hear the verdict as usual: do not ask again, and do not wait on it.\n", len(busy), strings.Join(busy, ", "), name)
-					return nil
+			// Recorded before its workspace is made: one that this stops
+			// half way through is still the task's verifier at the next
+			// try. Counted and recorded as one step: of several asked for
+			// at once, only as many start as there is room for.
+			waits, atWork := false, 0
+			if err := verifyLocked(statePath, func() error {
+				if st, err = loadState(statePath); err != nil {
+					return err
 				}
-			}
-			rec.At = time.Now().UnixMilli()
-			st.Verifies[name] = rec
-			// Those whose task is gone are forgotten.
-			maps.DeleteFunc(st.Verifies, func(v string, r verifyRec) bool { return v != name && (!exists(root, v) || !exists(root, r.Task)) })
-			if err := st.save(statePath); err != nil {
+				if st.Verifies == nil {
+					st.Verifies = map[string]verifyRec{}
+				}
+				if exists(root, name) && st.Verifies[name].Task != task { // made meanwhile
+					return fmt.Errorf("%s exists already and is not %s's verifier: rename or remove it first", name, task)
+				}
+				now := time.Now()
+				// Those whose task is gone are forgotten.
+				maps.DeleteFunc(st.Verifies, func(v string, r verifyRec) bool { return v != name && (!exists(root, v) || !exists(root, r.Task)) })
+				maps.DeleteFunc(st.VerifyQueue, func(t string, _ verifyWait) bool { return t != task && !exists(root, t) })
+				// With as many at work as the machine takes, this one
+				// waits its turn: the watcher starts it. The task's
+				// verifier as it stands, and its verdict, stay until then.
+				if limit := verifyLimit(cfg); limit > 0 {
+					if atWork = len(verifiersAtWork(root, st, holders(root), name, now)); atWork >= limit {
+						wait := st.VerifyQueue[task]
+						if wait.At == 0 {
+							wait.At = now.UnixMilli()
+						}
+						if r := []rune(asked); len(r) > verifyAsked {
+							asked = string(r[:verifyAsked])
+						}
+						wait.Asked, wait.Project, waits = asked, os.Getenv(fromProjectEnv), true
+						if st.VerifyQueue == nil {
+							st.VerifyQueue = map[string]verifyWait{}
+						}
+						st.VerifyQueue[task] = wait
+						return st.save(statePath)
+					}
+				}
+				rec.At = now.UnixMilli()
+				st.Verifies[name] = rec
+				return st.save(statePath)
+			}); err != nil {
 				return err
+			}
+			if waits {
+				fmt.Printf("queued: %d verifiers are at work, which is as many as run at once. ws starts %s when one of them has stopped, and you hear its verdict as usual: do not ask again, and do not wait on it.\n", atWork, name)
+				return nil
 			}
 			if _, err := workspace(cfg, root, name, nil); err != nil {
 				return err
@@ -691,7 +738,9 @@ workspace.`,
 			// A task's verifier is a task of the same project: its manager
 			// hears what it says.
 			if project != "" {
-				if err := setTasks(w, project, []string{name}, true); err != nil {
+				// Locked like the record above: another ws verify, saving
+				// the state it read before this, must not undo it.
+				if err := verifyLocked(statePath, func() error { return setTasks(w, project, []string{name}, true) }); err != nil {
 					return err
 				}
 			}
@@ -704,7 +753,23 @@ workspace.`,
 			cmd := exec.Command(self, "start", name, "-p", verifyPrompt(root, task, asked, rec.ID))
 			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, fromProjectEnv+"=") })
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-			return cmd.Run()
+			if err := cmd.Run(); err != nil {
+				return err
+			}
+			// Only now is it no longer waiting its turn: one that did not
+			// start stays in the queue, to be tried again and, in the
+			// end, reported.
+			return verifyLocked(statePath, func() error {
+				st, err := loadState(statePath)
+				if err != nil {
+					return err
+				}
+				if _, ok := st.VerifyQueue[task]; !ok {
+					return nil
+				}
+				delete(st.VerifyQueue, task)
+				return st.save(statePath)
+			})
 		},
 	}
 	startCmd.Flags().BoolP("skip-permissions", "d", false, "start Claude with no prompt (it never asks for permission in a sandbox, with or without this)")
@@ -1806,6 +1871,7 @@ without your key press.`,
 		verifyCmd,
 		foundCmd,
 		intakeCmd,
+		sourceCmd,
 		askCmd,
 		devCmd,
 		withFlags(func(c *cobra.Command) {
@@ -2633,17 +2699,18 @@ func blockedJobs() []job {
 // marked done, and Snoozed a row name to when its snooze ends, both in unix
 // milliseconds.
 type state struct {
-	Parked    map[string]int64     `json:"parked"`
-	Snoozed   map[string]int64     `json:"snoozed"`
-	Reminders map[string]reminder  `json:"reminders,omitempty"` // by a short name, r1, r2, ...
-	Reloaded  map[string]reloaded  `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
-	Opened    map[string]int64     `json:"opened,omitempty"`    // by row name: when the user last opened it
-	Woken     map[string]woken     `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
-	NoWake    map[string]bool      `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
-	Tasks     map[string]string    `json:"tasks,omitempty"`     // by workspace: the project it is a task of (manager.go)
-	Managers  map[string]bool      `json:"managers,omitempty"`  // projects whose session is a manager, with a door (manager.go)
-	Verifies  map[string]verifyRec `json:"verifies,omitempty"`  // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
-	View      string               `json:"view,omitempty"`      // the list last shown: see screen.view
+	Parked      map[string]int64      `json:"parked"`
+	Snoozed     map[string]int64      `json:"snoozed"`
+	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
+	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
+	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it
+	Woken       map[string]woken      `json:"woken,omitempty"`       // by workspace: when ws last handed its session changes on its PRs (events.go)
+	NoWake      map[string]bool       `json:"no_wake,omitempty"`     // workspaces whose session is not told of changes on its PRs
+	Tasks       map[string]string     `json:"tasks,omitempty"`       // by workspace: the project it is a task of (manager.go)
+	Managers    map[string]bool       `json:"managers,omitempty"`    // projects whose session is a manager, with a door (manager.go)
+	Verifies    map[string]verifyRec  `json:"verifies,omitempty"`    // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
+	VerifyQueue map[string]verifyWait `json:"verifyQueue,omitempty"` // by task: verifiers asked for that wait their turn (verify.go)
+	View        string                `json:"view,omitempty"`        // the list last shown: see screen.view
 }
 
 // reminder is something the user asked to be told about later.
@@ -2819,6 +2886,7 @@ type row struct {
 	Stage       string    // a pull request reviewed in its own workspace: how far that is
 	Drafted     bool      // its review workspace holds a conversation, running or not
 	Staged      bool      // its review workspace holds a staged review or replies for `ws post`
+	Overtaken   bool      // it says post, and all it drafted answers threads resolved on GitHub since
 	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
 	Raised      bool      // its level was raised by one of its GitHub rows
 	RaisedSince time.Time // how long the rows that raised it have waited
@@ -3050,7 +3118,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 						return true
 					}
 				}
-				left, _ := pendingDrafts(dir, r.PR)
+				left := openDrafts(dir, r.PR)
 				return len(left) > 0
 			})
 		}
@@ -3088,13 +3156,17 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		// while replies it drafted are still unposted: those are not said
 		// by the review, and the user posting some of them is itself the
 		// newest thing they did there.
+		if r := &out[i]; r.Kind != "github" && r.Do == "post" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && !r.Staged {
+			dir := filepath.Join(root, r.Workspace)
+			r.Overtaken = !hasStaged(dir) && overtaken(dir)
+		}
 		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
 			p, ok := gh.Pulses[pr]
 			if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(out[i].DeclaredAt) || out[i].Workspace == "" || filepath.IsAbs(out[i].Workspace) {
 				continue
 			}
 			dir := filepath.Join(root, out[i].Workspace)
-			if drafts.get(dir+" *", 10*time.Second, func() int { left, _ := pendingDrafts(dir, ""); return len(left) }) > 0 {
+			if drafts.get(dir+" *", 10*time.Second, func() int { return len(openDrafts(dir, "")) }) > 0 {
 				continue
 			}
 			out[i].Reviewed, out[i].ReviewedAt = strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " ")), p.ReviewedAt
@@ -3132,6 +3204,12 @@ func classify(rs []row, st state, now time.Time) {
 		if r := &rs[i]; r.Reviewed != "" && r.Kind != "github" && r.Eff == "review" && (r.Do == "" || r.Do == "post") && r.State != "busy" && r.State != "waiting" {
 			r.Level = quiet
 			r.Note = "you have already reviewed this (" + r.Reviewed + ") and its author has not pushed or answered since: nothing to post"
+		}
+		// Replies drafted to threads that have all been resolved on GitHub
+		// since: nothing is left to post, whatever the session still says.
+		if r := &rs[i]; r.Overtaken && (r.Eff == "review" || r.Eff == "blocked") && r.State != "busy" && r.State != "waiting" {
+			r.Level = quiet
+			r.Note = "the review threads its drafted replies answer were resolved on GitHub: nothing to post"
 		}
 		// The control session waiting at its prompt is not something to do.
 		if rs[i].Sandbox == controlName && rs[i].State != "waiting" {

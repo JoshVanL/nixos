@@ -36,7 +36,10 @@ type config struct {
 		ExtraRoBinds []string `json:"extraRoBinds"`
 		bus          string   // the filtered system bus to show it (control.go devBus)
 	} `json:"dev"`
-	Stall  stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
+	Stall   stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
+	Sources struct {
+		Linear linearConfig `json:"linear"` // the company's tracker (linear.go)
+	} `json:"sources"` // where work comes in from, beside GitHub (source.go)
 	Verify struct {
 		AtOnce int `json:"atOnce"` // verifiers at work at a time; 0 for the usual few, below 0 for no limit (verify.go)
 	} `json:"verify"`

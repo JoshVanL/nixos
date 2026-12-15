@@ -696,3 +696,68 @@ func edit(text string) (string, error) {
 	}
 	return strings.TrimSpace(string(b)), nil
 }
+
+// resolved holds, for a while, the review threads GitHub has as resolved,
+// by pull request, as the watcher last read them.
+var resolved memo[map[string][]int64]
+
+// resolvedThreads is, by pull request in lower case, the review comments
+// that open threads which are resolved on GitHub.
+func resolvedThreads(root string) map[string][]int64 {
+	return resolved.get(root, 10*time.Second, func() map[string][]int64 {
+		gh, _ := loadGitHub()
+		return resolvedIn(loadThreads(root), loadPRWatch(root).Pulses, gh.Pulses)
+	})
+}
+
+// resolvedIn gathers the resolved threads from what the watcher read of
+// GitHub: the pull requests it asked about one by one because replies are
+// drafted for them (threads.go), and the inbox searches, which only reach
+// those that moved lately.
+func resolvedIn(asked map[string]prThreads, pulses ...map[string]prPulse) map[string][]int64 {
+	out := map[string][]int64{}
+	add := func(pr string, ids []int64) {
+		for _, id := range ids {
+			if k := strings.ToLower(pr); !slices.Contains(out[k], id) {
+				out[k] = append(out[k], id)
+			}
+		}
+	}
+	for pr, t := range asked {
+		add(pr, t.Resolved)
+	}
+	for _, ps := range pulses {
+		for pr, p := range ps {
+			add(pr, p.Resolved)
+		}
+	}
+	return out
+}
+
+// stillWanted is the drafts whose thread is not resolved: a reply to a
+// thread that was resolved on GitHub is no longer something to post, and
+// must not keep its row in the user's list. A comment on the pull request
+// itself has no thread and stays.
+func stillWanted(ds []draft, resolved map[string][]int64) []draft {
+	var out []draft
+	for _, d := range ds {
+		if d.Thread == 0 || !slices.Contains(resolved[strings.ToLower(d.PR)], d.Thread) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// openDrafts is the drafts of a workspace for a pull request ("" for any)
+// that are left to post: not posted, and not answering a resolved thread.
+func openDrafts(dir, pr string) []draft {
+	left, _ := pendingDrafts(dir, pr)
+	return stillWanted(left, resolvedThreads(filepath.Dir(dir)))
+}
+
+// overtaken reports whether a workspace has drafted replies and every one
+// of them answers a thread that has since been resolved.
+func overtaken(dir string) bool {
+	left, _ := pendingDrafts(dir, "")
+	return len(left) > 0 && len(stillWanted(left, resolvedThreads(filepath.Dir(dir)))) == 0
+}

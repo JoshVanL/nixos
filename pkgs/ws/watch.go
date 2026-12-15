@@ -310,7 +310,7 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt time.Time
+	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt, threadsAt time.Time
 	var tokening atomic.Bool
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
@@ -322,7 +322,7 @@ func watch(w world, home string) {
 	}
 	// Sandboxes on older instructions (reload.go): one is restarted at a
 	// time, beside the loop, and what is left is said in the list.
-	var reloading, verifying atomic.Bool
+	var reloading, verifying, threading atomic.Bool
 	var reloadNote atomic.Value
 	cfg := loadConfig()
 	briefing := make(chan struct{}, 1)
@@ -379,6 +379,16 @@ func watch(w world, home string) {
 				}
 			}()
 		}
+		// Which review threads are resolved, for the pull requests that
+		// replies are drafted for (threads.go).
+		if now.Sub(threadsAt) > time.Minute && !threading.Load() {
+			threadsAt = now
+			threading.Store(true)
+			go func() {
+				defer threading.Store(false)
+				readThreads(w.root, time.Now(), askThreads)
+			}()
+		}
 		// A verifier that waited its turn is started when there is room,
 		// one a round of this.
 		if now.Sub(verifyAt) > 30*time.Second && !verifying.Load() {
@@ -386,7 +396,7 @@ func watch(w world, home string) {
 			verifying.Store(true)
 			go func() {
 				defer verifying.Store(false)
-				startQueued(w.root, w.statePath)
+				startQueued(w, home)
 			}()
 		}
 		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {

@@ -119,7 +119,7 @@ const ghQuery = `query($q: String!) {
       }
       reviews(last: 20) { nodes { author { login __typename } state submittedAt } }
       comments(last: 20) { nodes { author { login __typename } createdAt } }
-      reviewThreads(last: 30) { nodes { comments(last: 1) { nodes { author { login __typename } createdAt } } } }
+      reviewThreads(last: 30) { nodes { isResolved first: comments(first: 5) { nodes { fullDatabaseId } } comments(last: 1) { nodes { author { login __typename } createdAt } } } }
       commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
     } }
   }
@@ -164,6 +164,14 @@ type ghPR struct {
 	} `json:"comments"`
 	ReviewThreads struct {
 		Nodes []struct {
+			IsResolved bool `json:"isResolved"`
+			// Its first comments, by their numbers as links have them
+			// (discussion_r...): too large for a JSON number in GraphQL.
+			First struct {
+				Nodes []struct {
+					ID string `json:"fullDatabaseId"`
+				} `json:"nodes"`
+			} `json:"first"`
 			Comments struct {
 				Nodes []struct {
 					Author    ghActor   `json:"author"`

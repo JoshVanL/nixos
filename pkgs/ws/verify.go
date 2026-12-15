@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -128,8 +130,8 @@ type verifyRec struct {
 	// What the verifier is to repeat with its verdict, so that one given
 	// on an earlier request is not taken for this one.
 	ID string `json:"id,omitempty"`
-	// Asked for while as many verifiers as the machine takes were at
-	// work: the watcher starts it, with what was asked, when one is done.
+	// As an earlier ws kept a verifier that waited its turn: read, moved
+	// to the queue (adoptQueued) and never written again.
 	Queued bool   `json:"queued,omitempty"`
 	Asked  string `json:"asked,omitempty"`
 }
@@ -403,9 +405,32 @@ func newCheck() string {
 // else, the list included. So only a few work at a time, and the rest
 // wait their turn.
 
-// verifyAtOnce is how many verifiers work at a time when the config does
-// not say.
-const verifyAtOnce = 3
+const (
+	// verifyAtOnce is how many verifiers work at a time when the config
+	// does not say.
+	verifyAtOnce = 3
+	// verifyStarting is how long one that was asked for counts as at work
+	// before its session is seen: several asked for at once must not all
+	// find room.
+	verifyStarting = 2 * time.Minute
+	// verifyLong is how long one may hold its place without a word: one
+	// that hangs must not keep the others waiting for good.
+	verifyLong = 3 * time.Hour
+	// verifyTries is how often one that waited is tried before whoever
+	// asked for it is told it did not start.
+	verifyTries = 3
+)
+
+// verifyWait is a verifier asked for while as many as the machine takes
+// were at work. It is kept by its task, beside the task's verifier as it
+// stands: a verdict already given stays the task's until the new one is
+// really asked for.
+type verifyWait struct {
+	At      int64  `json:"at"`                // when it was asked for, Unix milliseconds
+	Asked   string `json:"asked,omitempty"`   // what the task was asked to do, as the manager said it
+	Project string `json:"project,omitempty"` // the project whose manager asked, through its door
+	Tries   int    `json:"tries,omitempty"`   // how often it did not start
+}
 
 // verifyLimit is how many verifiers may work at a time: 0 for no limit.
 func verifyLimit(cfg config) int {
@@ -419,54 +444,104 @@ func verifyLimit(cfg config) int {
 	}
 }
 
-// verifiersAtWork are the verifiers, other than except, that have a
-// session running and have not said their verdict on what they were last
-// asked.
-func verifiersAtWork(root string, st state, hs []holder, except string) []string {
+// verifyLocked runs f with the verifiers' part of the state locked
+// against other ws verify commands and the watcher: who is at work is
+// counted and the next one recorded as one step.
+func verifyLocked(statePath string, f func() error) error {
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(statePath), "verify.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	return f()
+}
+
+// verifiersAtWork are the verifiers, other than except, that hold a place:
+// asked for a moment ago, or with a session running that has not said
+// where it stands since it was asked. One that has said so (its verdict,
+// a question, that it is blocked) has stopped, and one silent for
+// verifyLong is taken to hang.
+func verifiersAtWork(root string, st state, hs []holder, except string, now time.Time) []string {
 	var out []string
 	for name, rec := range st.Verifies {
-		if name == except || rec.Queued || !slices.ContainsFunc(hs, func(h holder) bool { return h.Workspace == name }) {
+		if name == except || rec.Queued {
 			continue
 		}
-		if d, ok := loadDeclared(filepath.Join(root, name)); ok && d.State == "done" && d.At >= rec.At {
+		age := now.Sub(time.UnixMilli(rec.At))
+		if !slices.ContainsFunc(hs, func(h holder) bool { return h.Workspace == name }) {
+			if age >= 0 && age < verifyStarting {
+				out = append(out, name)
+			}
 			continue
 		}
-		out = append(out, name)
+		if d, ok := loadDeclared(filepath.Join(root, name)); ok && d.At >= rec.At && d.State != "" && d.State != "working" {
+			continue
+		}
+		if age < verifyLong {
+			out = append(out, name)
+		}
 	}
 	slices.Sort(out)
 	return out
 }
 
-// nextQueued is the task whose verifier has waited longest and what was
-// asked of it, when there is room for one more; "" otherwise.
-func nextQueued(root string, st state, hs []holder, limit int) (task, asked string) {
-	if limit > 0 && len(verifiersAtWork(root, st, hs, "")) >= limit {
-		return "", ""
+// nextQueued is the task whose verifier has waited longest, when there is
+// room for one more; "" otherwise.
+func nextQueued(root string, st state, hs []holder, limit int, now time.Time) (task string, wait verifyWait) {
+	if limit > 0 && len(verifiersAtWork(root, st, hs, "", now)) >= limit {
+		return "", verifyWait{}
 	}
-	var at int64
-	for name, rec := range st.Verifies {
-		if rec.Queued && exists(root, rec.Task) && name == verifierOf(rec.Task) && (task == "" || rec.At < at || (rec.At == at && rec.Task < task)) {
-			task, asked, at = rec.Task, rec.Asked, rec.At
+	for t, w := range st.VerifyQueue {
+		// One being started this moment is not started a second time.
+		if age := now.Sub(time.UnixMilli(st.Verifies[verifierOf(t)].At)); age >= 0 && age < verifyStarting {
+			continue
+		}
+		if exists(root, t) && (task == "" || w.At < wait.At || (w.At == wait.At && t < task)) {
+			task, wait = t, w
 		}
 	}
-	return task, asked
+	return task, wait
+}
+
+// queuedArgs is the ws verify that starts a verifier that waited. The
+// task and what was asked are given as they are, whatever they start with.
+func queuedArgs(task string, wait verifyWait) []string {
+	args := []string{"verify", "--", task}
+	if wait.Asked != "" {
+		args = append(args, wait.Asked)
+	}
+	return args
 }
 
 // startQueued starts the verifier that has waited longest, when there is
-// room: as the user's own ws verify, which checks everything again.
-func startQueued(root, statePath string) {
-	st, err := loadState(statePath)
-	if err != nil || len(st.Verifies) == 0 {
+// room: as the ws verify of whoever asked, which checks everything again.
+// One that does not start is tried again at the next rounds, and then
+// given up: its manager is told.
+func startQueued(w world, home string) {
+	st, err := loadState(w.statePath)
+	if err != nil {
 		return
 	}
-	queued := false
-	for _, rec := range st.Verifies {
-		queued = queued || rec.Queued
+	// What an earlier ws left waiting, in the form it kept it.
+	if slices.ContainsFunc(slices.Collect(maps.Values(st.Verifies)), func(r verifyRec) bool { return r.Queued }) {
+		_ = verifyLocked(w.statePath, func() error {
+			if st, err = loadState(w.statePath); err != nil || !adoptQueued(&st) {
+				return err
+			}
+			return st.save(w.statePath)
+		})
 	}
-	if !queued {
+	if len(st.VerifyQueue) == 0 {
 		return
 	}
-	task, asked := nextQueued(root, st, holders(root), verifyLimit(loadConfig()))
+	now := time.Now()
+	task, wait := nextQueued(w.root, st, holders(w.root), verifyLimit(loadConfig()), now)
 	if task == "" {
 		return
 	}
@@ -474,22 +549,104 @@ func startQueued(root, statePath string) {
 	if err != nil {
 		return
 	}
-	args := []string{"verify", task}
-	if asked != "" {
-		args = append(args, asked)
+	// It may start the tmux server that holds every sandbox. That must
+	// not be born as part of the watcher's service, or a restart of the
+	// service would take all of them with it: it is handed to the user's
+	// own service manager instead.
+	scoped := []string{"--user", "--scope", "--collect", "--quiet"}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, fromProjectEnv+"=") })
+	if wait.Project != "" {
+		scoped = append(scoped, "--setenv="+fromProjectEnv+"="+wait.Project)
+		env = append(env, fromProjectEnv+"="+wait.Project)
 	}
-	out, err := exec.Command(self, args...).CombinedOutput()
+	out, err := exec.Command("systemd-run", append(append(scoped, self), queuedArgs(task, wait)...)...).CombinedOutput()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "verify: %s, which waited its turn, did not start: %s: %s\n", task, err, short(strings.Join(strings.Fields(string(out)), " "), 300))
-		// Not tried again by itself: whoever asked hears nothing more of
-		// it, and the log says why.
-		if st, err := loadState(statePath); err == nil {
-			if rec := st.Verifies[verifierOf(task)]; rec.Queued && rec.Task == task {
-				delete(st.Verifies, verifierOf(task))
-				_ = st.save(statePath)
-			}
+		if _, lookErr := exec.LookPath("systemd-run"); lookErr != nil && len(holders(w.root)) > 0 {
+			// No service manager to hand it to: started here only when
+			// the tmux server is there already.
+			cmd := exec.Command(self, queuedArgs(task, wait)...)
+			cmd.Env = env
+			out, err = cmd.CombinedOutput()
 		}
+	}
+	if err == nil {
+		fmt.Fprintf(os.Stderr, "verify: started %s, which waited its turn\n", verifierOf(task))
 		return
 	}
-	fmt.Fprintf(os.Stderr, "verify: started %s, which waited its turn\n", verifierOf(task))
+	why := short(strings.Join(strings.Fields(plain(string(out))), " "), 300)
+	fmt.Fprintf(os.Stderr, "verify: %s, which waited its turn, did not start: %s: %s\n", task, err, why)
+	gaveUp := false
+	_ = verifyLocked(w.statePath, func() error {
+		st, err := loadState(w.statePath)
+		if err != nil {
+			return err
+		}
+		q, ok := st.VerifyQueue[task]
+		if !ok {
+			return nil // it started after all, or was asked for again
+		}
+		if q.Tries++; q.Tries >= verifyTries {
+			delete(st.VerifyQueue, task)
+			gaveUp = true
+		} else {
+			st.VerifyQueue[task] = q
+		}
+		return st.save(w.statePath)
+	})
+	if gaveUp {
+		// Told through the watcher's loop, which hands it over when the
+		// manager can take it. With no manager it was the user's own, and
+		// the log has it.
+		if wait.Project != "" {
+			giveUps.put(wait.Project, prEvent{PR: task, Task: true, At: time.Now(),
+				What: fmt.Sprintf("its verifier waited its turn and then did not start, %d times: %q. It is not tried again: ask again with ws verify when that is put right, or tell the user", verifyTries, why)})
+		}
+	}
 }
+
+// adoptQueued moves the verifiers an earlier ws left waiting, which it
+// kept among the verdict records, to the queue. It reports whether there
+// were any.
+func adoptQueued(st *state) (changed bool) {
+	for name, rec := range st.Verifies {
+		if !rec.Queued {
+			continue
+		}
+		if _, ok := st.VerifyQueue[rec.Task]; !ok && rec.Task != "" {
+			if st.VerifyQueue == nil {
+				st.VerifyQueue = map[string]verifyWait{}
+			}
+			st.VerifyQueue[rec.Task] = verifyWait{At: rec.At, Asked: rec.Asked}
+		}
+		delete(st.Verifies, name)
+		changed = true
+	}
+	return changed
+}
+
+// handOver is events for sessions, put by what runs beside the watcher's
+// loop and taken by the loop, which alone writes what is pending.
+type handOver struct {
+	mu  sync.Mutex
+	evs map[string][]prEvent
+}
+
+func (h *handOver) put(ws string, e prEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.evs == nil {
+		h.evs = map[string][]prEvent{}
+	}
+	h.evs[ws] = append(h.evs[ws], e)
+}
+
+func (h *handOver) take() map[string][]prEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := h.evs
+	h.evs = nil
+	return out
+}
+
+// giveUps is what managers are to be told of verifiers that did not start.
+var giveUps handOver

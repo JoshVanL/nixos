@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -41,6 +42,9 @@ type prPulse struct {
 	// is how (APPROVED, CHANGES_REQUESTED, COMMENTED) and ReviewedAt when.
 	Reviewed   string    `json:"reviewed,omitempty"`
 	ReviewedAt time.Time `json:"reviewed_at,omitzero"`
+	// The review comments that open its threads which are resolved: a
+	// reply drafted to one of them is no longer something to post.
+	Resolved []int64 `json:"resolved,omitempty"`
 }
 
 // pulses is where each pull request of the three inbox searches stands.
@@ -55,6 +59,13 @@ func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 			}
 			p := prPulse{URL: pr.URL, Title: pr.Title, Mine: own, Author: pr.Author.Login, HeadRef: pr.HeadRefName,
 				Head: pr.HeadRefOid, Conflict: pr.Mergeable == "CONFLICTING", MergeUnknown: pr.Mergeable == "UNKNOWN"}
+			for _, t := range pr.ReviewThreads.Nodes {
+				for _, c := range t.First.Nodes {
+					if id, err := strconv.ParseInt(c.ID, 10, 64); err == nil && t.IsResolved {
+						p.Resolved = append(p.Resolved, id)
+					}
+				}
+			}
 			if n := pr.Commits.Nodes; len(n) > 0 && n[0].Commit.StatusCheckRollup != nil {
 				p.Checks = n[0].Commit.StatusCheckRollup.State
 			}
@@ -565,9 +576,21 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		}
 		_ = prw.save(w.root)
 	}
-	// What comes in by itself goes on the intake list: the issues assigned
-	// to the user, and what a session of no project found (intake.go).
-	if iss, _ := issues.take(now); len(iss) > 0 || len(found) > 0 {
+	// What ran beside this loop has to tell sessions (verify.go).
+	if gave := giveUps.take(); len(gave) > 0 {
+		for ws, evs := range gave {
+			prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
+			for _, e := range evs {
+				log = append(log, fmt.Sprintf("%s: %s %s", ws, e.PR, e.What))
+			}
+		}
+		_ = prw.save(w.root)
+	}
+	// What comes in by itself goes on the intake list: what the sources
+	// say is waiting (source.go), and what a session of no project found.
+	iss := takeSources(sources(), now)
+	noteSources(w.statePath, sources())
+	if len(iss) > 0 || len(found) > 0 {
 		added := 0
 		if err := intakeLocked(w.statePath, func(l *intakeList) (bool, error) {
 			before := len(l.Items)

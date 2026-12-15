@@ -362,52 +362,82 @@ func TestStagedPrintGaps(t *testing.T) {
 	}
 }
 
-// Only a few verifiers work at a time: the rest wait, and the one that
-// waited longest is next when there is room.
+// Only a few verifiers work at a time: the rest wait, apart from the
+// verdicts that stand, and the one that waited longest is next when there
+// is room.
 func TestVerifyQueue(t *testing.T) {
 	root := t.TempDir()
-	for _, d := range []string{"a", "a-verify", "b", "b-verify", "c", "d", "gone-verify"} {
+	for _, d := range []string{"a", "a-verify", "b", "b-verify", "c", "d", "e", "e-verify"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	now := time.Now()
-	st := state{Verifies: map[string]verifyRec{
-		"a-verify":    {Task: "a", At: now.Add(-time.Hour).UnixMilli(), ID: "1"},
-		"b-verify":    {Task: "b", At: now.Add(-time.Hour).UnixMilli(), ID: "2"},
-		"c-verify":    {Task: "c", At: now.Add(-time.Minute).UnixMilli(), Queued: true, Asked: "check c"},
-		"d-verify":    {Task: "d", At: now.Add(-2 * time.Minute).UnixMilli(), Queued: true, Asked: "check d"},
-		"gone-verify": {Task: "gone", At: now.Add(-time.Hour).UnixMilli(), Queued: true},
-	}}
+	hour := now.Add(-time.Hour).UnixMilli()
+	st := state{
+		Verifies: map[string]verifyRec{
+			"a-verify": {Task: "a", At: hour, ID: "1"},
+			"b-verify": {Task: "b", At: hour, ID: "2"},
+			"e-verify": {Task: "e", At: hour, ID: "5"}, // no session: it stopped
+		},
+		VerifyQueue: map[string]verifyWait{
+			"c":    {At: now.Add(-time.Minute).UnixMilli(), Asked: "check c"},
+			"d":    {At: now.Add(-2 * time.Minute).UnixMilli(), Asked: "-check d", Project: "p"},
+			"gone": {At: hour},
+		},
+	}
 	hs := []holder{{Workspace: "a-verify"}, {Workspace: "b-verify"}, {Workspace: "a"}}
-	if got := verifiersAtWork(root, st, hs, ""); !slices.Equal(got, []string{"a-verify", "b-verify"}) {
+	if got := verifiersAtWork(root, st, hs, "", now); !slices.Equal(got, []string{"a-verify", "b-verify"}) {
 		t.Fatalf("at work: %v", got)
 	}
-	if got := verifiersAtWork(root, st, hs, "a-verify"); !slices.Equal(got, []string{"b-verify"}) {
+	if got := verifiersAtWork(root, st, hs, "a-verify", now); !slices.Equal(got, []string{"b-verify"}) {
 		t.Fatalf("at work beside itself: %v", got)
 	}
 	// Full: nothing is next. With room: the one that waited longest, and
-	// never one whose task is gone.
-	if task, _ := nextQueued(root, st, hs, 2); task != "" {
+	// never one whose task is gone. It is started whatever it begins with.
+	if task, _ := nextQueued(root, st, hs, 2, now); task != "" {
 		t.Fatalf("next with no room: %q", task)
 	}
-	if task, asked := nextQueued(root, st, hs, 3); task != "d" || asked != "check d" {
-		t.Fatalf("next: %q %q", task, asked)
+	task, wait := nextQueued(root, st, hs, 3, now)
+	if task != "d" || wait.Project != "p" {
+		t.Fatalf("next: %q %+v", task, wait)
 	}
-	// One that has said its verdict since it was asked is not at work,
-	// though its session still runs; nor is one with no session.
-	statusHook("prompt", filepath.Join(root, "a-verify"), strings.NewReader("{}"), now)
-	if err := setStatus(filepath.Join(root, "a-verify"), "done", "passes: fine (check 1)", "", "", "", now); err != nil {
-		t.Fatal(err)
+	if got := queuedArgs(task, wait); !slices.Equal(got, []string{"verify", "--", "d", "-check d"}) {
+		t.Fatalf("started with %q", got)
 	}
-	if got := verifiersAtWork(root, st, hs, ""); !slices.Equal(got, []string{"b-verify"}) {
+	// Asked for a moment ago, its session not seen yet: it holds a place,
+	// so that several asked for at once do not all find room.
+	st.Verifies["e-verify"] = verifyRec{Task: "e", At: now.Add(-10 * time.Second).UnixMilli(), ID: "6"}
+	if got := verifiersAtWork(root, st, hs, "", now); len(got) != 3 {
+		t.Fatalf("with one just asked for: %v", got)
+	}
+	st.Verifies["e-verify"] = verifyRec{Task: "e", At: hour, ID: "5"}
+	// One that has said where it stands since it was asked has stopped,
+	// though its session still runs: its verdict, or that it is blocked.
+	say := func(ws, state, line string) {
+		t.Helper()
+		statusHook("prompt", filepath.Join(root, ws), strings.NewReader("{}"), now)
+		if err := setStatus(filepath.Join(root, ws), state, line, "", "", "", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("a-verify", "done", "passes: fine (check 1)")
+	if got := verifiersAtWork(root, st, hs, "", now); !slices.Equal(got, []string{"b-verify"}) {
 		t.Fatalf("at work after a verdict: %v", got)
 	}
-	if got := verifiersAtWork(root, st, nil, ""); len(got) != 0 {
-		t.Fatalf("at work with no sessions: %v", got)
+	say("b-verify", "blocked", "the usage limit")
+	if got := verifiersAtWork(root, st, hs, "", now); len(got) != 0 {
+		t.Fatalf("at work when blocked: %v", got)
 	}
-	if task, _ := nextQueued(root, st, hs, 2); task != "d" {
-		t.Fatalf("next after a verdict: %q", task)
+	say("b-verify", "working", "running the tests")
+	if got := verifiersAtWork(root, st, hs, "", now); !slices.Equal(got, []string{"b-verify"}) {
+		t.Fatalf("at work when it says it works: %v", got)
+	}
+	// One silent for too long is taken to hang, and holds no place.
+	st.Verifies["b-verify"] = verifyRec{Task: "b", At: now.Add(-verifyLong - time.Hour).UnixMilli(), ID: "2"}
+	_ = os.Remove(filepath.Join(root, "b-verify", ".ws", "status.json"))
+	if got := verifiersAtWork(root, st, hs, "", now); len(got) != 0 {
+		t.Fatalf("at work after hours of silence: %v", got)
 	}
 	var cfg config
 	if verifyLimit(cfg) != verifyAtOnce {
@@ -420,5 +450,47 @@ func TestVerifyQueue(t *testing.T) {
 	cfg.Verify.AtOnce = 5
 	if verifyLimit(cfg) != 5 {
 		t.Error("a set limit")
+	}
+	// The lock runs what it is given and passes its error on.
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ran := false
+	if err := verifyLocked(statePath, func() error { ran = true; return os.ErrNotExist }); !ran || err != os.ErrNotExist {
+		t.Fatalf("locked: %v %v", ran, err)
+	}
+}
+
+// What an earlier ws left waiting among the verdict records is moved to
+// the queue; one being started this moment is not started twice; and what
+// a manager is to be told is handed to the watcher's loop once.
+func TestVerifyQueueUpkeep(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a", "c"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	st := state{Verifies: map[string]verifyRec{
+		"a-verify": {Task: "a", At: now.Add(-time.Hour).UnixMilli(), ID: "1"},
+		"c-verify": {Task: "c", At: now.Add(-time.Minute * 10).UnixMilli(), Queued: true, Asked: "check c"},
+	}}
+	if !adoptQueued(&st) || adoptQueued(&st) {
+		t.Fatal("adopted not once")
+	}
+	if w, ok := st.VerifyQueue["c"]; !ok || w.Asked != "check c" || len(st.Verifies) != 1 {
+		t.Fatalf("after adopting: %+v %+v", st.VerifyQueue, st.Verifies)
+	}
+	if task, _ := nextQueued(root, st, nil, 3, now); task != "c" {
+		t.Fatalf("next: %q", task)
+	}
+	// Its record was just written by the ws verify that is starting it.
+	st.Verifies["c-verify"] = verifyRec{Task: "c", At: now.Add(-5 * time.Second).UnixMilli(), ID: "9"}
+	if task, _ := nextQueued(root, st, nil, 3, now); task != "" {
+		t.Fatalf("started twice: %q", task)
+	}
+	var h handOver
+	h.put("p", prEvent{PR: "c", What: "did not start"})
+	if got := h.take(); len(got["p"]) != 1 || len(h.take()) != 0 {
+		t.Fatalf("handed over: %v", got)
 	}
 }

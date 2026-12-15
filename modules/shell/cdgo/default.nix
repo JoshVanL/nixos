@@ -10,6 +10,7 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
+    sources.linear = { inherit (cfg.sources.linear) enable workspace readKeyFile teams projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -140,6 +141,53 @@ in {
         alone: what its session needs to see of the machine it changes, such
         as the journal. Paths that do not exist are skipped.
       '';
+    };
+
+    # Where work comes in from, beside GitHub (pkgs/ws source.go).
+    sources.linear = {
+      enable = mkEnableOption ''
+        Linear as a source for `ws`: the issues assigned to the user and the
+        projects they lead come in on the intake list
+      '';
+
+      workspace = mkOption {
+        type = types.str;
+        default = "";
+        example = "acme";
+        description = ''
+          The workspace's name in its links (`linear.app/<this>/...`). Only
+          links into this workspace are taken as Linear's.
+        '';
+      };
+
+      readKeyFile = mkOption {
+        type = types.str;
+        default = "";
+        example = "/persist/etc/linear/read";
+        description = ''
+          A file holding a personal API key that may only read. `ws watch`
+          reads it at each question; it never enters the store or a sandbox.
+        '';
+      };
+
+      teams = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "ENG" ];
+        description = "The keys of the teams whose issues come in; empty for all.";
+      };
+
+      projects = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Whether the projects the user leads come in as well.";
+      };
+
+      pollMinutes = mkOption {
+        type = types.ints.between 5 1440;
+        default = 10;
+        description = "How often Linear is asked.";
+      };
     };
 
     progress.summaryAt = mkOption {

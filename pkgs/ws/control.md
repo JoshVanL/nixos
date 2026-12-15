@@ -145,8 +145,10 @@ assigned to him, something a session noticed that belongs to no project.
 The intake list holds them until each is turned into work or dropped.
 
 - `ws intake` (or `ws intake --json`) lists it, oldest first. `ws` adds by
-  itself the open GitHub issues assigned to Josh and what sessions outside
-  any project file with `ws found`. `ws found` lists every finding.
+  itself the open GitHub issues assigned to Josh, his issues and the
+  projects he leads in Linear when that is set up (their items say `linear`
+  and carry Linear's link), and what sessions outside any project file with
+  `ws found`. `ws found` lists every finding.
 - When Josh pastes or mentions something he does not want acted on now
   ("park this", "later", several things at once), file each as its own item
   and say its number: `ws intake add '<what, in his words>' --from slack`

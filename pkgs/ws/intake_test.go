@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -41,7 +42,7 @@ func TestIntake(t *testing.T) {
 	}
 
 	// Issues and findings of no project come in once each.
-	iss := []ghIssue{{URL: "https://github.com/o/r/issues/7", Title: "Crash on start", Key: "o/r#7"}}
+	iss := issueItems([]ghIssue{{URL: "https://github.com/o/r/issues/7", Title: "Crash on start", Key: "o/r#7"}})
 	found := []finding{{At: 5, Workspace: "solo", What: "the README says v1"}, {At: 6, Workspace: "task", Project: "proj", What: "its manager has this one"}}
 	take := func(at time.Time) (changed bool) {
 		t.Helper()
@@ -113,7 +114,7 @@ func TestIntakeIssues(t *testing.T) {
 	// Asked beside the loop: nothing at first, the answer later, and not
 	// asked again before it is due.
 	calls := make(chan struct{}, 4)
-	a := &issueAsker{from: func() ([]ghIssue, error) { calls <- struct{}{}; return got, nil }}
+	a := &sourceAsker{src: githubSource{from: func(context.Context) ([]ghIssue, error) { calls <- struct{}{}; return got, nil }}}
 	now := time.Now()
 	if _, ok := a.take(now); ok {
 		t.Fatal("answered before GitHub did")
@@ -202,7 +203,7 @@ func TestIntakeBounds(t *testing.T) {
 	for i := 0; i < intakeMax; i++ {
 		l.add(fmt.Sprint("item ", i), "", "", "", now)
 	}
-	iss := []ghIssue{{URL: "https://github.com/o/r/issues/7", Title: "Crash", Key: "o/r#7"}}
+	iss := issueItems([]ghIssue{{URL: "https://github.com/o/r/issues/7", Title: "Crash", Key: "o/r#7"}})
 	if l.takeIn(iss, nil, now) {
 		t.Fatal("a full list took an issue in")
 	}

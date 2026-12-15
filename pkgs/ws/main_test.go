@@ -5082,3 +5082,57 @@ func TestWebPush(t *testing.T) {
 		t.Errorf("after dropping one: %+v", k.Subs)
 	}
 }
+
+// A reply drafted to a review thread that has since been resolved on
+// GitHub is no longer something to post: its workspace has nothing staged.
+func TestResolvedThreadDrafts(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "workspace")
+	dir := filepath.Join(root, "docs-pr-9")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replies := "https://github.com/o/r/pull/9#discussion_r4565631614\nDone.\n\nhttps://github.com/o/r/pull/9#discussion_r4565631692\nAlso done.\n"
+	if err := os.WriteFile(filepath.Join(dir, "replies-9.md"), []byte(replies), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := pendingDrafts(dir, "")
+	if len(left) != 2 {
+		t.Fatalf("drafts: %+v", left)
+	}
+	// The watcher's read of GitHub says which threads are resolved.
+	var res ghResult
+	if err := json.Unmarshal([]byte(`{"data":{"viewer":{"login":"me"},"search":{"nodes":[{"url":"https://github.com/O/r/pull/9","number":9,"repository":{"nameWithOwner":"O/r"},
+		"reviewThreads":{"nodes":[
+			{"isResolved":true,"first":{"nodes":[{"fullDatabaseId":"4565631614"}]}},
+			{"isResolved":false,"first":{"nodes":[{"fullDatabaseId":"4565631692"}]}}]}}]}}}`), &res); err != nil {
+		t.Fatal(err)
+	}
+	ps := pulses(ghResult{}, res, ghResult{})
+	if got := ps["O/r#9"].Resolved; len(got) != 1 || got[0] != 4565631614 {
+		t.Fatalf("resolved: %v", got)
+	}
+	by := map[string][]int64{"o/r#9": ps["O/r#9"].Resolved}
+	if open := stillWanted(left, by); len(open) != 1 || open[0].Thread != 4565631692 {
+		t.Fatalf("one resolved: %+v", open)
+	}
+	by["o/r#9"] = []int64{4565631614, 4565631692}
+	if open := stillWanted(left, by); len(open) != 0 {
+		t.Fatalf("both resolved: %+v", open)
+	}
+	// A comment on the pull request itself has no thread: it stays.
+	if open := stillWanted([]draft{{PR: "o/r#9"}}, by); len(open) != 1 {
+		t.Fatal("a comment on the pull request was dropped")
+	}
+	// From the watcher's file: nothing is staged, and the row says why.
+	if err := (prWatch{Pulses: map[string]prPulse{"O/r#9": {URL: "https://github.com/O/r/pull/9", Resolved: by["o/r#9"]}}}).save(root); err != nil {
+		t.Fatal(err)
+	}
+	if hasStaged(dir) || !overtaken(dir) {
+		t.Fatalf("staged %v, overtaken %v", hasStaged(dir), overtaken(dir))
+	}
+	other := filepath.Join(root, "none")
+	_ = os.MkdirAll(other, 0o755)
+	if overtaken(other) {
+		t.Error("a workspace with no drafts counts as overtaken")
+	}
+}

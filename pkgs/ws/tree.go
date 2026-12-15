@@ -432,7 +432,7 @@ var stagedIn memo[bool]
 func hasStaged(dir string) bool {
 	return stagedIn.get(dir, 10*time.Second, func() bool {
 		// Replies not yet posted: one posted stays in its file.
-		if left, _ := pendingDrafts(dir, ""); len(left) > 0 {
+		if len(openDrafts(dir, "")) > 0 {
 			return true
 		}
 		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))

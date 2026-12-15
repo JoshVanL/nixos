@@ -68,7 +68,7 @@ body{touch-action:pan-y;overflow-x:hidden}
 @keyframes inL{from{transform:translateX(-6vw);opacity:0}to{transform:none;opacity:1}}
 [data-slide=right] #list,[data-slide=right] main{animation:inR .12s ease-out both}
 [data-slide=left] #list,[data-slide=left] main{animation:inL .12s ease-out both}
-.term{touch-action:pan-x pan-y;-webkit-text-size-adjust:none;text-size-adjust:none}
+.term{touch-action:pan-x pan-y;-webkit-text-size-adjust:none;text-size-adjust:none;font-size:var(--fit,10px)}
 #fit{margin:.4em 0;font-size:.85em;padding:.4em .8em}
 `
 
@@ -89,15 +89,22 @@ function wsPaused(){var p=document.getElementById('paused');if(p)p.hidden=wsFoll
 // fit the box, so that a wide screen is read without scrolling sideways.
 // Kept for the next visit.
 var wsFit=false;try{wsFit=localStorage.getItem('wsFit')==='1';}catch(e){}
+// The size is kept on the block around the screen, not on the screen
+// itself, which a refresh replaces and compares. A reader further up
+// stays at the same share of the way down.
 function wsFitApply(){
-  var t=wsTerm(),b=document.getElementById('fit');
+  var t=wsTerm(),b=document.getElementById('fit'),s=document.getElementById('scr');
   if(b){b.hidden=!t;b.textContent=wsFit?'Full size text':'Fit to width';}
-  if(!t)return;
-  t.style.fontSize='';
-  if(!wsFit)return;
-  var cs=getComputedStyle(t),pad=(parseFloat(cs.paddingLeft)||0)+(parseFloat(cs.paddingRight)||0);
-  var w=t.clientWidth-pad,s=t.scrollWidth-pad;
-  if(w>0&&s>w)t.style.fontSize=Math.max(4,Math.floor(parseFloat(cs.fontSize)*w/s*10)/10)+'px';
+  if(!t||!s)return;
+  var follow=wsFollow,share=t.scrollHeight>0?t.scrollTop/t.scrollHeight:0;
+  if(!wsFit&&!s.style.getPropertyValue('--fit'))return;
+  s.style.removeProperty('--fit');
+  if(wsFit){
+    var cs=getComputedStyle(t),pad=(parseFloat(cs.paddingLeft)||0)+(parseFloat(cs.paddingRight)||0);
+    var w=t.clientWidth-pad,n=t.scrollWidth-pad;
+    if(w>0&&n>w)s.style.setProperty('--fit',Math.max(4,Math.floor(parseFloat(cs.fontSize)*w/n*10)/10)+'px');
+  }
+  if(!follow){t.scrollTop=share*t.scrollHeight;wsFollow=false;wsPaused();}
 }
 function wsFitToggle(){wsFit=!wsFit;try{localStorage.setItem('wsFit',wsFit?'1':'0');}catch(e){}wsFitApply();if(wsFollow)wsToEnd();}
 function wsToEnd(){wsFollow=true;wsFitApply();var t=wsTerm();if(t)t.scrollTop=t.scrollHeight;wsPaused();}
