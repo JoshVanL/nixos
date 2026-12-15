@@ -34,7 +34,7 @@ import (
 // the id was written by other people.
 type linearItem struct {
 	ID       string // Linear's own id, which is what an update is sent to
-	Name     string // an issue's name: RUN-12
+	Name     string // an issue's name: ENG-12
 	Title    string
 	State    string
 	Health   string

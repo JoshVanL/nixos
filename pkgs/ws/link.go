@@ -27,7 +27,7 @@ type tie struct {
 	// made later under the same name is another one, and has no links.
 	Dir   string `json:"dir,omitempty"`
 	Kind  string `json:"kind"` // issue, project
-	ID    string `json:"id"`   // the item's name in its link: RUN-123, or a project's trailing id
+	ID    string `json:"id"`   // the item's name in its link: ENG-123, or a project's trailing id
 	URL   string `json:"url"`
 	Title string `json:"title,omitempty"` // as it was when linked, for the list
 	At    int64  `json:"at"`              // when it was linked, Unix milliseconds
@@ -120,7 +120,7 @@ func addLink(st *state, ws string, l tie, now time.Time) (added bool, err error)
 }
 
 // dropLinks takes links of a workspace away: the one named by its link or
-// its name (RUN-123), or all of them with "". It returns those taken.
+// its name (ENG-123), or all of them with "". It returns those taken.
 func dropLinks(st *state, ws, what string) (gone []tie) {
 	if len(st.Links[ws]) == 0 {
 		return nil
