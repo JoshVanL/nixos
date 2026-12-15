@@ -220,3 +220,16 @@ func TestPhoneActGuards(t *testing.T) {
 		t.Fatalf("opened from another site: %d, ran %d", rec.Code, n)
 	}
 }
+
+// The lines of a patch an inline comment can be placed on.
+func TestRightLines(t *testing.T) {
+	got := rightLines("@@ -10,4 +10,5 @@ func x() {\n ctx\n-old\n+new\n+more\n ctx2\n\\ No newline at end of file\n@@ -40,2 +41,2 @@\n-a\n+b\n c")
+	for _, n := range []int{10, 11, 12, 13, 41, 42} {
+		if !got[n] {
+			t.Errorf("line %d not taken: %v", n, got)
+		}
+	}
+	if got[9] || got[14] || got[40] || got[43] || len(got) != 6 {
+		t.Errorf("lines outside the patch taken: %v", got)
+	}
+}

@@ -114,7 +114,11 @@ func (rv stagedReview) create(repo, num string) error {
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(rv.Comments) > 0 && (strings.Contains(msg, "422") || strings.Contains(msg, "Unprocessable")) {
-			msg += "\nGitHub takes inline comments only on lines the pull request changes, at its newest commit. Have the session check the lines again (new commits may have moved them)."
+			msg = "GitHub refused the review: an inline comment points at a line the pull request does not change (HTTP 422)."
+			if bad := misplaced(rv.Comments, repo, num); len(bad) > 0 {
+				msg += fmt.Sprintf("\nOf its %d comments, these cannot be placed at the pull request's newest commit:\n  %s", len(rv.Comments), strings.Join(bad, "\n  "))
+			}
+			msg += "\nGitHub takes inline comments only on lines the pull request changes, or shows around them. Tell the session which (o opens it): it can move each to a changed line, or put it in the summary."
 		}
 		return fmt.Errorf("%s", msg)
 	}
@@ -123,4 +127,61 @@ func (rv stagedReview) create(repo, num string) error {
 	}
 	_ = json.Unmarshal(out, &made)
 	return os.WriteFile(filepath.Join(rv.Dir, createdMark), []byte(fmt.Sprintf("review %d\n", made.ID)), 0o644)
+}
+
+// rightLines is the lines of the new side of a file that its patch shows:
+// those GitHub takes an inline comment on.
+func rightLines(patch string) map[int]bool {
+	out := map[int]bool{}
+	at := 0
+	for _, l := range strings.Split(patch, "\n") {
+		switch {
+		case strings.HasPrefix(l, "@@"):
+			// @@ -a,b +c,d @@
+			if _, rest, ok := strings.Cut(l, "+"); ok {
+				n, _, _ := strings.Cut(rest, " ")
+				n, _, _ = strings.Cut(n, ",")
+				at, _ = strconv.Atoi(n)
+			}
+		case at == 0 || strings.HasPrefix(l, "-") || strings.HasPrefix(l, `\`):
+		default: // added, or shown around what changed
+			out[at] = true
+			at++
+		}
+	}
+	return out
+}
+
+// misplaced says, for each comment GitHub would refuse, where it points
+// and why: by the pull request's files as they are now. Empty when all
+// can be placed, or when GitHub could not be asked.
+func misplaced(comments []stagedComment, repo, num string) []string {
+	var pages [][]struct {
+		Filename string `json:"filename"`
+		Patch    string `json:"patch"`
+	}
+	if err := ghJSON(&pages, "--paginate", "--slurp", "repos/"+repo+"/pulls/"+num+"/files?per_page=100"); err != nil {
+		return nil
+	}
+	lines, shown := map[string]map[int]bool{}, map[string]bool{}
+	for _, p := range pages {
+		for _, f := range p {
+			lines[f.Filename], shown[f.Filename] = rightLines(f.Patch), f.Patch != ""
+		}
+	}
+	var out []string
+	for _, c := range comments {
+		at := fmt.Sprintf("%s:%d", plain(c.Path), c.Line)
+		ok, changed := lines[c.Path]
+		switch {
+		case !changed:
+			out = append(out, at+": the pull request does not change this file")
+		case !shown[c.Path]: // too large for GitHub to give its changes: not told apart here
+		case !ok[c.Line]:
+			out = append(out, at+": that line is not among the lines it changes or shows around them")
+		case c.StartLine > 0 && !ok[c.StartLine]:
+			out = append(out, fmt.Sprintf("%s: the range starts at line %d, which is outside what it changes", at, c.StartLine))
+		}
+	}
+	return out
 }
