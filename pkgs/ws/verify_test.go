@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -358,5 +359,66 @@ func TestStagedPrintGaps(t *testing.T) {
 	write("HANDOVER.md", strings.Repeat("notes\n", printOwnMax/6+10))
 	if p := stagedPrint(dir, post, true); p != "" {
 		t.Error("notes too long to read whole have a print")
+	}
+}
+
+// Only a few verifiers work at a time: the rest wait, and the one that
+// waited longest is next when there is room.
+func TestVerifyQueue(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a", "a-verify", "b", "b-verify", "c", "d", "gone-verify"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	st := state{Verifies: map[string]verifyRec{
+		"a-verify":    {Task: "a", At: now.Add(-time.Hour).UnixMilli(), ID: "1"},
+		"b-verify":    {Task: "b", At: now.Add(-time.Hour).UnixMilli(), ID: "2"},
+		"c-verify":    {Task: "c", At: now.Add(-time.Minute).UnixMilli(), Queued: true, Asked: "check c"},
+		"d-verify":    {Task: "d", At: now.Add(-2 * time.Minute).UnixMilli(), Queued: true, Asked: "check d"},
+		"gone-verify": {Task: "gone", At: now.Add(-time.Hour).UnixMilli(), Queued: true},
+	}}
+	hs := []holder{{Workspace: "a-verify"}, {Workspace: "b-verify"}, {Workspace: "a"}}
+	if got := verifiersAtWork(root, st, hs, ""); !slices.Equal(got, []string{"a-verify", "b-verify"}) {
+		t.Fatalf("at work: %v", got)
+	}
+	if got := verifiersAtWork(root, st, hs, "a-verify"); !slices.Equal(got, []string{"b-verify"}) {
+		t.Fatalf("at work beside itself: %v", got)
+	}
+	// Full: nothing is next. With room: the one that waited longest, and
+	// never one whose task is gone.
+	if task, _ := nextQueued(root, st, hs, 2); task != "" {
+		t.Fatalf("next with no room: %q", task)
+	}
+	if task, asked := nextQueued(root, st, hs, 3); task != "d" || asked != "check d" {
+		t.Fatalf("next: %q %q", task, asked)
+	}
+	// One that has said its verdict since it was asked is not at work,
+	// though its session still runs; nor is one with no session.
+	statusHook("prompt", filepath.Join(root, "a-verify"), strings.NewReader("{}"), now)
+	if err := setStatus(filepath.Join(root, "a-verify"), "done", "passes: fine (check 1)", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if got := verifiersAtWork(root, st, hs, ""); !slices.Equal(got, []string{"b-verify"}) {
+		t.Fatalf("at work after a verdict: %v", got)
+	}
+	if got := verifiersAtWork(root, st, nil, ""); len(got) != 0 {
+		t.Fatalf("at work with no sessions: %v", got)
+	}
+	if task, _ := nextQueued(root, st, hs, 2); task != "d" {
+		t.Fatalf("next after a verdict: %q", task)
+	}
+	var cfg config
+	if verifyLimit(cfg) != verifyAtOnce {
+		t.Error("the usual limit")
+	}
+	cfg.Verify.AtOnce = -1
+	if verifyLimit(cfg) != 0 {
+		t.Error("no limit")
+	}
+	cfg.Verify.AtOnce = 5
+	if verifyLimit(cfg) != 5 {
+		t.Error("a set limit")
 	}
 }

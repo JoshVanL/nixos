@@ -310,7 +310,7 @@ func watch(w world, home string) {
 	var usageAt time.Time
 	var usageText string
 	var jobs []job
-	var jobsAt, ghAt, briefAt, reloadAt, tokensAt time.Time
+	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt time.Time
 	var tokening atomic.Bool
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
@@ -322,7 +322,7 @@ func watch(w world, home string) {
 	}
 	// Sandboxes on older instructions (reload.go): one is restarted at a
 	// time, beside the loop, and what is left is said in the list.
-	var reloading atomic.Bool
+	var reloading, verifying atomic.Bool
 	var reloadNote atomic.Value
 	cfg := loadConfig()
 	briefing := make(chan struct{}, 1)
@@ -377,6 +377,16 @@ func watch(w world, home string) {
 				if _, err := refreshGitHub(); err != nil {
 					fmt.Fprintf(os.Stderr, "GitHub inbox not updated: %s\n", err)
 				}
+			}()
+		}
+		// A verifier that waited its turn is started when there is room,
+		// one a round of this.
+		if now.Sub(verifyAt) > 30*time.Second && !verifying.Load() {
+			verifyAt = now
+			verifying.Store(true)
+			go func() {
+				defer verifying.Store(false)
+				startQueued(w.root, w.statePath)
 			}()
 		}
 		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {

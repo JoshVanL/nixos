@@ -657,6 +657,27 @@ workspace.`,
 			if exists(root, name) && st.Verifies[name].Task != task { // made meanwhile
 				return fmt.Errorf("%s exists already and is not %s's verifier: rename or remove it first", name, task)
 			}
+			asked := ""
+			if len(args) > 1 {
+				asked = args[1]
+			}
+			// With as many at work as the machine takes, this one waits
+			// its turn: the watcher starts it.
+			if limit := verifyLimit(cfg); limit > 0 {
+				if busy := verifiersAtWork(root, st, holders(root), name); len(busy) >= limit {
+					rec.At, rec.Queued = time.Now().UnixMilli(), true
+					if r := []rune(asked); len(r) > verifyAsked {
+						asked = string(r[:verifyAsked])
+					}
+					rec.Asked = asked
+					st.Verifies[name] = rec
+					if err := st.save(statePath); err != nil {
+						return err
+					}
+					fmt.Printf("queued: %d verifiers are at work (%s), which is as many as run at once. ws starts %s when one of them has said its verdict, and you hear the verdict as usual: do not ask again, and do not wait on it.\n", len(busy), strings.Join(busy, ", "), name)
+					return nil
+				}
+			}
 			rec.At = time.Now().UnixMilli()
 			st.Verifies[name] = rec
 			// Those whose task is gone are forgotten.
@@ -673,10 +694,6 @@ workspace.`,
 				if err := setTasks(w, project, []string{name}, true); err != nil {
 					return err
 				}
-			}
-			asked := ""
-			if len(args) > 1 {
-				asked = args[1]
 			}
 			self, err := os.Executable()
 			if err != nil {

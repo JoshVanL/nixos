@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -127,6 +128,10 @@ type verifyRec struct {
 	// What the verifier is to repeat with its verdict, so that one given
 	// on an earlier request is not taken for this one.
 	ID string `json:"id,omitempty"`
+	// Asked for while as many verifiers as the machine takes were at
+	// work: the watcher starts it, with what was asked, when one is done.
+	Queued bool   `json:"queued,omitempty"`
+	Asked  string `json:"asked,omitempty"`
 }
 
 // printFiles bounds how much of a workspace one print reads. Past it there
@@ -391,4 +396,100 @@ func newCheck() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// A verifier builds and tests what it checks. A manager asks for one per
+// staged item, and a dozen at once leave the machine no room for anything
+// else, the list included. So only a few work at a time, and the rest
+// wait their turn.
+
+// verifyAtOnce is how many verifiers work at a time when the config does
+// not say.
+const verifyAtOnce = 3
+
+// verifyLimit is how many verifiers may work at a time: 0 for no limit.
+func verifyLimit(cfg config) int {
+	switch n := cfg.Verify.AtOnce; {
+	case n < 0:
+		return 0
+	case n == 0:
+		return verifyAtOnce
+	default:
+		return n
+	}
+}
+
+// verifiersAtWork are the verifiers, other than except, that have a
+// session running and have not said their verdict on what they were last
+// asked.
+func verifiersAtWork(root string, st state, hs []holder, except string) []string {
+	var out []string
+	for name, rec := range st.Verifies {
+		if name == except || rec.Queued || !slices.ContainsFunc(hs, func(h holder) bool { return h.Workspace == name }) {
+			continue
+		}
+		if d, ok := loadDeclared(filepath.Join(root, name)); ok && d.State == "done" && d.At >= rec.At {
+			continue
+		}
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// nextQueued is the task whose verifier has waited longest and what was
+// asked of it, when there is room for one more; "" otherwise.
+func nextQueued(root string, st state, hs []holder, limit int) (task, asked string) {
+	if limit > 0 && len(verifiersAtWork(root, st, hs, "")) >= limit {
+		return "", ""
+	}
+	var at int64
+	for name, rec := range st.Verifies {
+		if rec.Queued && exists(root, rec.Task) && name == verifierOf(rec.Task) && (task == "" || rec.At < at || (rec.At == at && rec.Task < task)) {
+			task, asked, at = rec.Task, rec.Asked, rec.At
+		}
+	}
+	return task, asked
+}
+
+// startQueued starts the verifier that has waited longest, when there is
+// room: as the user's own ws verify, which checks everything again.
+func startQueued(root, statePath string) {
+	st, err := loadState(statePath)
+	if err != nil || len(st.Verifies) == 0 {
+		return
+	}
+	queued := false
+	for _, rec := range st.Verifies {
+		queued = queued || rec.Queued
+	}
+	if !queued {
+		return
+	}
+	task, asked := nextQueued(root, st, holders(root), verifyLimit(loadConfig()))
+	if task == "" {
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	args := []string{"verify", task}
+	if asked != "" {
+		args = append(args, asked)
+	}
+	out, err := exec.Command(self, args...).CombinedOutput()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "verify: %s, which waited its turn, did not start: %s: %s\n", task, err, short(strings.Join(strings.Fields(string(out)), " "), 300))
+		// Not tried again by itself: whoever asked hears nothing more of
+		// it, and the log says why.
+		if st, err := loadState(statePath); err == nil {
+			if rec := st.Verifies[verifierOf(task)]; rec.Queued && rec.Task == task {
+				delete(st.Verifies, verifierOf(task))
+				_ = st.save(statePath)
+			}
+		}
+		return
+	}
+	fmt.Fprintf(os.Stderr, "verify: started %s, which waited its turn\n", verifierOf(task))
 }

@@ -36,7 +36,10 @@ type config struct {
 		ExtraRoBinds []string `json:"extraRoBinds"`
 		bus          string   // the filtered system bus to show it (control.go devBus)
 	} `json:"dev"`
-	Stall    stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
+	Stall  stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
+	Verify struct {
+		AtOnce int `json:"atOnce"` // verifiers at work at a time; 0 for the usual few, below 0 for no limit (verify.go)
+	} `json:"verify"`
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
 	} `json:"progress"`
