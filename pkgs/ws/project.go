@@ -206,6 +206,8 @@ type projectView struct {
 	// others wait on (deps.go).
 	Landing landing `json:"landing,omitzero"`
 	Backlog int     `json:"backlog,omitempty"` // found and not yet given out
+	// What it is in the company's tracker, as the user linked it (link.go).
+	Links []tie `json:"links,omitempty"`
 
 	Level        string `json:"level,omitempty"`                 // of the project's row
 	PullsWaiting int    `json:"pull_requests_waiting,omitempty"` // of its pull requests, how many need the user
@@ -516,7 +518,7 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 			}
 		}
 		st, _ := loadState(w.statePath)
-		views = projectViews(ps, known(w.root, c), rs, st.Parked, s.now)
+		views = withLinks(projectViews(ps, known(w.root, c), rs, st.Parked, s.now), st.Links)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
@@ -623,6 +625,12 @@ func printProject(out io.Writer, v projectView, s screen) {
 			pulls = append(pulls, pr(m))
 		}
 		block(" ", "", "Not in a wave", pulls)
+	}
+	if len(v.Links) > 0 {
+		fmt.Fprintln(out)
+		for _, line := range linkLines(v.Links) {
+			fmt.Fprintln(out, s.paint(dim, line))
+		}
 	}
 	if v.Backlog > 0 {
 		fmt.Fprintln(out)

@@ -1095,6 +1095,9 @@ func (s screen) projectTasks(rs []row, footer []string) (lines []string, rowOf [
 		if v.Name != s.project {
 			continue
 		}
+		for _, line := range linkLines(v.Links) {
+			put(-1, s.paint(dim, line))
+		}
 		if v.Backlog > 0 {
 			put(-1, s.paint(dim, fmt.Sprintf("Backlog: %s found and not given out yet", plural(v.Backlog, "thing"))))
 		}

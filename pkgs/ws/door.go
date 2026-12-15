@@ -39,7 +39,7 @@ func doorPath(home string) string {
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
-	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake",
+	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
@@ -64,6 +64,15 @@ func doorAllows(args []string) (bool, string) {
 	// before the command could hide which command it is.
 	if first == "intake" && len(args) > 1 && !slices.Contains([]string{"add", "done"}, args[1]) && !(args[1] == "--json" && len(args) == 2) {
 		return false, "ws intake " + args[1] + " is not available to the control session (ws intake, ws intake --json, ws intake add '...' --from ..., ws intake done <n>)"
+	}
+	// A link is made only to what ws itself brought in: an item of the
+	// intake list, by its number. A link typed in full is the user's own.
+	if first == "link" {
+		for i, a := range args[1:] {
+			if _, err := intakeNumber(a); strings.HasPrefix(a, "-") && a != "--json" || i > 0 && err != nil {
+				return false, "the control session links a workspace only to an item of the intake list, by its number: ws link <workspace> #<n>. A link given in full is the user's to make"
+			}
+		}
 	}
 	// Logging in to another account is the user's, at a terminal.
 	if first == "account" && len(args) > 1 && !slices.Contains([]string{"--json", "use", "save"}, args[1]) {

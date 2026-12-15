@@ -18,6 +18,8 @@
       "Bash(ws --json *)",
       "Bash(ws intake)",
       "Bash(ws intake --json)",
+      "Bash(ws link)",
+      "Bash(ws link --json)",
       "Bash(ws found)",
       "Bash(ws found --json)",
       "Bash(ws log *)",
@@ -38,6 +40,7 @@
     ],
     "ask": [
       "Bash(ws send *)",
+      "Bash(ws link *)",
       "Bash(ws start *)",
       "Bash(ws prep *)",
       "Bash(ws review *)",

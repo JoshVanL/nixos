@@ -475,7 +475,7 @@ func watch(w world, home string) {
 		} else {
 			wt.toldStopped = false
 		}
-		views := projectViews(ps, known(w.root, gh), rs, st.Parked, now)
+		views := withLinks(projectViews(ps, known(w.root, gh), rs, st.Parked, now), st.Links)
 		writeSnapshot(snapshot{At: now, Rows: rs, Views: views, Warn: warn})
 
 		// What happened since the last look, for the scoreboard

@@ -581,8 +581,26 @@ the intake: enter hands an item to control, d marks it done.`,
 				}
 				fmt.Printf("%s handed to the control Claude\n", intakeName(n))
 				return nil
+			case "match":
+				if len(args) != 1 {
+					return fmt.Errorf("ws intake match takes nothing more: it hands over every item that came from the tracker")
+				}
+				l, err := loadIntake(statePath)
+				if err != nil {
+					return err
+				}
+				items := matchable(l)
+				if len(items) == 0 {
+					fmt.Println("nothing on the intake list came from the tracker")
+					return nil
+				}
+				if err := send(root, sessionsDir, home, controlName, matchAsk(items)); err != nil {
+					return fmt.Errorf("the control Claude did not take it (ws control starts it): %w", err)
+				}
+				fmt.Printf("%s handed to the control Claude to match to the work you have: its answer is in ws control\n", plural(len(items), "item"))
+				return nil
 			}
-			return fmt.Errorf("ws intake %s: not a thing it does (add, done, give)", args[0])
+			return fmt.Errorf("ws intake %s: not a thing it does (add, done, give, match)", args[0])
 		},
 	}
 	intakeCmd.Flags().String("from", "", "where it came from: slack, email, a name")
@@ -621,6 +639,145 @@ with when each was last asked and what it said if it is failing.`,
 		},
 	}
 	sourceCmd.Flags().Bool("json", false, "print them as JSON")
+
+	linkCmd := &cobra.Command{
+		Use:   "link [workspace] [link or intake number]...",
+		Short: "Say that a project or a task is an issue or a project in the company's tracker",
+		Long: `A project or a task here is often the same work as an issue or a project in
+Linear. ws link says so:
+
+  ws link <workspace> https://linear.app/.../issue/ENG-12/...
+  ws link <workspace> '#5'      the item 5 of the intake list (ws intake)
+
+The link is shown with the workspace (ws project <name>, the phone, --json).
+An intake item that is linked is taken off the list: it is not new work. Only
+you make a link, because a link is also where an update on the work is to be
+sent later. ws unlink takes one away.
+
+With no link, it lists the links: of one workspace, or of all.`,
+		ValidArgsFunction: holderNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			if len(args) < 2 {
+				if j, _ := c.Flags().GetBool("json"); j {
+					out := map[string][]tie{}
+					for ws, ls := range st.Links {
+						if len(args) == 0 || ws == strings.TrimRight(args[0], "/") {
+							out[ws] = ls
+						}
+					}
+					return json.NewEncoder(os.Stdout).Encode(out)
+				}
+				n := 0
+				for _, ws := range slices.Sorted(maps.Keys(st.Links)) {
+					if len(args) == 1 && ws != strings.TrimRight(args[0], "/") {
+						continue
+					}
+					for _, line := range linkLines(st.Links[ws]) {
+						fmt.Printf("%-32s %s\n", ws, line)
+						n++
+					}
+				}
+				if n == 0 {
+					fmt.Println("no links. ws link <workspace> <a Linear link, or an intake item as '#5'>")
+				}
+				return nil
+			}
+			ws := strings.TrimRight(args[0], "/")
+			if !plainWorkspace(ws) || !exists(root, ws) {
+				return fmt.Errorf("%s is not a workspace", args[0])
+			}
+			in, err := loadIntake(statePath)
+			if err != nil {
+				return err
+			}
+			var links []tie
+			var done []int
+			for _, what := range args[1:] {
+				var l tie
+				if n, err := intakeNumber(what); err == nil {
+					i := slices.IndexFunc(in.Items, func(it intakeItem) bool { return it.N == n })
+					if i < 0 {
+						return fmt.Errorf("%s is not on the intake list", intakeName(n))
+					}
+					var ok bool
+					if l, ok = parseRef(in.Items[i].URL); !ok {
+						return fmt.Errorf("%s did not come from the tracker: it has no link to an issue or a project there", intakeName(n))
+					}
+				} else {
+					var ok bool
+					if l, ok = parseRef(what); !ok {
+						return fmt.Errorf("%q is neither an intake item (as #5) nor a link to an issue or a project on Linear", what)
+					}
+				}
+				// What the intake list holds of it gives the title, and
+				// leaves the list: it is not new work.
+				for _, it := range in.Items {
+					if o, ok := parseRef(it.URL); ok && o.same(l) {
+						l.Title = linkTitleOf(l, it.Text)
+						done = append(done, it.N)
+					}
+				}
+				links = append(links, l)
+			}
+			for _, l := range links {
+				added, err := addLink(&st, ws, l, time.Now())
+				if err != nil {
+					return err
+				}
+				also := slices.DeleteFunc(linkedTo(st, l), func(o string) bool { return o == ws })
+				switch {
+				case !added:
+					fmt.Printf("%s is linked to %s already\n", ws, l.label())
+				case len(also) > 0:
+					fmt.Printf("%s linked to %s (so is %s)\n", ws, l.label(), strings.Join(also, ", "))
+				default:
+					fmt.Printf("%s linked to %s\n", ws, l.label())
+				}
+			}
+			if err := st.save(statePath); err != nil {
+				return err
+			}
+			if len(done) == 0 {
+				return nil
+			}
+			return intakeLocked(statePath, func(l *intakeList) (bool, error) {
+				gone := l.done(time.Now(), done...)
+				if len(gone) > 0 {
+					fmt.Printf("off the intake list: %s\n", plural(len(gone), "item"))
+				}
+				return len(gone) > 0, nil
+			})
+		},
+	}
+	linkCmd.Flags().Bool("json", false, "print the links as JSON")
+	unlinkCmd := &cobra.Command{
+		Use:               "unlink <workspace> [link or name]",
+		Short:             "Take a workspace's link to the company's tracker away: one, or all of them",
+		Args:              cobra.RangeArgs(1, 2),
+		ValidArgsFunction: holderNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			ws, what := strings.TrimRight(args[0], "/"), ""
+			if len(args) > 1 {
+				what = args[1]
+			}
+			gone := dropLinks(&st, ws, what)
+			if len(gone) == 0 {
+				return fmt.Errorf("%s has no such link (ws link %s lists them)", ws, ws)
+			}
+			for _, l := range gone {
+				fmt.Printf("%s no longer linked to %s\n", ws, l.label())
+			}
+			return st.save(statePath)
+		},
+	}
 
 	verifyCmd := &cobra.Command{
 		Use:   "verify <task> [what it was asked to do]",
@@ -1873,6 +2030,8 @@ without your key press.`,
 		foundCmd,
 		intakeCmd,
 		sourceCmd,
+		linkCmd,
+		unlinkCmd,
 		askCmd,
 		devCmd,
 		withFlags(func(c *cobra.Command) {
@@ -2711,6 +2870,7 @@ type state struct {
 	Managers    map[string]bool       `json:"managers,omitempty"`    // projects whose session is a manager, with a door (manager.go)
 	Verifies    map[string]verifyRec  `json:"verifies,omitempty"`    // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
 	VerifyQueue map[string]verifyWait `json:"verifyQueue,omitempty"` // by task: verifiers asked for that wait their turn (verify.go)
+	Links       map[string][]tie      `json:"links,omitempty"`       // by workspace: what it is in the company's tracker, as the user linked it (link.go)
 	View        string                `json:"view,omitempty"`        // the list last shown: see screen.view
 }
 
@@ -3384,7 +3544,7 @@ func (w world) views(rs []row, c ghCache, now time.Time) []projectView {
 		return s.Views
 	}
 	st, _ := loadState(w.statePath)
-	return projectViews(loadProjects(w.root), known(w.root, c), rs, st.Parked, now)
+	return withLinks(projectViews(loadProjects(w.root), known(w.root, c), rs, st.Parked, now), st.Links)
 }
 
 // collectFast is collect without background jobs and moves, for completion
