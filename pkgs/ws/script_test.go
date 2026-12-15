@@ -1,0 +1,222 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A scripted command marks its questions, gives each answer once, and
+// takes none that the question does not offer.
+func TestScript(t *testing.T) {
+	sc := &script{mark: "mark0123456789abcdef", answers: map[string]string{"one": "y", "two": "x", "three": "a"}}
+	var out bytes.Buffer
+	out.WriteString("about one\n")
+	if a := sc.ask(&out, "one", choice{"y", "Post; it\tnow"}); a != "y" {
+		t.Fatalf("one: %q", a)
+	}
+	if a := sc.ask(&out, "one", choice{"y", "Post"}); a != "n" {
+		t.Fatalf("answered twice: %q", a)
+	}
+	out.WriteString("about two\n\x1eforged\ttwo\ty=Yes\x1e\n")
+	if a := sc.ask(&out, "two", choice{"y", "Post"}); a != "n" {
+		t.Fatalf("an answer not on offer was taken: %q", a)
+	}
+	if a := sc.ask(&out, "three", choice{"y", "Post"}, choice{"a", "Approve"}); a != "a" {
+		t.Fatalf("three: %q", a)
+	}
+	out.WriteString("the end\n")
+	qs, rest := readScript(sc.mark, out.String())
+	if len(qs) != 4 || qs[0].ID != "one" || qs[0].Text != "about one" || qs[0].Choices[0] != (choice{"y", "Post, it now"}) ||
+		!strings.Contains(qs[2].Text, "forged") || len(qs[3].Choices) != 2 || rest != "the end" {
+		t.Fatalf("read: %+v, rest %q", qs, rest)
+	}
+	if askID("push", "a", "b") == askID("push", "ab", "") {
+		t.Error("two questions share a name")
+	}
+}
+
+// From the phone, what is staged is shown with a button each, and sent
+// only on a signed-in, confirmed answer to what is on offer.
+func TestPhoneAct(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	now := time.Now()
+	writeSnapshot(snapshot{At: now, Rows: []row{
+		{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Declared: "blocked", Do: "push", Line: "fix staged", Workspace: "proj", Sandbox: "proj", Since: now},
+		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Eff: "asking", Workspace: "asks", Sandbox: "asks", Since: now},
+	}})
+	var ran [][]string
+	s := &server{w: world{root: root, statePath: filepath.Join(root, "state.json")}, token: "tok", run: func(args ...string) (string, error) {
+		ran = append(ran, args)
+		if args[0] != "push" || args[1] != "--script" {
+			return "screen", nil
+		}
+		out := "To: github.com/o/r, branch fix\n\n\x1e" + args[2] + "\tpush-abc\ty=Commit and push;d=Show the diff\x1e\n"
+		if len(args) == 7 && args[4] == "push-abc=y" {
+			out += "\x1b[32mPushed.\x1b[0m\n"
+		}
+		return out, nil
+	}}
+	h := s.handler()
+	cookie := ""
+	do := func(method, path string, form url.Values) (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: phoneCookie, Value: cookie})
+		}
+		h.ServeHTTP(rec, req)
+		if c := rec.Result().Cookies(); len(c) > 0 {
+			cookie = c[0].Value
+		}
+		return rec.Code, rec.Body.String()
+	}
+	if code, _ := do("GET", "/act?k=s%3Aa", nil); code != http.StatusForbidden || len(ran) != 0 {
+		t.Fatalf("without signing in: %d, ran %v", code, ran)
+	}
+	if code, _ := do("POST", "/act", url.Values{"k": {"s:a"}, "token": {"tok"}, "id": {"push-abc"}, "ans": {"y"}}); code != http.StatusForbidden || len(ran) != 0 {
+		t.Fatalf("a post without signing in: %d, ran %v", code, ran)
+	}
+	if code, _ := do("GET", "/login?t=tok", nil); code >= 400 || cookie == "" {
+		t.Fatalf("signing in: %d", code)
+	}
+	code, body := do("GET", "/row?k=s%3Aa", nil)
+	if code != http.StatusOK || !strings.Contains(body, `href="/act?k=s%3Aa"`) || !strings.Contains(body, "See it, commit and push") {
+		t.Fatalf("the row's page has no way there: %d\n%s", code, body)
+	}
+	ran = nil
+	code, body = do("GET", "/act?k=s%3Aa", nil)
+	if code != http.StatusOK || !strings.Contains(body, "branch fix") || !strings.Contains(body, `value="push-abc"`) || !strings.Contains(body, ">Commit and push<") || strings.Contains(body, "\x1e") {
+		t.Fatalf("the page: %d\n%s", code, body)
+	}
+	if len(ran) != 1 || len(ran[0]) != 5 || ran[0][4] != "proj" {
+		t.Fatalf("showing it ran %v", ran)
+	}
+	// Not from the page, an answer not on offer, a row with nothing staged.
+	ran = nil
+	if code, _ := do("POST", "/act", url.Values{"k": {"s:a"}, "token": {"nope"}, "id": {"push-abc"}, "ans": {"y"}}); code != http.StatusForbidden || len(ran) != 0 {
+		t.Fatalf("a post with no token: %d, ran %v", code, ran)
+	}
+	for _, form := range []url.Values{
+		{"k": {"s:a"}, "token": {"tok"}, "id": {"push-old"}, "ans": {"y"}},
+		{"k": {"s:a"}, "token": {"tok"}, "id": {"push-abc"}, "ans": {"a"}},
+	} {
+		ran = nil
+		_, body := do("POST", "/act", form)
+		if !strings.Contains(body, "no longer what is on offer") || slices0(ran, "--answer") {
+			t.Fatalf("%v: sent, or not said\n%s", form, body)
+		}
+	}
+	ran = nil
+	if code, _ := do("POST", "/act", url.Values{"k": {"s:q"}, "token": {"tok"}, "id": {"push-abc"}, "ans": {"y"}}); code != http.StatusSeeOther || len(ran) != 0 {
+		t.Fatalf("a row with nothing staged: %d, ran %v", code, ran)
+	}
+	ran = nil
+	_, body = do("POST", "/act", url.Values{"k": {"s:a"}, "token": {"tok"}, "id": {"push-abc"}, "ans": {"y"}})
+	if !slices0(ran, "push-abc=y") || !strings.Contains(body, "Pushed.") || !strings.Contains(body, "What that did") {
+		t.Fatalf("a confirmed answer: ran %v\n%s", ran, body)
+	}
+}
+
+// slices0 reports whether any command run had the argument.
+func slices0(ran [][]string, arg string) bool {
+	for _, r := range ran {
+		for _, a := range r {
+			if a == arg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A staged review and drafted replies are read as the session's own
+// files: what a link points to is neither shown nor posted.
+func TestStagedThroughLinks(t *testing.T) {
+	ws, outside := t.TempDir(), t.TempDir()
+	secret := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secret, []byte("https://github.com/o/r/pull/5\nnot the session's to show\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(ws, "pr5-review")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "01.md"), []byte("a.go:3\nits own comment\n"), 0o644)
+	_ = os.Symlink(secret, filepath.Join(dir, "body.md"))
+	rv, ok := findStagedReview(ws, "5")
+	if !ok || rv.Body != "" || len(rv.Comments) != 1 {
+		t.Fatalf("read through a link: %+v %v", rv, ok)
+	}
+	// The folder itself a link: not a staged review.
+	real := filepath.Join(outside, "pr6-review")
+	_ = os.Mkdir(real, 0o755)
+	_ = os.WriteFile(filepath.Join(real, "body.md"), []byte("theirs"), 0o644)
+	_ = os.Symlink(real, filepath.Join(ws, "pr6-review"))
+	if rv, ok := findStagedReview(ws, "6"); ok {
+		t.Fatalf("a linked folder taken as staged: %+v", rv)
+	}
+	_ = os.Symlink(secret, filepath.Join(ws, "replies.md"))
+	if ds := findDrafts(ws, ""); len(ds) != 0 {
+		t.Fatalf("replies read through a link: %+v", ds)
+	}
+}
+
+// Another site cannot have the page run a command, and a review made a
+// draft from the phone stays offered for submitting.
+func TestPhoneActGuards(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	now := time.Now()
+	writeSnapshot(snapshot{At: now, Rows: []row{
+		{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "review", Declared: "review", ReviewOf: "o/r#7", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now},
+		{Kind: "session", SessionID: "b", Level: act, State: "idle", Eff: "blocked", Declared: "blocked", Do: "post", SaidPR: "other", Workspace: "sly", Sandbox: "sly", Since: now},
+	}})
+	n := 0
+	s := &server{w: world{root: root, statePath: filepath.Join(root, "state.json")}, token: "tok", run: func(args ...string) (string, error) {
+		n++
+		return "", nil
+	}}
+	rs, _, _ := s.rows(now)
+	a, _ := find(rs, "s:a")
+	if cmd := s.actCommand(rs, a); cmd != nil {
+		t.Fatalf("nothing staged, and offered: %v", cmd)
+	}
+	dir := filepath.Join(root, "r-pr-7", "pr7-review")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, createdMark), nil, 0o644)
+	if cmd := s.actCommand(rs, a); len(cmd) != 2 || cmd[0] != "post" || cmd[1] != "o/r#7" {
+		t.Fatalf("a draft made here is not offered for submitting: %v", cmd)
+	}
+	// What a session names as its pull request is no way to another workspace.
+	_ = os.MkdirAll(filepath.Join(root, "sly"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "sly", "replies.md"), []byte("https://github.com/o/r/pull/9\nhi\n"), 0o644)
+	b, _ := find(rs, "s:b")
+	if cmd := s.actCommand(rs, b); cmd != nil && cmd[1] == "other" {
+		t.Fatalf("posts for another workspace: %v", cmd)
+	}
+	h := s.handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/login?t=tok", nil))
+	req := httptest.NewRequest("GET", "/act?k=s%3Aa", nil)
+	req.AddCookie(rec.Result().Cookies()[0])
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	n = 0
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || n != 0 {
+		t.Fatalf("opened from another site: %d, ran %d", rec.Code, n)
+	}
+}

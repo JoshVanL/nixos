@@ -118,7 +118,7 @@ func findDrafts(dir, pr string) []draft {
 		if !strings.HasSuffix(path, ".md") || isBrief(path) || strings.HasPrefix(filepath.Base(path), "linear-") {
 			return nil
 		}
-		b, err := os.ReadFile(path)
+		b, err := readOwn(path, draftMax)
 		if err != nil {
 			return nil
 		}
@@ -348,18 +348,18 @@ func quote(s string, n int) string {
 
 // post walks the user through what was drafted for a pull request and posts
 // what they confirm.
-func post(w world, name string) error {
+func post(w world, name string, sc *script) error {
 	// A workspace, and no pull request: what it drafted for Linear.
 	if _, isPR := prKey(name); !isPR {
 		if ws := strings.TrimRight(name, "/"); plainWorkspace(ws) && dirID(filepath.Join(w.root, ws)) != "" {
-			return postLinear(w, ws)
+			return postLinear(w, ws, sc)
 		}
 	}
 	pr, ok := prKey(name)
 	if !ok {
 		return fmt.Errorf("%q is not a pull request (owner/repo#number, or its URL)", name)
 	}
-	if !term(os.Stdin) || !term(os.Stdout) {
+	if sc == nil && (!term(os.Stdin) || !term(os.Stdout)) {
 		return fmt.Errorf("ws post asks you to confirm each thing it posts, so it runs only on a terminal")
 	}
 	if err := loggedIn(); err != nil {
@@ -379,6 +379,13 @@ func post(w world, name string) error {
 		fmt.Print(prompt)
 		s, _ := in.ReadString('\n')
 		return strings.ToLower(strings.TrimSpace(s))
+	}
+	// From the phone the questions are answered by the script.
+	q := func(prompt, id string, choices ...choice) string {
+		if sc != nil {
+			return sc.ask(os.Stdout, id, choices...)
+		}
+		return ask(prompt)
 	}
 	posted := 0
 
@@ -417,6 +424,14 @@ func post(w world, name string) error {
 			return
 		}
 		home, _ := os.UserHomeDir()
+		// From the phone each thing is posted by a run of its own: the
+		// session is told once, when nothing is left.
+		if sc != nil {
+			left, _ := pendingDrafts(wsDir, pr)
+			if _, staged := findStagedReview(wsDir, num); len(left) > 0 || staged {
+				return
+			}
+		}
 		text := fmt.Sprintf("[ws] The user posted %d of what you drafted for %s. Nothing of that is left to post. Say where this stands now with ws status.", posted, pr)
 		_ = send(w.root, w.sessionsDir, home, wsName, text)
 	}()
@@ -470,7 +485,9 @@ func post(w world, name string) error {
 				there = append(there, d)
 			}
 		}
-		_ = markPosted(wsDir, there...)
+		if sc == nil || !sc.dry {
+			_ = markPosted(wsDir, there...)
+		}
 	}
 	for i, d := range ds {
 		fmt.Printf("\n%s[%d/%d] %s%s", bold, i+1, len(ds), pr, reset)
@@ -484,7 +501,7 @@ func post(w world, name string) error {
 		}
 	answer:
 		for {
-			switch ask("Post this publicly now as @" + me.Login + "? [y]es  [n]o  [e]dit  [o]pen session  [q]uit: ") {
+			switch q("Post this publicly now as @"+me.Login+"? [y]es  [n]o  [e]dit  [o]pen session  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login}) {
 			case "o", "open":
 				return talk()
 			case "y", "yes":
@@ -528,7 +545,7 @@ func post(w world, name string) error {
 	if err := ghJSON(&reviews, "repos/"+repo+"/pulls/"+num+"/reviews?per_page=100"); err != nil {
 		return err
 	}
-	pending, declined := false, false
+	pending, declined, second := false, false, false
 	for _, r := range reviews {
 		pending = pending || (r.State == "PENDING" && strings.EqualFold(r.User.Login, me.Login))
 	}
@@ -543,7 +560,14 @@ func post(w world, name string) error {
 		if r, ok := reviewedAt(reviews, me.Login, head.Head.SHA); ok {
 			fmt.Printf("\n%sYou have already reviewed %s at its newest commit: %s, %s ago.%s\nA review is staged in %s all the same (%s). Its author has pushed nothing since yours.\n",
 				yellow, pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)), reset, filepath.Base(staged.Dir), reviewSize(staged))
-			a := ask("Create a second review anyway? [y]es  [N]o  [o]pen session: ")
+			// From the phone it is one question, the next: asked there as
+			// a second review.
+			a := "y"
+			if sc != nil {
+				second = true
+			} else {
+				a = ask("Create a second review anyway? [y]es  [N]o  [o]pen session: ")
+			}
 			if a == "o" || a == "open" {
 				return talk()
 			}
@@ -572,7 +596,8 @@ func post(w world, name string) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		a := ask("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o  [o]pen session: ")
+		a := q("\nCreate this on GitHub as a draft only you can see, and open it in the browser? [y]es  [n]o  [o]pen session: ",
+			askID("staged", pr, staged.Body, fmt.Sprintf("%+v %v %s", staged.Comments, second, head.Head.SHA)), choice{"y", stagedLabel[second]})
 		if a == "o" || a == "open" {
 			return talk()
 		}
@@ -585,7 +610,9 @@ func post(w world, name string) error {
 				if len(staged.Comments) == 0 {
 					fmt.Println("It holds the summary only, so no comments show on the page: the summary is in the \"Finish your review\" box.")
 				}
-				_ = exec.Command("xdg-open", url).Start()
+				if sc == nil {
+					_ = exec.Command("xdg-open", url).Start()
+				}
 				// The rest is in the browser: its rows leave the list now,
 				// and come back if the draft is still not submitted.
 				setAside(w.statePath, pr, wsName)
@@ -611,7 +638,8 @@ func post(w world, name string) error {
 			}
 			fmt.Printf("\n  %s%s%s\n%s\n", bold, where, reset, indent(c.Body))
 		}
-		a := ask("\nSubmit it as @" + me.Login + "? [c]omment  [a]pprove  [r]equest changes  [n]o  [o]pen session: ")
+		a := q("\nSubmit it as @"+me.Login+"? [c]omment  [a]pprove  [r]equest changes  [n]o  [o]pen session: ", fmt.Sprintf("pending-%d", r.ID),
+			choice{"c", "Submit as a comment"}, choice{"a", "Approve"}, choice{"r", "Request changes"})
 		if a == "o" || a == "open" {
 			return talk()
 		}
@@ -630,7 +658,9 @@ func post(w world, name string) error {
 
 	if len(ds) == 0 && !pending && !hasStaged && already > 0 {
 		fmt.Printf("Nothing left to post for %s: everything drafted for it is already posted.\n", pr)
-		setAside(w.statePath, pr, wsName)
+		if sc == nil || !sc.dry {
+			setAside(w.statePath, pr, wsName)
+		}
 		return nil
 	}
 	if len(ds) == 0 && !pending && !hasStaged {
@@ -665,7 +695,9 @@ func post(w world, name string) error {
 	// With nothing left to post, its rows leave the list now, not when the
 	// session and GitHub have caught up.
 	if left, _ := pendingDrafts(wsDir, pr); wsDir != "" && len(left) == 0 && !hasStaged && !pending {
-		setAside(w.statePath, pr, wsName)
+		if sc == nil || !sc.dry {
+			setAside(w.statePath, pr, wsName)
+		}
 	}
 	return nil
 }
@@ -791,3 +823,7 @@ func overtaken(dir string) bool {
 	left, _ := pendingDrafts(dir, "")
 	return len(left) > 0 && len(stillWanted(left, resolvedThreads(filepath.Dir(dir)))) == 0
 }
+
+// stagedLabel is what the phone's button for a staged review says: a
+// second one, of a commit the user has reviewed already, is named so.
+var stagedLabel = map[bool]string{false: "Create it as a draft only you see", true: "Create a second review anyway, as a draft only you see"}

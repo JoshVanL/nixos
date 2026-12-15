@@ -586,7 +586,7 @@ func (w pushWork) showDiff(out io.Writer, withNew bool) {
 // pushWorkspace walks the user through a workspace's pushes: shows each,
 // asks, and commits and pushes on yes. It returns what was pushed, for
 // telling the session, and an error when one could not be.
-func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writer) (pushed []string, err error) {
+func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writer, sc *script) (pushed []string, err error) {
 	read := bufio.NewReader(in)
 	ask := func(prompt string) string {
 		fmt.Fprint(out, prompt)
@@ -659,8 +659,32 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 				return true
 			}
 			options = append(options, "[d]iff", "[n]o", "[q]uit")
+			// From the phone: named by what would be committed and sent, so
+			// that a yes to one state of the clone is no yes to another.
+			// What a yes with the new files would commit is fixed now: each
+			// answer is a run of its own, and must be about what was shown.
+			if sc != nil && withNew {
+				if err := w.stageNew(); err != nil {
+					withNew = false
+				}
+			}
+			id := askID("push", spec.Clone, spec.Remote, spec.Branch, w.URL, w.was, w.base, w.tree, w.treeNew, strconv.Itoa(w.AheadAll), string(w.Text))
+			var choices []choice
+			if plainYes {
+				choices = append(choices, choice{"y", "Commit and push"})
+			}
+			if withNew {
+				choices = append(choices, choice{"a", "Commit and push, with the new files"})
+			}
+			choices = append(choices, choice{"d", "Show the diff"})
 			for {
-				switch a := ask(fmt.Sprintf("Commit and push %s? %s: ", plain(spec.Clone), strings.Join(options, "  "))); {
+				a := ""
+				if sc != nil {
+					a = sc.ask(out, id, choices...)
+				} else {
+					a = ask(fmt.Sprintf("Commit and push %s? %s: ", plain(spec.Clone), strings.Join(options, "  ")))
+				}
+				switch {
 				case (a == "y" || a == "yes") && plainYes, a == "a" && withNew:
 					var sha string
 					err := error(nil)

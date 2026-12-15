@@ -2,6 +2,7 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
@@ -97,6 +98,8 @@ type server struct {
 	// round"), and how the last hand-over of each went: by pull request,
 	// a handover.
 	reviewing sync.Map
+	// Held while a page posts or pushes, or shows what it would.
+	acting sync.Mutex
 }
 
 // handover is a "Review round" started from the page.
@@ -187,6 +190,8 @@ type phoneRow struct {
 	TaskNote string
 	Tasks    []phoneLine
 	AtDesk   bool
+	// Where what it staged is shown and confirmed, and what the way there says.
+	ActHref, ActLabel string
 }
 
 // pills is a row's tag as coloured pills.
@@ -219,6 +224,7 @@ type phoneData struct {
 	Row                *phoneRow
 	Project            *phoneProject
 	Intake             *phoneIntake // the intake list, in place of rows
+	Act                *phoneAct    // what there is to post or push for a row, each with its buttons
 }
 
 func (s *server) data(title, view string) phoneData {
@@ -500,6 +506,10 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	if needsUser(r.Level) && r.Kind != "reminder" {
 		step := stepOf(r, kidsOf(rs, r), s.w.root)
 		p.Step, p.StepNote, p.AtDesk = step, phoneStep(step, target(r)), deskOnly(step)
+		if s.actCommand(rs, r) != nil {
+			p.ActHref = "/act?k=" + url.QueryEscape(rowKey(r))
+			p.ActLabel = map[string]string{"post": "See it and post", "push": "See it, commit and push"}[step]
+		}
 	}
 	if r.Sandbox != "" {
 		// With what scrolled off above it: the box scrolls.
@@ -689,6 +699,7 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.list)
 	mux.HandleFunc("/row", s.rowPage)
+	mux.HandleFunc("/act", s.act)
 	// Added to a phone's home screen, the pages open as an app of their
 	// own, which on iOS does not share the browser's cookies. So the app
 	// starts at the login link and signs itself in each time. The manifest
@@ -801,6 +812,20 @@ func serve(w world, home, addr string) error {
 				return string(out), nil
 			}
 		}
+		// What is posted or pushed from a page: nobody is at a terminal to
+		// answer git or ssh, and a page must not wait on them for long.
+		if slices.Contains(args, "--script") {
+			ctx, cancel := context.WithTimeout(context.Background(), scriptedFor)
+			defer cancel()
+			c := exec.CommandContext(ctx, self, args...)
+			c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15", "SSH_ASKPASS_REQUIRE=never")
+			c.WaitDelay = 5 * time.Second
+			out, err := c.CombinedOutput()
+			if ctx.Err() != nil {
+				err = fmt.Errorf("it took longer than %s and was stopped: nothing more was sent. A push that needs a key's touch or a passphrase is one for the desk", scriptedFor)
+			}
+			return string(out), err
+		}
 		out, err := exec.Command(self, args...).CombinedOutput()
 		return string(out), err
 	}}
@@ -911,4 +936,150 @@ func writePacked(rw http.ResponseWriter, req *http.Request, write func(io.Writer
 	z := gzip.NewWriter(rw)
 	write(z)
 	_ = z.Close()
+}
+
+// What is posted and pushed from the phone. The desk's commands ask about
+// each thing at a terminal; here they are run scripted (script.go): once
+// to show what they would ask, and again with the one answer the user
+// gave on the page. Which command and for what comes from the row, never
+// from the request.
+
+type phoneAsk struct {
+	ID      string
+	Text    template.HTML
+	Choices []choice
+}
+
+type phoneAct struct {
+	Key, What string
+	For       string // the pull request or workspace it is about
+	Items     []phoneAsk
+	Rest      template.HTML
+	Result    template.HTML // what the answer just given did
+	Stale     bool
+}
+
+// termHTML is a command's output as the page shows it.
+func termHTML(s string) template.HTML {
+	lines := strings.Split(s, "\n")
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = string(ansiHTML(l))
+	}
+	return template.HTML(strings.Join(out, "\n"))
+}
+
+// actCommand is the command that posts or pushes for a row, nil when its
+// step is neither.
+func (s *server) actCommand(rs []row, r row) []string {
+	kids := kidsOf(rs, r)
+	step := stepOf(r, kids, s.w.root)
+	if step == "post" || step == "push" {
+		// The target is a pull request by its name, or the row's own
+		// workspace: what a session wrote as its pull request is not a
+		// way to another workspace.
+		if cmd := doCommand(step, r, kids); len(cmd) == 2 && cmd[0] == step {
+			if _, isPR := prKey(cmd[1]); isPR && prRE.MatchString(cmd[1]) || cmd[1] == r.Workspace && plainWorkspace(cmd[1]) {
+				return cmd
+			}
+		}
+		return nil
+	}
+	// A review made a draft on GitHub from here a while ago: submitting
+	// it is still to do, though nothing is staged any more.
+	if pr := stepPR("post", r, kids); pr != "" && prRE.MatchString(pr) && r.Workspace != "" && !filepath.IsAbs(r.Workspace) {
+		marks, _ := filepath.Glob(filepath.Join(s.w.root, r.Workspace, "pr*review*", createdMark))
+		for _, m := range marks {
+			if fi, err := os.Lstat(m); err == nil && time.Since(fi.ModTime()) < draftOpen {
+				return []string{"post", pr}
+			}
+		}
+	}
+	return nil
+}
+
+const (
+	scriptedFor = 90 * time.Second // how long a page waits on a command that posts or pushes
+	draftOpen   = 24 * time.Hour   // how long a review made a draft stays offered for submitting
+)
+
+func scriptMarkNew() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *server) act(rw http.ResponseWriter, req *http.Request) {
+	// Opened from the page, not sent here by another site: showing what
+	// is staged runs a command.
+	if site := req.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
+		http.Error(rw, "open it from the ws page", http.StatusForbidden)
+		return
+	}
+	// One at a time: each runs git or asks GitHub.
+	s.acting.Lock()
+	defer s.acting.Unlock()
+	post := req.Method == http.MethodPost
+	if post && !s.known(req.FormValue("token")) {
+		http.Error(rw, "not from the ws page", http.StatusForbidden)
+		return
+	}
+	key := req.FormValue("k")
+	rs, _, _ := s.rows(time.Now())
+	r, ok := find(rs, key)
+	if !ok {
+		http.Redirect(rw, req, "/?note="+url.QueryEscape("That row is no longer on the list."), http.StatusSeeOther)
+		return
+	}
+	cmd := s.actCommand(rs, r)
+	if cmd == nil {
+		http.Redirect(rw, req, "/row?k="+url.QueryEscape(key)+"&note="+url.QueryEscape("Nothing is left to post or push for it."), http.StatusSeeOther)
+		return
+	}
+	d := s.data(r.Name(), "")
+	a := &phoneAct{Key: key, What: cmd[0], For: cmd[1]}
+	d.Act = a
+	plan := func() (qs []asked, rest string, err error) {
+		mark := scriptMarkNew()
+		out, err := s.run(cmd[0], "--script", mark, "--", cmd[1])
+		qs, rest = readScript(mark, out)
+		return qs, rest, err
+	}
+	if post {
+		id, ans := req.FormValue("id"), req.FormValue("ans")
+		// Only what is on offer now: an answer to what was there before
+		// is no answer to what took its place.
+		before, _, _ := plan()
+		at := slices.IndexFunc(before, func(q asked) bool { return q.ID == id })
+		if at < 0 || !slices.ContainsFunc(before[at].Choices, func(c choice) bool { return c.A == ans }) {
+			a.Stale = true
+		} else {
+			mark := scriptMarkNew()
+			out, err := s.run(cmd[0], "--script", mark, "--answer", id+"="+ans, "--", cmd[1])
+			qs, rest := readScript(mark, out)
+			// What it said after that question, up to the next one.
+			said := rest
+			if i := slices.IndexFunc(qs, func(q asked) bool { return q.ID == id }); i >= 0 && i+1 < len(qs) {
+				said = qs[i+1].Text
+				// Without what stands above the next question, which is
+				// shown below with its own buttons.
+				if at+1 < len(before) {
+					said = strings.TrimRight(strings.TrimSuffix(said, before[at+1].Text), "\n")
+				}
+			}
+			if err != nil && strings.TrimSpace(said) == "" {
+				said = "Did not work: " + lastLine(out)
+			}
+			a.Result = termHTML(said)
+		}
+	}
+	qs, rest, err := plan()
+	for _, q := range qs {
+		a.Items = append(a.Items, phoneAsk{ID: q.ID, Text: termHTML(q.Text), Choices: q.Choices})
+	}
+	a.Rest = termHTML(rest)
+	if err != nil && len(qs) == 0 && strings.TrimSpace(rest) == "" {
+		d.Note, d.Bad = "Did not work: "+err.Error(), true
+	}
+	writePacked(rw, req, func(out io.Writer) { _ = phonePage.Execute(out, d) })
 }

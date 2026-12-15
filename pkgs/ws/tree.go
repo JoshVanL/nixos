@@ -389,9 +389,10 @@ func actionRank(a string) int {
 	return len(inboxActions) - 1
 }
 
-// deskOnly reports whether a step needs the terminal: what is posted or
-// pushed is confirmed there, never from the phone.
-func deskOnly(step string) bool { return step == "post" || step == "push" }
+// deskOnly reports whether a step needs the terminal. None does now: what
+// is posted or pushed is shown and confirmed on the phone as well
+// (serve.go, act). Kept for a step that may need the desk again.
+func deskOnly(step string) bool { return false }
 
 func btoi(b bool) int {
 	if b {
@@ -405,9 +406,9 @@ func btoi(b bool) int {
 func phoneStep(step, name string) string {
 	switch step {
 	case "post":
-		return "A review or replies are staged. Posting them takes your y at the desk: ws do " + name
+		return "A review, replies or an update are staged. See each and post it below, or at the desk: ws do " + name
 	case "push":
-		return "Work is ready to commit and push. That takes your y at the desk: ws do " + name
+		return "Work is ready to commit and push. See it and confirm below, or at the desk: ws do " + name
 	case "decide":
 		return "It waits for your answer: write it below."
 	case "fix":
@@ -606,8 +607,10 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 			return btoi(deskOnly(acts[a])) - btoi(deskOnly(acts[b]))
 		})
 	}
+	// In two only when something does wait for the desk.
+	anyDesk := slices.ContainsFunc(top, func(i int) bool { return deskOnly(acts[i]) })
 	for n, i := range top {
-		if s.phone && (n == 0 || deskOnly(acts[i]) != deskOnly(acts[top[n-1]])) {
+		if s.phone && anyDesk && (n == 0 || deskOnly(acts[i]) != deskOnly(acts[top[n-1]])) {
 			if deskOnly(acts[i]) {
 				put(-1, "AT THE DESK")
 			} else {

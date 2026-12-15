@@ -2164,7 +2164,7 @@ func TestPushOddCases(t *testing.T) {
 	push := func(answers string, spec pushSpec) string {
 		t.Helper()
 		var out bytes.Buffer
-		_, _ = pushWorkspace(ws, []pushSpec{spec}, strings.NewReader(answers), &out)
+		_, _ = pushWorkspace(ws, []pushSpec{spec}, strings.NewReader(answers), &out, nil)
 		return out.String()
 	}
 
@@ -2177,6 +2177,26 @@ func TestPushOddCases(t *testing.T) {
 	}
 	// One written on Windows is only that.
 	write(filepath.Join(ws, "msg.txt"), "cli: two\r\n\r\nWhy.\r\n")
+	// From the phone: with no answer nothing is sent, and a yes to what
+	// was shown is no yes to what the clone holds after a change.
+	{
+		var out bytes.Buffer
+		sc := &script{mark: "m0123456789abcdef", answers: map[string]string{}}
+		if got, _ := pushWorkspace(ws, []pushSpec{spec}, strings.NewReader(""), &out, sc); len(got) != 0 || strings.Contains(out.String(), "Pushed.") {
+			t.Fatalf("pushed with no answer:\n%s", out.String())
+		}
+		qs, _ := readScript(sc.mark, out.String())
+		if len(qs) != 1 || !strings.HasPrefix(qs[0].ID, "push-") || !strings.Contains(qs[0].Text, "cli: two") || qs[0].Choices[0].A != "y" {
+			t.Fatalf("the question: %+v\n%s", qs, out.String())
+		}
+		write(filepath.Join(clone, "a.txt"), "one\ntwo\nthree\n")
+		out.Reset()
+		sc = &script{mark: "m0123456789abcdef", answers: map[string]string{qs[0].ID: "y"}}
+		if got, _ := pushWorkspace(ws, []pushSpec{spec}, strings.NewReader(""), &out, sc); len(got) != 0 || strings.Contains(out.String(), "Pushed.") {
+			t.Fatalf("a yes to an earlier state was taken:\n%s", out.String())
+		}
+		write(filepath.Join(clone, "a.txt"), "one\ntwo\n")
+	}
 
 	// A tracked directory replaced by a link, and a new branch on a
 	// remote none of whose commits the clone has: both go.
@@ -2290,7 +2310,7 @@ func TestPushWorkspace(t *testing.T) {
 		t.Helper()
 		pushRan = nil
 		var out bytes.Buffer
-		pushed, _ := pushWorkspace(ws, specs, strings.NewReader(answers), &out)
+		pushed, _ := pushWorkspace(ws, specs, strings.NewReader(answers), &out, nil)
 		return out.String(), pushed
 	}
 
@@ -2412,7 +2432,7 @@ func TestPushWorkspace(t *testing.T) {
 		}
 	}
 	// A failure is an error, for whoever ran it to see.
-	if _, err := pushWorkspace(ws, []pushSpec{{Clone: "cli", Remote: "nowhere", Branch: "b", Message: "fix.commit.txt"}}, strings.NewReader(""), io.Discard); err == nil {
+	if _, err := pushWorkspace(ws, []pushSpec{{Clone: "cli", Remote: "nowhere", Branch: "b", Message: "fix.commit.txt"}}, strings.NewReader(""), io.Discard, nil); err == nil {
 		t.Error("a push that could not be made is not an error")
 	}
 
@@ -3055,19 +3075,19 @@ func TestInboxView(t *testing.T) {
 		}
 	}
 
-	// On the phone: what can be done from it first, then what waits for
-	// the desk (nothing is posted or pushed from a phone), each in order.
+	// On the phone: the same list, since everything can be done from it
+	// (what is posted or pushed is confirmed on its own page there).
 	lines, _ = screen{now: now, view: "inbox", width: 52, phone: true}.layout(rs, nil)
 	got = strings.Join(lines, "\n")
 	at = 0
-	for _, w := range []string{"YOU CAN DO HERE", "merge   to-merge", "decide  asks", "fix     proj", "review  o/r#9", "AT THE DESK", "post    older-post", "post    o/r#5", "post    newer-post", "push    to-push"} {
+	for _, w := range []string{"post    older-post", "merge   to-merge", "decide  asks"} {
 		i := strings.Index(got[at:], w)
 		if i < 0 {
 			t.Fatalf("on the phone, %q missing or out of order in:\n%s", w, got)
 		}
 		at += i + len(w)
 	}
-	for step, want := range map[string]string{"post": "at the desk: ws do x", "push": "at the desk: ws do x", "decide": "write it below", "merge": "Open on GitHub", "fix": "Review round", "look": ""} {
+	for step, want := range map[string]string{"post": "post it below, or at the desk: ws do x", "push": "confirm below, or at the desk: ws do x", "decide": "write it below", "merge": "Open on GitHub", "fix": "Review round", "look": ""} {
 		if got := phoneStep(step, "x"); !strings.Contains(got, want) || (want == "" && got != "") {
 			t.Errorf("the phone on %s: %q", step, got)
 		}

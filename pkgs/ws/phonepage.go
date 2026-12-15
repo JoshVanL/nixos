@@ -49,6 +49,7 @@ h1{font-size:1.25em;margin:.1em 0 .3em;word-break:break-word}
 .kv dt{color:var(--dim)}.kv dd{margin:0;word-break:break-word}
 .msg{white-space:pre-wrap;word-break:break-word;font-size:.97em}
 .msg code{font:.88em ui-monospace,Menlo,monospace;background:var(--line);padding:.05em .3em;border-radius:4px}
+.said{font:11px/1.3 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:70vh}
 .term{font:10px/1.25 ui-monospace,Menlo,monospace;white-space:pre;overflow:auto;max-height:62vh;max-height:min(62vh,calc(100dvh - 14em));-webkit-overflow-scrolling:touch}
 #paused{margin:.4em 0;color:var(--dim);font-size:.9em}
 #paused button{margin-left:.5em}
@@ -294,11 +295,25 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <p class="d">The control Claude is not running. It sees every session and helps you decide what to do next.</p>
 <div class="chips"><form method="post" action="/do"><input type="hidden" name="token" value="{{.Token}}"><input type="hidden" name="k" value="{{.Control}}"><input type="hidden" name="a" value="control"><button class="go">Start the control Claude</button></form></div>
 </main>{{end}}
+{{with .Act}}<main>
+<h1>{{$.Title}}</h1>
+<p class="d">For {{.For}}</p>
+<p class="d">{{if eq .What "push"}}What is ready to commit and push. Nothing is sent until you press its button and confirm.{{else}}What is staged to post. Each is posted only when you press its button and confirm, as you.{{end}}</p>
+{{if .Stale}}<div class="note bad">That is no longer what is on offer: nothing was sent. Look again below.</div>{{end}}
+{{if .Result}}<div class="sec">What that did</div><div class="box said">{{.Result}}</div>{{end}}
+{{range .Items}}<div class="box said">{{.Text}}</div>
+<div class="chips">{{$id := .ID}}{{range .Choices}}<form method="post" action="/act"{{if ne .A "d"}} onsubmit="return confirm(this.dataset.q)" data-q="{{.Label}}?"{{end}}><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Act.Key}}"><input type="hidden" name="id" value="{{$id}}"><input type="hidden" name="ans" value="{{.A}}"><button>{{.Label}}</button></form>{{end}}</div>
+{{end}}
+{{if .Rest}}<div class="box said">{{.Rest}}</div>{{end}}
+{{if not .Items}}<p class="d">Nothing here is waiting for your yes.</p>{{end}}
+<div class="chips"><a href="/row?k={{.Key}}"><button type="button">Back to its page</button></a></div>
+</main>{{end}}
 {{with .Row}}<main>
 <div id="head" data-live="always">
 <h1>{{.Name}}</h1>
 <div class="pills">{{if .Step}}<span class="pill {{if .AtDesk}}d{{else}}y{{end}}">{{.Step}}</span>{{end}}{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>
 {{if .StepNote}}<p class="d">{{.StepNote}}</p>{{end}}
+{{if .ActHref}}<div class="chips"><a href="{{.ActHref}}"><button type="button">{{.ActLabel}}</button></a></div>{{end}}
 {{if .TaskNote}}<p class="d">{{.TaskNote}}</p>{{end}}
 {{if .Fields}}<div class="sec">Where it stands</div><dl class="box kv">{{range .Fields}}<dt>{{.K}}</dt><dd>{{.V}}</dd>{{end}}</dl>{{end}}
 {{if .Link}}<div class="chips"><a href="{{.Link}}"><button type="button">Open on GitHub</button></a></div>{{end}}

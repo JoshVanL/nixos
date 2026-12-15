@@ -504,8 +504,8 @@ func linearSend(ctx context.Context, api, key string, n linearNote, id string) (
 
 // postLinear goes through what a workspace's session drafted for Linear
 // and posts what the user confirms, as them.
-func postLinear(w world, ws string) error {
-	if !term(os.Stdin) || !term(os.Stdout) {
+func postLinear(w world, ws string, sc *script) error {
+	if sc == nil && (!term(os.Stdin) || !term(os.Stdout)) {
 		return fmt.Errorf("ws post asks you to confirm each thing it posts, so it runs only on a terminal")
 	}
 	dir := filepath.Join(w.root, ws)
@@ -539,6 +539,12 @@ func postLinear(w world, ws string) error {
 		if posted == 0 {
 			return
 		}
+		// From the phone, told once, when nothing is left to offer.
+		if sc != nil {
+			if left, _, _ := offered(w.root, ws); len(left) > 0 {
+				return
+			}
+		}
 		home, _ := os.UserHomeDir()
 		_ = send(w.root, w.sessionsDir, home, ws, fmt.Sprintf("[ws] The user posted %d of what you drafted for Linear. Nothing of that is left to post. Say where this stands now with ws status.", posted))
 	}()
@@ -569,7 +575,13 @@ func postLinear(w world, ws string) error {
 	asking:
 		for {
 			fmt.Println(indent(body))
-			switch ask("\nPost it to Linear? [y] yes  [n] no  [e] edit first  [q] stop: ") {
+			a := ""
+			if sc != nil {
+				a = sc.ask(os.Stdout, n.key(), choice{"y", "Post it to Linear, as you"})
+			} else {
+				a = ask("\nPost it to Linear? [y] yes  [n] no  [e] edit first  [q] stop: ")
+			}
+			switch a {
 			case "y", "yes":
 				key, err := linearSecret(cfg.WriteKeyFile)
 				if err != nil {

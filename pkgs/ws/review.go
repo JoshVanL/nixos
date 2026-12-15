@@ -48,14 +48,16 @@ func findStagedReview(workspace, num string) (stagedReview, bool) {
 	dirs, _ := filepath.Glob(filepath.Join(workspace, "pr*"+num+"*review*"))
 	slices.Sort(dirs)
 	for _, dir := range dirs {
-		if _, err := os.Stat(filepath.Join(dir, createdMark)); err == nil {
+		// A folder of the workspace itself: a link would have what it
+		// points to read, and marked, in its place.
+		if _, err := os.Lstat(filepath.Join(dir, createdMark)); err == nil || !realDir(dir) {
 			continue
 		}
 		rv := stagedReview{Dir: dir}
 		files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
 		slices.Sort(files)
 		for _, f := range files {
-			b, err := os.ReadFile(f)
+			b, err := readOwn(f, draftMax)
 			if err != nil {
 				continue
 			}

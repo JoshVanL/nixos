@@ -2083,7 +2083,7 @@ own review workspace. With none running, this starts one on the pull request
 			}
 			return c
 		}(),
-		&cobra.Command{
+		withFlags(scriptFlags, &cobra.Command{
 			Use:   "post <pull request or workspace>",
 			Short: "Post what a session drafted for a pull request, each after you confirm it",
 			Long: `Go through what was drafted for a pull request and post what you confirm, as
@@ -2110,8 +2110,14 @@ It runs only on a terminal, and sessions cannot use it: nothing is posted
 without your key press.`,
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: onePR,
-			RunE:              func(_ *cobra.Command, args []string) error { return post(w, args[0]) },
-		},
+			RunE: func(c *cobra.Command, args []string) error {
+				sc, err := scriptOf(c)
+				if err != nil {
+					return err
+				}
+				return post(w, args[0], sc)
+			},
+		}),
 		&cobra.Command{
 			Use:               "diff <pull request>",
 			Short:             "Show a pull request's diff",
@@ -2294,7 +2300,7 @@ after the other, 20 seconds apart (--every).`,
 				return nil
 			},
 		}),
-		&cobra.Command{
+		withFlags(scriptFlags, &cobra.Command{
 			Use:   "push <workspace>",
 			Short: "Commit and push the work a session staged, after showing it and your y",
 			Long: `Commit and push what a workspace's session left for you, as it named it in
@@ -2325,7 +2331,7 @@ with it. When the session named nothing to push, this says so and what it
 gave as your next step.`,
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: holderNames,
-			RunE: func(_ *cobra.Command, args []string) error {
+			RunE: func(c *cobra.Command, args []string) error {
 				dir, err := pathOf(w, args[0])
 				if err != nil {
 					return err
@@ -2344,11 +2350,15 @@ gave as your next step.`,
 					fmt.Printf("Ask it to: ws send %s 'say what to push with ws status --do push --push ...'\nOr do it by hand there: ws cd %s (or t on its row in the list)\n", name, name)
 					return nil
 				}
-				if !term(os.Stdin) || !term(os.Stdout) {
+				sc, err := scriptOf(c)
+				if err != nil {
+					return err
+				}
+				if sc == nil && (!term(os.Stdin) || !term(os.Stdout)) {
 					return fmt.Errorf("ws push asks you to confirm what it commits and pushes, so it runs only on a terminal")
 				}
 				printBrief(os.Stdout, dir, "")
-				pushed, err := pushWorkspace(dir, d.Push, os.Stdin, os.Stdout)
+				pushed, err := pushWorkspace(dir, d.Push, os.Stdin, os.Stdout, sc)
 				if len(pushed) > 0 {
 					// So that it moves its status on and watches CI.
 					text := "[ws] The user committed and pushed: " + strings.Join(pushed, "; ") + ". Your branch is at that commit now. Say where this stands with ws status."
@@ -2363,7 +2373,7 @@ gave as your next step.`,
 				}
 				return err
 			},
-		},
+		}),
 		withFlags(func(c *cobra.Command) {
 			c.Flags().Bool("json", false, "print the counts as JSON, for scripts and the control Claude")
 		}, &cobra.Command{
