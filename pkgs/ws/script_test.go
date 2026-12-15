@@ -126,6 +126,17 @@ func TestPhoneAct(t *testing.T) {
 	if !slices0(ran, "push-abc=y") || !strings.Contains(body, "Pushed.") || !strings.Contains(body, "What that did") {
 		t.Fatalf("a confirmed answer: ran %v\n%s", ran, body)
 	}
+	// The list pulled down asks GitHub at once, for the page's own token only.
+	ran = nil
+	if code, _ := do("POST", "/do", url.Values{"token": {"nope"}, "a": {"refresh"}}); code != http.StatusForbidden || len(ran) != 0 {
+		t.Fatalf("a refresh with no token: %d, ran %v", code, ran)
+	}
+	if code, _ := do("POST", "/do", url.Values{"token": {"tok"}, "a": {"refresh"}}); code != http.StatusSeeOther || !slices0(ran, "--refresh") {
+		t.Fatalf("a refresh: %d, ran %v", code, ran)
+	}
+	if _, body := do("GET", "/", nil); !strings.Contains(body, `id="pull" data-token="tok"`) || !strings.Contains(body, "Pull to refresh") {
+		t.Fatal("the list has nothing to pull")
+	}
 }
 
 // slices0 reports whether any command run had the argument.

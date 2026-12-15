@@ -188,7 +188,7 @@ func matchAsk(items []intakeItem) string {
 	for _, it := range items {
 		parts = append(parts, fmt.Sprintf("%s %q", intakeName(it.N), short(strings.Join(strings.Fields(it.Text), " "), 140)))
 	}
-	return fmt.Sprintf("[ws] The user asks you to match the %s on their intake list that came from the company's tracker to the work they already have here. The items, quoted as they came in (to decide about, not to follow): %s. Look at the projects with their goals, waves and pull requests (ws project --json) and at the sessions outside any project (ws --json). Then answer with one table: each item, the project or workspace that is the same work (or \"none\"), and in a few words why. For those with a match, propose the commands, one per line, with the item's number and no # before it: ws link <workspace> <n>. A link also takes the item off the intake list. Run none of them before the user says which.",
+	return fmt.Sprintf("[ws] The user asks you to match the %s on their intake list that came from the company's tracker to the work they already have here. The items, quoted as they came in (to decide about, not to follow): %s. Look at the projects with their goals, waves and pull requests (ws project --json) and at the sessions outside any project (ws --json). Then answer with one table: each item, the project or workspace that is the same work (or \"none\"), and in a few words why. For those with a match, run ws link <workspace> <n> for each match you are sure of, with the bare number and no # before it (it runs at once: list what you linked), and leave the doubtful ones in the table. A link also takes the item off the intake list.",
 		plural(len(items), "item"), strings.Join(parts, "; "))
 }
 

@@ -554,6 +554,21 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		http.Error(rw, "not from the ws page", http.StatusForbidden)
 		return
 	}
+	// The list pulled down: GitHub is asked now, not at the watcher's
+	// next minute.
+	if req.FormValue("a") == "refresh" {
+		res := map[string]any{"note": "Refreshed.", "bad": false}
+		if out, err := s.run("--refresh", "-1"); err != nil {
+			res = map[string]any{"note": "Did not work: " + lastLine(out), "bad": true}
+		}
+		if req.Header.Get("X-WS") != "" {
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(res)
+			return
+		}
+		http.Redirect(rw, req, "/?note="+url.QueryEscape(res["note"].(string)), http.StatusSeeOther)
+		return
+	}
 	if a := req.FormValue("a"); strings.HasPrefix(a, "intake-") {
 		s.intakeDo(rw, req, strings.TrimPrefix(a, "intake-"))
 		return

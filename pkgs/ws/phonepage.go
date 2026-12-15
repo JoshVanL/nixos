@@ -15,7 +15,8 @@ import (
 const phoneCSS = `
 :root{--bg:#1d2021;--card:#282828;--line:#3c3836;--fg:#ebdbb2;--dim:#928374;--red:#fb4934;--yellow:#fabd2f;--green:#b8bb26;--blue:#83a598;--purple:#d3869b}
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;overscroll-behavior-y:contain}
+#pull{height:0;overflow:hidden;text-align:center;color:var(--dim,#888);font-size:13px;line-height:40px;transition:height .12s ease-out}
 body{font:16px/1.4 -apple-system,system-ui,sans-serif;margin:0;background:var(--bg);color:var(--fg);padding-bottom:env(safe-area-inset-bottom)}
 a{color:inherit;text-decoration:none}
 nav{display:flex;overflow-x:auto;background:var(--card);position:sticky;top:0;z-index:3;padding-top:env(safe-area-inset-top);scrollbar-width:none;border-bottom:1px solid var(--line)}
@@ -237,6 +238,35 @@ document.addEventListener('submit',function(e){
   // Come back to by the back gesture, a page is shown as it was, not slid away.
   window.addEventListener('pageshow',function(e){if(e.persisted){page.style.transition='none';page.style.transform='';page.style.opacity='';}});
 })();
+// Pulled down from its top, the list asks GitHub again and shows what it
+// then has: the list keeps itself current, but GitHub is read once a minute.
+(function(){
+  var list=document.getElementById('list'),pull=document.getElementById('pull');if(!list||!pull)return;
+  var y0=0,x0=0,on=false,dy=0,busy=false,far=70;
+  function show(h,text){pull.style.height=h+'px';pull.textContent=text;}
+  document.addEventListener('touchstart',function(e){
+    on=!busy&&e.touches.length===1&&window.scrollY<=0&&!(e.target.closest&&e.target.closest('nav,.bar,textarea'));
+    dy=0;y0=e.touches[0].clientY;x0=e.touches[0].clientX;},{passive:true});
+  document.addEventListener('touchmove',function(e){
+    if(!on)return;
+    dy=e.touches[0].clientY-y0;var dx=e.touches[0].clientX-x0;
+    if(dy<=0||window.scrollY>0||Math.abs(dx)>Math.abs(dy)){on=false;show(0,'');return;}
+    if(dy>12)show(Math.min(64,dy/2),dy>far?'Let go to refresh':'Pull to refresh');
+  },{passive:true});
+  function end(){
+    if(!on){return;}
+    on=false;
+    if(dy<=far){show(0,'');return;}
+    busy=true;show(40,'Asking GitHub…');
+    fetch('/do',{method:'POST',credentials:'same-origin',headers:{'X-WS':'1'},body:new URLSearchParams({token:pull.dataset.token,a:'refresh'})})
+      .then(function(r){return r.ok?r.json():r.text().then(function(t){return {note:(t||'Refused').trim(),bad:true};});})
+      .then(function(d){if(d.bad)wsToast(d.note,true);if(window.wsNow)wsNow(true);})
+      .catch(function(){wsToast('Could not reach ws.',true);})
+      .then(function(){busy=false;show(0,'');});
+  }
+  document.addEventListener('touchend',end,{passive:true});
+  document.addEventListener('touchcancel',function(){on=false;if(!busy)show(0,'');},{passive:true});
+})();
 // A tapped notification says which page it wants: the worker tells an open
 // page directly, and leaves a note for one that is only now opening.
 function wsGo(u){if(u&&location.pathname+location.search!==u)location.replace(u);}
@@ -282,7 +312,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.N}}"><input type="hidden" name="a" value="intake-done"><button>Done</button></form></div></div>
 {{else}}<p class="d">Nothing waiting.</p>{{end}}
 </main>{{end}}
-{{if .IsList}}<div id="list" data-live="always">
+{{if .IsList}}<div id="pull" data-token="{{.Token}}"></div><div id="list" data-live="always">
 {{range .Lines}}{{if .Card}}<a class="card {{.Level}}{{if .Indent}} in{{end}}" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span><span class="age">{{.Age}}</span></div>
 <div class="pills">{{range .Segs}}<span class="pill {{.Class}}">{{.Text}}</span>{{end}}</div>{{if .Why}}<div class="why">{{.Why}}</div>{{end}}</a>
 {{else if .Head}}<div class="head">{{.HTML}}</div>
