@@ -25,6 +25,10 @@ You are running inside a bubblewrap (bwrap) sandbox. Its /tmp is a private tmpfs
 
 This machine is the user's laptop, and dozens of sessions share it. A full test suite or a full build in one sandbox makes it unusable for them. CI runs everything on every push: lean on it.
 
+**If your task is to review, re-review or verify someone's work, you compile nothing and run no tests. None.** Not a build "to be sure", not one unit test, not a binary for an integration test. You read the code and CI's results. This holds for a pull request you took over to answer its review as well: what you check is what you changed.
+
+**New commits are not a reason to build or test.** When the branch you work on moves (the author pushed, a bot merged the base branch in, you merged the base in yourself), read what came in (`git log`, `git diff`) and see whether it touches what you changed. If it does not, do not rebuild and do not run your tests again: CI tests the new head. If it does, run only the tests of the files that both changed.
+
 - Run only the tests of what you changed: the package you edited and the tests that cover it directly (`go test ./pkg/foo/...`, `go test -run 'TestName' ./pkg/foo`). Never `go test ./...`, `make test`, `make test-all` or the like at the top of a large repository.
 - Never run a whole suite of slow tests: all integration tests, all end-to-end tests, all conformance or certification tests (for example the components-contrib certification tests), all components of one kind. Run the one test or the one component your change is about, by name, and leave the rest to CI.
 - Build only what you need: the one binary or package (`go build ./cmd/daprd`, `go vet ./pkg/foo/...`), not every binary, and not again when nothing it is made from changed.

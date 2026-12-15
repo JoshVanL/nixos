@@ -4,18 +4,18 @@ NEVER add Claude's own attribution to anything you write for git or GitHub. No `
 
 # Dapr: integration tests
 
-When working on dapr (dapr/dapr or forks) and running integration tests, ALWAYS pre-build the binaries into a session-unique directory and pass their paths via env vars. NEVER let the test framework build them itself.
+Run a Dapr integration test only when a code change of your own cannot be shown to work by unit tests, and then only the one or two tests that cover it, never to re-check a branch that moved or a pull request you review: CI runs them all. When you do run one on dapr (dapr/dapr or forks), ALWAYS pre-build the binaries into a session-unique directory and pass their paths via env vars. NEVER let the test framework build them itself.
 
 Why: if `DAPR_INTEGRATION_<NAME>_PATH` is unset, the framework (`tests/integration/framework/binary/binary.go`) builds each binary to the shared path `$TMPDIR/dapr_integration_tests/<name>`. Two Claude sessions running at the same time (on different branches or worktrees) will overwrite each other's binaries there, causing tests to silently run against the wrong code.
 
 How to apply, before any `go test ./tests/integration/...` run:
 
-1. Build all binaries into a directory unique to this session (e.g. the session scratchpad dir), from the repo root with `CGO_ENABLED=0`:
+1. Build the binaries the test uses, and only those (most tests need `daprd` alone, or `daprd` with `placement` and `scheduler`), into a directory unique to this session (e.g. the session scratchpad dir), from the repo root with `CGO_ENABLED=0`:
    - `daprd`, `placement`, `sentry`, `operator`, `injector`, `scheduler`: `CGO_ENABLED=0 go build -tags=allcomponents -o "$BIN_DIR/<name>" ./cmd/<name>`
    - `helmtemplate`: `cd tests/integration/framework/binary/helpers && CGO_ENABLED=0 go build -C helmtemplate -o "$BIN_DIR/helmtemplate" .`
 2. Export the corresponding env vars for the test run: `DAPR_INTEGRATION_DAPRD_PATH`, `DAPR_INTEGRATION_PLACEMENT_PATH`, `DAPR_INTEGRATION_SENTRY_PATH`, `DAPR_INTEGRATION_OPERATOR_PATH`, `DAPR_INTEGRATION_INJECTOR_PATH`, `DAPR_INTEGRATION_SCHEDULER_PATH`, `DAPR_INTEGRATION_HELMTEMPLATE_PATH`, each pointing at the binary built in step 1.
-3. Only build the subset a test actually needs if the full set is unnecessary, but every binary the test uses must come from the session-unique dir with its env var set.
-4. After code changes, rebuild the affected binaries before re-running tests; the framework will not rebuild them when the env vars are set.
+3. Never build all seven "to be safe": each is minutes of every core of Josh's laptop. Every binary the test uses must come from the session-unique dir with its env var set.
+4. After code changes of your own, rebuild only the binaries your change is compiled into before re-running tests; the framework will not rebuild them when the env vars are set.
 
 # Workspaces: HANDOVER.md
 
@@ -79,6 +79,7 @@ As a project's manager you are told of each finding of your tasks once. Put it i
 - **It now conflicts with its base branch:** merge the base branch in locally, resolve the conflicts and conclude the merge with `git merge --continue`. Never rebase: that needs a forced push, which `ws` does not do. Status `blocked --do push --push ...` (no `message`: the merge is already a commit).
 - **CI passed, or it was approved, with nothing left to do:** status `blocked "ready to merge" --do merge --pr ...`, or `waiting --on reviewer` if a review is still missing.
 - **New commits or replies on a pull request Josh reviews:** re-review it with the `actionable-pr-review` skill (reading only: no builds, no tests), which stages the result. Status `review --do post --pr ...`.
+- **New commits by someone else on a pull request you work on** (the author pushed, a bot merged the base branch in): read what came in and whether it touches your uncommitted work. Do not rebuild and do not run tests again because the branch moved: CI tests the new head. Update the brief's base commit and its CI line, and go on.
 - **It merged or was closed:** tidy up, tick its wave in `PROJECT.md` if there is one, and either start the next wave's work or set status `done`. A staged review or drafted replies that Josh has not posted are over with it: do not ask him to post them, and do not keep status `review --do post` for them. Leave the files where they are, and do not count them as something left to do.
 
 To be left alone, a workspace can be taken out of this with `ws watch-prs off <workspace>`; that is Josh's call, not yours.
