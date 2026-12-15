@@ -525,6 +525,15 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 	}
 	if r.Kind != "account" {
 		p.Actions = append(p.Actions, phoneAction{"done", "", "Done"}, phoneAction{"snooze", "", "Snooze 1h"})
+		// What comes first, for the row or on a project's row the project.
+		for _, l := range priLevels {
+			if l != r.Pri || !r.PriSet {
+				p.Actions = append(p.Actions, phoneAction{"pri-" + l, "", strings.ToUpper(l[:1]) + l[1:]})
+			}
+		}
+		if r.PriSet {
+			p.Actions = append(p.Actions, phoneAction{"pri-auto", "", "Priority: leave to ws"})
+		}
 		if r.Waits {
 			p.Actions = append(p.Actions, phoneAction{"unwait", "", "Mine again"})
 		} else if needsUser(r.Level) {
@@ -623,6 +632,13 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 	case a == "done":
 		out, err = s.run("done", parkedName(r))
 		note, back = r.Name()+" marked done.", "/"
+	case strings.HasPrefix(a, "pri-"):
+		name := r.Name()
+		if r.Lead && r.Project != "" {
+			name = r.Project
+		}
+		out, err = s.run("priority", name, strings.TrimPrefix(a, "pri-"))
+		note = name + ": " + strings.TrimPrefix(a, "pri-") + "."
 	case a == "wait":
 		out, err = s.run("wait", r.Name())
 		note, back = r.Name()+" waits for GitHub: it comes back when something happens there.", "/"

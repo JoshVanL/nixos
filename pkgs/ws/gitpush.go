@@ -127,6 +127,21 @@ var sshGitHub = regexp.MustCompile(`^(?:git@github\.com:|ssh://git@github\.com/)
 
 var pushURL = regexp.MustCompile(`^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)[\w.-]+/[\w.-]+?(?:\.git)?/?$`)
 
+// httpsGitHub is a repository on GitHub named for HTTPS, with its owner
+// and name.
+var httpsGitHub = regexp.MustCompile(`^https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?$`)
+
+// pushOver is the address a push goes to. A repository on GitHub is pushed
+// to over SSH, with the user's key, whatever its remote says: the clones
+// of a sandbox name theirs for HTTPS, to read without a key, and the host
+// has no password for GitHub to push with.
+func pushOver(url string) string {
+	if m := httpsGitHub.FindStringSubmatch(url); m != nil {
+		return "git@github.com:" + m[1] + ".git"
+	}
+	return url
+}
+
 // under reports whether path, with every link in it followed, lies in dir.
 func under(path, dir string) bool {
 	real, err := filepath.EvalSymlinks(path)
@@ -629,7 +644,7 @@ func (w pushWork) send(withNew bool, out io.Writer) (sha string, err error) {
 			return "", fmt.Errorf("git commit: %w", err)
 		}
 	}
-	if err := run(nil, "push", "--no-verify", w.URL, "HEAD:refs/heads/"+w.Branch); err != nil {
+	if err := run(nil, "push", "--no-verify", pushOver(w.URL), "HEAD:refs/heads/"+w.Branch); err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
 	return w.out("", "rev-parse", "HEAD")
@@ -749,7 +764,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			if w.Sub {
 				fmt.Fprintf(out, "%sIt has repositories inside it (submodules): they are not looked into, and stay as the last commit has them.%s\n", dim, reset)
 			}
-			fmt.Fprintf(out, "To: %s%s%s, branch %s", bold, w.URL, reset, w.Branch)
+			fmt.Fprintf(out, "To: %s%s%s, branch %s", bold, pushOver(w.URL), reset, w.Branch)
 			if w.NewBranch {
 				fmt.Fprint(out, " (new there)")
 			}

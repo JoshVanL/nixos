@@ -200,7 +200,10 @@ func (m ui) quiet(done string, args ...string) tea.Cmd {
 type action struct {
 	run   []string
 	quiet []string
-	note  string
+	// A priority to set, as name and level: written at once, so that a
+	// second press starts from the first.
+	set  []string
+	note string
 }
 
 // target is the name `ws open`, `ws next` and the like take for a row.
@@ -294,6 +297,28 @@ func keyAction(key string, r row) action {
 			k = r.Workspace
 		}
 		return action{quiet: []string{"done", k}, note: "done: " + k + " (u to undo)"}
+	case "+", "-", "=":
+		if r.Kind == "reminder" || r.Kind == "account" {
+			return action{note: "+ and - set what comes first, for a project, a session or a pull request: pick one"}
+		}
+		// On a project's own row the whole project; on any other, that row.
+		name := r.Name()
+		if r.Lead && r.Project != "" {
+			name = r.Project
+		}
+		to := "auto"
+		if key != "=" {
+			at := priRank(r.Pri) + map[string]int{"+": -1, "-": 1}[key]
+			if at < 0 || at >= len(priLevels) {
+				return action{note: name + " is " + r.Pri + " already"}
+			}
+			to = priLevels[at]
+		}
+		note := name + " is " + to + " now (= leaves it to ws)"
+		if to == "auto" {
+			note = name + ": what comes first is left to ws"
+		}
+		return action{set: []string{name, to}, note: note}
 	case "W":
 		if r.Kind == "reminder" || r.Kind == "account" {
 			return action{note: "W sets a pull request or a session to wait for GitHub: pick one"}
@@ -910,6 +935,13 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			}
 		}
 		switch {
+		case a.set != nil:
+			m.note = a.note
+			if err := setPriority(m.w.statePath, a.set[1], a.set[0]); err != nil {
+				m.note = err.Error()
+			} else if st, err := loadState(m.w.statePath); err == nil {
+				m.rs = ownMarks(slices.Clone(m.rs), st, time.Now())
+			}
 		case a.run != nil:
 			m.hold, m.holdUntil = slices.Index(m.order, m.sel)+1, time.Time{}
 			cmd = m.ws(a.run...)
@@ -994,6 +1026,12 @@ const uiHelp = `
   p              the row's project: waves and pull requests
   d, u           done: hide the row (a pull request until new activity); undo
   z              snooze the row for an hour
+  +, -           what comes first: raise or lower the priority (urgent, high,
+                 normal, low) of the row, or of the whole project on a
+                 project's own row. = leaves it to ws, which works one out
+                 from Linear, from who waits on you and from what other work
+                 waits on. "high~" is one ws worked out; the more pressing
+                 are listed first
   W              wait for GitHub: you have done your part, and the row leaves
                  the Inbox until something happens on its pull request (a
                  review, a comment, CI, a merge) or its session has news.

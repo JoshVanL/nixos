@@ -522,12 +522,21 @@ func nextQueued(root string, st state, hs []holder, limit int, now time.Time) (t
 	if limit > 0 && len(verifiersAtWork(root, st, hs, "", now)) >= limit {
 		return "", verifyWait{}
 	}
+	// The more pressing work first, and of that what has waited longest.
+	ps := loadProjects(root)
+	pri := workspacePri(root, st, ps, priFactsOf(root, ps, st))
 	for t, w := range st.VerifyQueue {
 		// One being started this moment is not started a second time.
 		if age := now.Sub(time.UnixMilli(st.Verifies[verifierOf(t)].At)); age >= 0 && age < verifyStarting {
 			continue
 		}
-		if exists(root, t) && (task == "" || w.At < wait.At || (w.At == wait.At && t < task)) {
+		before := func() bool {
+			if d := priRank(pri(t)) - priRank(pri(task)); d != 0 {
+				return d < 0
+			}
+			return w.At < wait.At || (w.At == wait.At && t < task)
+		}
+		if exists(root, t) && (task == "" || before()) {
 			task, wait = t, w
 		}
 	}

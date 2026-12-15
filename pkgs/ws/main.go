@@ -1076,6 +1076,66 @@ workspace.`,
 	}
 	logCmd.Flags().IntP("number", "n", 5, "how many messages")
 
+	priorityCmd := &cobra.Command{
+		Use:   "priority [<project or row>... <urgent|high|normal|low|auto>]",
+		Short: "Say what comes first: set the priority of a project or a row, or list them",
+		Long: `Set what comes first. A priority is urgent, high, normal or low. Set on a
+project, its pull requests and tasks take it; set on a single row (a workspace
+or a pull request), it holds for that row alone. What you set always stands.
+
+Where you set none, ws works one out: from what Linear says of the linked
+issue or project, from a person who has waited a day or more for you, and
+from work that other pull requests wait on. "auto" hands a priority back to
+ws. When ws works out something more pressing than what you set, the row says
+so, and it is yours to change.
+
+The Inbox lists the more pressing first, and among those what frees the most
+other work. Managers and the control session are told the priorities, and
+sessions of more pressing work are woken and verified first.
+
+  ws priority                              what is set, and what ws worked out
+  ws priority dapr-post-quantum urgent
+  ws priority dapr/js-sdk#967 low
+  ws priority dapr-post-quantum auto`,
+		ValidArgsFunction: rowNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			gh, _ := loadGitHub()
+			rs, err := w.fast(time.Now(), loadProjects(root), gh)
+			if err != nil {
+				return err
+			}
+			if len(args) == 0 {
+				asJSON, _ := c.Flags().GetBool("json")
+				return printPriorities(os.Stdout, rs, asJSON)
+			}
+			if len(args) < 2 {
+				return fmt.Errorf("say which, then the priority: ws priority <project or row> urgent|high|normal|low|auto")
+			}
+			level, names := strings.ToLower(args[len(args)-1]), slices.Clone(args[:len(args)-1])
+			ps := readProjects(root)
+			for i, n := range names {
+				if pr, ok := prKey(n); ok {
+					names[i] = strings.ToLower(pr)
+					continue
+				}
+				_, isProject := ps[n]
+				if !isProject && !exists(root, n) && !slices.ContainsFunc(rs, func(r row) bool { return r.Name() == n }) {
+					return fmt.Errorf("no project or row named %q (see ws)", n)
+				}
+			}
+			if err := setPriority(statePath, level, names...); err != nil {
+				return err
+			}
+			if level == "auto" {
+				fmt.Printf("%s: left to ws\n", strings.Join(names, ", "))
+			} else {
+				fmt.Printf("%s: %s\n", strings.Join(names, ", "), level)
+			}
+			return nil
+		},
+	}
+	priorityCmd.Flags().Bool("json", false, "print as JSON")
+
 	waitCmd := &cobra.Command{
 		Use:   "wait <name>...",
 		Short: "Set a row to wait for GitHub: nothing is left for you on it until something happens there",
@@ -1096,7 +1156,7 @@ stands anew. The name is the one in the NAME column, or a pull request.
 			for i, a := range args {
 				names[i] = a
 				if pr, ok := prKey(a); ok {
-					names[i] = pr
+					names[i] = strings.ToLower(pr)
 				}
 			}
 			if !off {
@@ -2461,6 +2521,7 @@ rows that each waited an hour are ten hours.`,
 		logCmd,
 		snoozeCmd,
 		waitCmd,
+		priorityCmd,
 		&cobra.Command{
 			Use:               "note <next step>",
 			Short:             `Set the "Next:" line of this workspace's HANDOVER.md`,
@@ -3021,7 +3082,10 @@ type state struct {
 	Parked  map[string]int64 `json:"parked"`
 	Snoozed map[string]int64 `json:"snoozed"`
 	// Rows the user set to wait for GitHub, by name, with when (wait.go).
-	Waiting     map[string]int64      `json:"waiting,omitempty"`
+	Waiting map[string]int64 `json:"waiting,omitempty"`
+	// What the user set as the priority of a project or a row, by name:
+	// urgent, high, normal or low (priority.go).
+	Priority    map[string]string     `json:"priority,omitempty"`
 	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
 	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
 	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it
@@ -3162,7 +3226,14 @@ type row struct {
 	// (status.go): Eff is "" for a row with no such account.
 	Eff, Declared, Line, NextStep, On, Note string
 	Waits                                   bool // the user set it to wait for GitHub (wait.go)
-	DeclaredAt                              time.Time
+	// Its priority (priority.go): the level, whether the user set it (and
+	// on this row, not its project), from what ws worked it out, what ws
+	// would make it when that is more than was set, and how many open
+	// pull requests wait on it.
+	Pri, PriWhy, PriHint string
+	PriSet, PriOwn       bool
+	Unblocks             int
+	DeclaredAt           time.Time
 	// The user's step as the session named it (ws status --do), and what
 	// to commit and push when it is that; "" when it did not say.
 	Do     string
@@ -3512,13 +3583,13 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			}
 		}
 	}
-	classify(out, st, now)
+	classify(out, st, now, priFactsOf(root, ps, st))
 	return out
 }
 
 // classify sets each row's level and orders the rows: by level, and within
 // the levels that wait on the user, longest waiting first.
-func classify(rs []row, st state, now time.Time) {
+func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 	for i := range rs {
 		rs[i].Level = levelOf(rs[i], now)
 		// A review of a pull request that has merged or closed is over,
@@ -3630,10 +3701,20 @@ func classify(rs []row, st state, now time.Time) {
 		}
 	}
 
+	var known priFacts
+	if len(facts) > 0 {
+		known = facts[0]
+	}
+	prioritise(rs, st, known, now)
+
 	sort.SliceStable(rs, func(i, j int) bool {
 		a, b := rs[i], rs[j]
 		if la, lb := levelRank(a.Level), levelRank(b.Level); la != lb {
 			return la < lb
+		}
+		// Among what needs the user, the more pressing first.
+		if pa, pb := priRank(a.Pri), priRank(b.Pri); needsUser(a.Level) && pa != pb {
+			return pa < pb
 		}
 		if needsUser(a.Level) {
 			return a.since().Before(b.since())

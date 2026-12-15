@@ -421,17 +421,24 @@ type jsonRow struct {
 	WavesTotal   int    `json:"waves_total,omitempty"`
 	Stage        string `json:"review_stage,omitempty"`
 	// What the session says of itself (ws status), and what ws makes of it.
-	Status   string `json:"status,omitempty"`         // working, asking, blocked, review, waiting, done, stalled
-	Declared string `json:"declared,omitempty"`       // the state the session declared
-	Line     string `json:"status_line,omitempty"`    // its line: what and why
-	Do       string `json:"do,omitempty"`             // for a row that needs the user, their step: post, merge, ci, push, decide, fix, review, read or look
-	Risk     string `json:"risk,omitempty"`           // low, normal or high: what the session rated what it staged
-	Context  int64  `json:"context_tokens,omitempty"` // its conversation is nearly full: how many tokens it carries
-	Brief    string `json:"brief,omitempty"`          // the file in the workspace that says what it staged
-	NextStep string `json:"next_step,omitempty"`      // the user's next step, in its words
-	On       string `json:"waiting_on,omitempty"`     // ci, author, reviewer or other
-	SaidAt   string `json:"declared_at,omitempty"`
-	Note     string `json:"status_note,omitempty"` // when what ws sees differs from what it declared
+	Status   string `json:"status,omitempty"`      // working, asking, blocked, review, waiting, done, stalled
+	Declared string `json:"declared,omitempty"`    // the state the session declared
+	Line     string `json:"status_line,omitempty"` // its line: what and why
+	Do       string `json:"do,omitempty"`          // for a row that needs the user, their step: post, merge, ci, push, decide, fix, review, read or look
+	Risk     string `json:"risk,omitempty"`        // low, normal or high: what the session rated what it staged
+	// What comes first: urgent, high, normal or low. Set by the user
+	// (priority_set), or worked out by ws from priority_why.
+	Priority     string `json:"priority,omitempty"`
+	PrioritySet  bool   `json:"priority_set,omitempty"`
+	PriorityWhy  string `json:"priority_why,omitempty"`
+	PriorityHint string `json:"priority_hint,omitempty"`  // ws would rank it higher than was set, and why
+	Unblocks     int    `json:"unblocks,omitempty"`       // open pull requests that wait on it
+	Context      int64  `json:"context_tokens,omitempty"` // its conversation is nearly full: how many tokens it carries
+	Brief        string `json:"brief,omitempty"`          // the file in the workspace that says what it staged
+	NextStep     string `json:"next_step,omitempty"`      // the user's next step, in its words
+	On           string `json:"waiting_on,omitempty"`     // ci, author, reviewer or other
+	SaidAt       string `json:"declared_at,omitempty"`
+	Note         string `json:"status_note,omitempty"` // when what ws sees differs from what it declared
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time) error {
@@ -446,6 +453,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Status: r.Eff, Declared: r.Declared, Line: r.Line, NextStep: r.NextStep, On: r.On, Note: r.Note,
 			Project: r.Project, Parent: r.Parent, TaskOf: r.TaskOf, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
 			Risk: r.Risk, Brief: r.Brief,
+			Priority: r.Pri, PrioritySet: r.PriSet, PriorityWhy: r.PriWhy, PriorityHint: r.PriHint, Unblocks: r.Unblocks,
 			Context: r.Context,
 		}
 		if needsUser(r.Level) && r.Kind != "reminder" {

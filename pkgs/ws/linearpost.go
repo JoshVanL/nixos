@@ -38,6 +38,7 @@ type linearItem struct {
 	Title     string
 	State     string
 	StateType string // of an issue: unstarted, started, completed, canceled, ...
+	Priority  string // urgent, high, normal or low; "" for none
 	Health    string
 	Who       string // an issue's assignee, a project's lead
 	Project   string // the project an issue is in
@@ -49,8 +50,9 @@ type linearItem struct {
 }
 
 const (
-	linearIssueQuery   = `query Ref($id: String!) { issue(id: $id) { id identifier title description url updatedAt state { name type } assignee { name } project { name } } }`
+	linearIssueQuery   = `query Ref($id: String!) { issue(id: $id) { id identifier title description url updatedAt priority state { name type } assignee { name } project { name } } }`
 	linearProjectQuery = `query Ref($id: String!) { project(id: $id) { id name description url health progress targetDate updatedAt status { name } lead { name } } }`
+	linearProjectPri   = `query Ref($id: String!) { project(id: $id) { id name description url health progress targetDate updatedAt priority status { name } lead { name } } }`
 	linearComment      = `mutation Post($id: String!, $body: String!) { commentCreate(input: {issueId: $id, body: $body}) { success comment { url } } }`
 	linearUpdate       = `mutation Post($id: String!, $body: String!, $health: ProjectUpdateHealthType) { projectUpdateCreate(input: {projectId: $id, body: $body, health: $health}) { success projectUpdate { url } } }`
 
@@ -81,6 +83,7 @@ func linearRead(ctx context.Context, api, key string, t tie) (linearItem, error)
 			Data struct {
 				Issue struct {
 					ID, Identifier, Title, Description, URL, UpdatedAt string
+					Priority                                           int
 					State, Assignee, Project                           *named
 				} `json:"issue"`
 			} `json:"data"`
@@ -91,6 +94,7 @@ func linearRead(ctx context.Context, api, key string, t tie) (linearItem, error)
 		i := got.Data.Issue
 		it = linearItem{ID: i.ID, Name: t.ID, Title: i.Title, Desc: i.Description, URL: i.URL, Updated: i.UpdatedAt,
 			State: nameOf(i.State), Who: nameOf(i.Assignee), Project: nameOf(i.Project)}
+		it.Priority = linearPri(i.Priority)
 		if i.State != nil {
 			it.StateType = i.State.Type
 		}
@@ -100,16 +104,25 @@ func linearRead(ctx context.Context, api, key string, t tie) (linearItem, error)
 				Project struct {
 					ID, Name, Description, URL, Health, TargetDate, UpdatedAt string
 					Progress                                                  float64
+					Priority                                                  int
 					Status, Lead                                              *named
 				} `json:"project"`
 			} `json:"data"`
 		}
-		if _, err := linearAsk(ctx, api, key, linearProjectQuery, map[string]any{"id": t.ID}, &got); err != nil {
-			return it, err
+		// With its priority, when the tracker gives a project one: asked
+		// without when that is what it refuses.
+		if _, err := linearAsk(ctx, api, key, linearProjectPri, map[string]any{"id": t.ID}, &got); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "priority") {
+				return it, err
+			}
+			if _, err := linearAsk(ctx, api, key, linearProjectQuery, map[string]any{"id": t.ID}, &got); err != nil {
+				return it, err
+			}
 		}
 		p := got.Data.Project
 		it = linearItem{ID: p.ID, Title: p.Name, Desc: p.Description, URL: p.URL, Updated: p.UpdatedAt, Health: p.Health,
 			Target: p.TargetDate, Progress: p.Progress, State: nameOf(p.Status), Who: nameOf(p.Lead)}
+		it.Priority = linearPri(p.Priority)
 	default:
 		return it, fmt.Errorf("ws does not read a %s from %s", t.Kind, t.Source)
 	}
@@ -199,8 +212,10 @@ type refNote struct {
 	Title string `json:"title,omitempty"`
 	State string `json:"state,omitempty"`
 	Type  string `json:"type,omitempty"` // of an issue's state: started, completed, ...
-	At    int64  `json:"at"`             // when Linear was last asked, Unix milliseconds
-	Err   string `json:"err,omitempty"`  // what it said, when it did not answer with the item
+	// What the tracker gives as its priority: urgent, high, normal, low.
+	Priority string `json:"priority,omitempty"`
+	At       int64  `json:"at"`            // when Linear was last asked, Unix milliseconds
+	Err      string `json:"err,omitempty"` // what it said, when it did not answer with the item
 }
 
 func (l tie) key() string {
@@ -245,11 +260,12 @@ func readRefs(root string, links map[string][]tie, now time.Time, ask func(tie) 
 			continue
 		}
 		asked++
-		n := refNote{At: now.UnixMilli(), Title: notes[k].Title, State: notes[k].State, Type: notes[k].Type}
+		n := refNote{At: now.UnixMilli(), Title: notes[k].Title, State: notes[k].State, Type: notes[k].Type, Priority: notes[k].Priority}
 		if it, err := ask(want[k]); err != nil {
 			n.Err = short(err.Error(), 200)
 		} else {
 			n.Title, n.State, n.Type = one(it.Title, linkTitle), one(it.State, 40), one(it.StateType, 20)
+			n.Priority = it.Priority
 		}
 		notes[k], changed = n, true
 	}

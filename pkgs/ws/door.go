@@ -40,7 +40,7 @@ func doorPath(home string) string {
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
 	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source",
-	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "kill", "next",
+	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "priority", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
 

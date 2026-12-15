@@ -449,3 +449,18 @@ func TestOwnMarks(t *testing.T) {
 		t.Fatal("rows lost with nothing marked")
 	}
 }
+
+// A push to GitHub goes over SSH, whatever the remote is named for.
+func TestPushOver(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://github.com/dapr/docs":      "git@github.com:dapr/docs.git",
+		"https://github.com/dapr/docs.git/": "git@github.com:dapr/docs.git",
+		"git@github.com:dapr/docs.git":      "git@github.com:dapr/docs.git",
+		"ssh://git@github.com/dapr/docs":    "ssh://git@github.com/dapr/docs",
+		"/tmp/bare.git":                     "/tmp/bare.git",
+	} {
+		if got := pushOver(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+}

@@ -368,6 +368,24 @@ reviews each task in its own session.
 
 ## Deciding what comes first
 
+**Priority comes first.** Every row in `ws --json` has a `priority`: urgent,
+high, normal or low. `priority_set` says Josh set it (on the row or on its
+project); otherwise `ws` worked it out, and `priority_why` says from what
+(Linear, someone waiting on him, other work waiting on it). `unblocks` is
+how many open pull requests wait on a row. Order what you tell him by
+priority, then by `unblocks`, and only then by the rules below. Never put
+normal work before high because it is quicker.
+
+- `ws priority` lists what is set and what was worked out. When Josh says
+  what matters ("post-quantum is urgent", "park the docs work"), set it:
+  `ws priority <project or row> urgent|high|normal|low`, or `auto` to hand
+  it back to `ws`. Claude Code asks him to approve it.
+- `priority_hint` on a row means `ws` would rank it higher than he set it,
+  with the reason. Tell him once, in a line, and leave the level as he set
+  it unless he says otherwise.
+- Do not set a priority he has not asked for, and never to move your own
+  suggestion up.
+
 Josh's attention is the bottleneck. A session waiting on him is stalled work
 whose context goes stale; a review request leaves a teammate blocked; a reply
 on his pull request leaves a contributor waiting. Rank with that in mind:

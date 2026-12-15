@@ -88,7 +88,7 @@ func waitNote(since time.Time, now time.Time) string {
 // GitHub waits. The list then shows a key's effect when it comes back
 // from a command, not at the watcher's next round.
 func ownMarks(rs []row, st state, now time.Time) []row {
-	if len(st.Parked) == 0 && len(st.Snoozed) == 0 && len(st.Waiting) == 0 {
+	if len(st.Parked) == 0 && len(st.Snoozed) == 0 && len(st.Waiting) == 0 && len(st.Priority) == 0 {
 		return rs
 	}
 	out := make([]row, 0, len(rs))
@@ -102,6 +102,14 @@ func ownMarks(rs []row, st state, now time.Time) []row {
 		}
 		if until, ok := st.Snoozed[r.Name()]; ok && now.UnixMilli() < until && r.SnoozedUntil.IsZero() {
 			r.Level, r.SnoozedUntil = quiet, time.UnixMilli(until)
+		}
+		// A priority set since: on the row, else on its project.
+		switch p, own := priSetOn(r, st); {
+		case p != "":
+			r.Pri, r.PriSet, r.PriOwn, r.PriWhy = p, true, own, ""
+		case r.PriSet:
+			// Handed back to ws, which works it out at its next round.
+			r.Pri, r.PriSet, r.PriOwn = priNormal, false, false
 		}
 		since, waits := waitsOn(st, r)
 		switch {

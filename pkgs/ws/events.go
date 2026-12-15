@@ -692,7 +692,14 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	if wt.waking {
 		return log // one hand-over at a time
 	}
-	for _, ws := range slices.Sorted(maps.Keys(prw.Pending)) {
+	// The sessions of the more pressing work are told first.
+	pri := workspacePri(w.root, st, loadProjects(w.root), priFactsOf(w.root, loadProjects(w.root), st))
+	for _, ws := range slices.SortedFunc(maps.Keys(prw.Pending), func(a, b string) int {
+		if d := priRank(pri(a)) - priRank(pri(b)); d != 0 {
+			return d
+		}
+		return strings.Compare(a, b)
+	}) {
 		evs := trimPending(prw.Pending[ws], now)
 		if len(evs) == 0 || st.NoWake[ws] {
 			delete(prw.Pending, ws)

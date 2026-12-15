@@ -539,6 +539,9 @@ func inboxSegs(r row, kids []row, step string) []seg {
 	if risk, _ := stagedBy(r, kids, step); risk != "" {
 		segs = append([]seg{{risk + " risk", riskColour(risk)}}, segs...)
 	}
+	if tag := priTag(r); tag != "" {
+		segs = append([]seg{{tag, map[string]string{priUrgent: bold + red, priHigh: yellow, priLow: dim}[r.Pri]}}, segs...)
+	}
 	if p := projectFor(r, kids); p != "" {
 		segs = append([]seg{{p, magenta}}, segs...)
 	}
@@ -576,8 +579,17 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		tagW = max(tagW, len([]rune(plainTag(inboxSegs(r, kidsOf(rs, r), acts[i])))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
 	}
-	// By step, then the one that has waited longest.
+	// By priority, then what frees the most other work, then by step and
+	// the one that has waited longest.
 	slices.SortStableFunc(top, func(a, b int) int {
+		// The more pressing first, and among those what frees the most
+		// other work. The step and the wait order what is left.
+		if d := priRank(rs[a].Pri) - priRank(rs[b].Pri); d != 0 {
+			return d
+		}
+		if d := rs[b].Unblocks - rs[a].Unblocks; d != 0 {
+			return d
+		}
 		if d := actionRank(acts[a]) - actionRank(acts[b]); d != 0 {
 			return d
 		}

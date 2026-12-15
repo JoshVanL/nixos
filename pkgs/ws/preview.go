@@ -188,6 +188,17 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		if r.Note != "" {
 			field("ws sees", r.Note)
 		}
+		switch {
+		case r.PriSet && r.PriHint != "":
+			field("Priority", r.Pri+", set by you; "+r.PriHint)
+		case r.PriSet:
+			field("Priority", r.Pri+", set by you")
+		case r.Pri != "" && r.Pri != priNormal:
+			field("Priority", r.Pri+", worked out by ws: "+r.PriWhy)
+		}
+		if r.Unblocks > 0 {
+			field("Unblocks", plural(r.Unblocks, "pull request")+" that wait on it")
+		}
 		if r.Woken != "" {
 			if r.WokenAt.UnixMilli() > 0 {
 				field("Woken", fmt.Sprintf("%s ago for %s", ago(now.Sub(r.WokenAt)), r.Woken))
