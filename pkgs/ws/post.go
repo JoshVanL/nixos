@@ -501,7 +501,15 @@ func post(w world, name string, sc *script) error {
 		}
 	answer:
 		for {
-			switch q("Post this publicly now as @"+me.Login+"? [y]es  [n]o  [e]dit  [o]pen session  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login}) {
+			switch q("Post this publicly now as @"+me.Login+"? [y]es  [n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login}) {
+			case "w", "wait":
+				// Nothing posted, and nothing left for the user here until
+				// something happens on the pull request.
+				if err := setWaiting(w.statePath, false, pr, wsName); err != nil {
+					return err
+				}
+				fmt.Printf("%d posted. It waits for GitHub now, and comes back when something happens there (ws wait --off takes that back).\n", posted)
+				return nil
 			case "o", "open":
 				return talk()
 			case "y", "yes":

@@ -346,3 +346,52 @@ func TestPushWorktreeThroughLink(t *testing.T) {
 		t.Error("the test does not show the fault it is for")
 	}
 }
+
+// A row the user set to wait for GitHub leaves the Inbox, and comes back
+// when something happens on its pull request or its session has news.
+func TestWaitsOn(t *testing.T) {
+	now := time.Now()
+	at := now.Add(-time.Hour)
+	st := state{Waiting: map[string]int64{"o/r#7": at.UnixMilli(), "wf": at.UnixMilli()}, Woken: map[string]woken{}}
+	pr := row{Kind: "github", PR: "o/r#7", Since: at.Add(-time.Minute)}
+	if _, ok := waitsOn(st, pr); !ok {
+		t.Error("a pull request with nothing new does not wait")
+	}
+	pr.Since = at.Add(time.Minute)
+	if _, ok := waitsOn(st, pr); ok {
+		t.Error("a pull request with something new still waits")
+	}
+	s := row{Kind: "session", Workspace: "wf", Sandbox: "wf", State: "idle", Since: at.Add(-time.Minute), DeclaredAt: at.Add(time.Minute)}
+	if _, ok := waitsOn(st, s); !ok {
+		t.Error("a status said again right after does not count as news, but ended the wait")
+	}
+	s.DeclaredAt = at.Add(10 * time.Minute)
+	if _, ok := waitsOn(st, s); ok {
+		t.Error("a session that said where it stands anew still waits")
+	}
+	s.DeclaredAt = at.Add(-time.Hour)
+	st.Woken["wf"] = woken{At: at.Add(time.Minute).UnixMilli()}
+	if _, ok := waitsOn(st, s); ok {
+		t.Error("a session handed a change on its pull request still waits")
+	}
+	st.Woken = map[string]woken{}
+	s.State, s.Since = "waiting", at.Add(time.Minute)
+	if _, ok := waitsOn(st, s); ok {
+		t.Error("a session with a question on its screen still waits")
+	}
+	if _, ok := waitsOn(st, row{Kind: "session", Workspace: "other"}); ok {
+		t.Error("a row nobody set to wait waits")
+	}
+	// Set, and taken back.
+	path := filepath.Join(t.TempDir(), ".ws", "state.json")
+	if err := setWaiting(path, false, "a", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setWaiting(path, true, "a"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := loadState(path)
+	if _, a := got.Waiting["a"]; a || got.Waiting["b"] == 0 {
+		t.Fatalf("%+v", got.Waiting)
+	}
+}

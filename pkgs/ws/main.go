@@ -1076,6 +1076,46 @@ workspace.`,
 	}
 	logCmd.Flags().IntP("number", "n", 5, "how many messages")
 
+	waitCmd := &cobra.Command{
+		Use:   "wait <name>...",
+		Short: "Set a row to wait for GitHub: nothing is left for you on it until something happens there",
+		Long: `Move a row out of the Inbox to WAITING ON OTHERS, for when you have done your
+part and it now waits on a reviewer, an author or CI. It comes back by itself
+when something happens on its pull request (a review, a comment, a failed or
+passed check, a merge), or when its session asks something or says where it
+stands anew. The name is the one in the NAME column, or a pull request.
+
+  ws wait dapr-pr-11295
+  ws wait dapr/js-sdk#967
+  ws wait --off dapr-pr-11295     it is yours to act on again`,
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: rowNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			off, _ := c.Flags().GetBool("off")
+			names := make([]string, len(args))
+			for i, a := range args {
+				names[i] = a
+				if pr, ok := prKey(a); ok {
+					names[i] = pr
+				}
+			}
+			if !off {
+				gh, _ := loadGitHub()
+				rs, err := w.fast(time.Now(), loadProjects(root), gh)
+				if err != nil {
+					return err
+				}
+				for _, n := range names {
+					if !slices.ContainsFunc(rs, func(r row) bool { return r.Name() == n || (r.Kind != "github" && r.Workspace == n) }) {
+						return fmt.Errorf("no row named %q (see `ws -a`)", n)
+					}
+				}
+			}
+			return setWaiting(statePath, off, names...)
+		},
+	}
+	waitCmd.Flags().Bool("off", false, "take the wait back: the row is yours to act on again")
+
 	snoozeCmd := &cobra.Command{
 		Use:   "snooze <name> [duration]",
 		Short: "Move a row to QUIET for a while (default 1h), by the name ws shows",
@@ -2420,6 +2460,7 @@ rows that each waited an hour are ten hours.`,
 		prepCmd,
 		logCmd,
 		snoozeCmd,
+		waitCmd,
 		&cobra.Command{
 			Use:               "note <next step>",
 			Short:             `Set the "Next:" line of this workspace's HANDOVER.md`,
@@ -2977,8 +3018,10 @@ func blockedJobs() []job {
 // marked done, and Snoozed a row name to when its snooze ends, both in unix
 // milliseconds.
 type state struct {
-	Parked      map[string]int64      `json:"parked"`
-	Snoozed     map[string]int64      `json:"snoozed"`
+	Parked  map[string]int64 `json:"parked"`
+	Snoozed map[string]int64 `json:"snoozed"`
+	// Rows the user set to wait for GitHub, by name, with when (wait.go).
+	Waiting     map[string]int64      `json:"waiting,omitempty"`
 	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
 	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
 	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it
@@ -3118,6 +3161,7 @@ type row struct {
 	// What the session declared of itself and what ws shows for it
 	// (status.go): Eff is "" for a row with no such account.
 	Eff, Declared, Line, NextStep, On, Note string
+	Waits                                   bool // the user set it to wait for GitHub (wait.go)
 	DeclaredAt                              time.Time
 	// The user's step as the session named it (ws status --do), and what
 	// to commit and push when it is that; "" when it did not say.
@@ -3499,6 +3543,9 @@ func classify(rs []row, st state, now time.Time) {
 		// The control session waiting at its prompt is not something to do.
 		if rs[i].Sandbox == controlName && rs[i].State != "waiting" {
 			rs[i].Level = quiet
+		}
+		if since, ok := waitsOn(st, rs[i]); ok && needsUser(rs[i].Level) {
+			rs[i].Level, rs[i].Note, rs[i].Waits = waiting, waitNote(since, now), true
 		}
 		if until, ok := st.Snoozed[rs[i].Name()]; ok && now.UnixMilli() < until {
 			rs[i].Level, rs[i].SnoozedUntil = quiet, time.UnixMilli(until)

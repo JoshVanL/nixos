@@ -289,6 +289,14 @@ func keyAction(key string, r row) action {
 			k = r.Workspace
 		}
 		return action{quiet: []string{"done", k}, note: "done: " + k + " (u to undo)"}
+	case "W":
+		if r.Kind == "reminder" || r.Kind == "account" {
+			return action{note: "W sets a pull request or a session to wait for GitHub: pick one"}
+		}
+		if r.Waits {
+			return action{quiet: []string{"wait", "--off", r.Name()}, note: r.Name() + " is yours to act on again"}
+		}
+		return action{quiet: []string{"wait", r.Name()}, note: r.Name() + " waits for GitHub: it comes back when something happens there (W again takes that back)"}
 	case "z":
 		return action{quiet: []string{"snooze", r.Name()}, note: "snoozed " + r.Name() + " for 1h"}
 	}
@@ -927,6 +935,10 @@ const uiHelp = `
   p              the row's project: waves and pull requests
   d, u           done: hide the row (a pull request until new activity); undo
   z              snooze the row for an hour
+  W              wait for GitHub: you have done your part, and the row leaves
+                 the Inbox until something happens on its pull request (a
+                 review, a comment, CI, a merge) or its session has news.
+                 W on a row that waits takes that back
   c              the control Claude
   D              the dev window: Claude on ws and this machine, with a shell
   H              GitHub dashboard (gh-dash)
