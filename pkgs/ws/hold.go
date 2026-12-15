@@ -79,28 +79,7 @@ func holders(root string) []holder {
 		}
 		h := holder{Name: f[0], Attached: f[1] != "0", Instructions: f[3], Dir: f[4], Workspace: workspaceOf(root, f[4])}
 		h.PanePID, _ = strconv.Atoi(f[2])
-		// The pane process is bwrap; its child is the first process inside
-		// the sandbox's namespace. The control session's bwrap is one
-		// further down, under the process that keeps its door (door.go),
-		// and the dev window's two: its pane runs that process from a shell.
-		for pid, depth := f[2], 0; depth < 4; depth++ {
-			// Of every thread: a child is listed under the thread that
-			// started it, and for a Go program (ws keeping the control
-			// session's door) that need not be the first.
-			var kids []string
-			tasks, _ := filepath.Glob("/proc/" + pid + "/task/*/children")
-			for _, t := range tasks {
-				b, _ := os.ReadFile(t)
-				kids = append(kids, strings.Fields(string(b))...)
-			}
-			if len(kids) == 0 {
-				break
-			}
-			if h.NS, _ = os.Readlink("/proc/" + kids[0] + "/ns/pid"); h.NS != ownNS {
-				break
-			}
-			pid = kids[0]
-		}
+		h.NS = sandboxNS(f[2], ownNS)
 		hs = append(hs, h)
 	}
 	return hs
@@ -768,3 +747,36 @@ const (
 	peekBackMax = 5000
 	phoneBack   = 600
 )
+
+// sandboxNS is the PID namespace of the sandbox a pane runs: that of the
+// first process below the pane's that is in another namespace than ws's
+// own; ownNS when there is none. The pane process is bwrap, and its child
+// is the first process inside. The control session's bwrap is one further
+// down, under the process that keeps its door (door.go), and the dev
+// window's two: its pane runs that process from a shell. Every child is
+// looked at, level by level: the process that keeps a door has others
+// beside bwrap (the dev window's filtered bus), and which comes first is
+// not fixed.
+func sandboxNS(pid, ownNS string) string {
+	level := []string{pid}
+	for depth := 0; depth < 4 && len(level) > 0; depth++ {
+		var next []string
+		for _, pid := range level {
+			// Of every thread: a child is listed under the thread that
+			// started it, and for a Go program (ws keeping a door) that
+			// need not be the first.
+			tasks, _ := filepath.Glob("/proc/" + pid + "/task/*/children")
+			for _, t := range tasks {
+				b, _ := os.ReadFile(t)
+				next = append(next, strings.Fields(string(b))...)
+			}
+		}
+		for _, kid := range next {
+			if ns, err := os.Readlink("/proc/" + kid + "/ns/pid"); err == nil && ns != ownNS {
+				return ns
+			}
+		}
+		level = next
+	}
+	return ownNS
+}

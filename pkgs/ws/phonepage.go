@@ -68,7 +68,8 @@ body{touch-action:pan-y;overflow-x:hidden}
 @keyframes inL{from{transform:translateX(-6vw);opacity:0}to{transform:none;opacity:1}}
 [data-slide=right] #list,[data-slide=right] main{animation:inR .12s ease-out both}
 [data-slide=left] #list,[data-slide=left] main{animation:inL .12s ease-out both}
-.term{touch-action:pan-x pan-y}
+.term{touch-action:pan-x pan-y;-webkit-text-size-adjust:none;text-size-adjust:none}
+#fit{margin:.4em 0;font-size:.85em;padding:.4em .8em}
 `
 
 // phoneJS runs on every page: it keeps the parts of the page named in
@@ -84,7 +85,22 @@ var wsFollow=true;
 function wsTerm(){return document.querySelector('.term');}
 function wsAtEnd(t){return t.scrollHeight-t.scrollTop-t.clientHeight<24;}
 function wsPaused(){var p=document.getElementById('paused');if(p)p.hidden=wsFollow||!wsTerm();}
-function wsToEnd(){wsFollow=true;var t=wsTerm();if(t)t.scrollTop=t.scrollHeight;wsPaused();}
+// Fit to width: the text is made as small as its longest line needs to
+// fit the box, so that a wide screen is read without scrolling sideways.
+// Kept for the next visit.
+var wsFit=false;try{wsFit=localStorage.getItem('wsFit')==='1';}catch(e){}
+function wsFitApply(){
+  var t=wsTerm(),b=document.getElementById('fit');
+  if(b){b.hidden=!t;b.textContent=wsFit?'Full size text':'Fit to width';}
+  if(!t)return;
+  t.style.fontSize='';
+  if(!wsFit)return;
+  var cs=getComputedStyle(t),pad=(parseFloat(cs.paddingLeft)||0)+(parseFloat(cs.paddingRight)||0);
+  var w=t.clientWidth-pad,s=t.scrollWidth-pad;
+  if(w>0&&s>w)t.style.fontSize=Math.max(4,Math.floor(parseFloat(cs.fontSize)*w/s*10)/10)+'px';
+}
+function wsFitToggle(){wsFit=!wsFit;try{localStorage.setItem('wsFit',wsFit?'1':'0');}catch(e){}wsFitApply();if(wsFollow)wsToEnd();}
+function wsToEnd(){wsFollow=true;wsFitApply();var t=wsTerm();if(t)t.scrollTop=t.scrollHeight;wsPaused();}
 document.addEventListener('DOMContentLoaded',wsToEnd);
 // Scrolling does not bubble: caught on its way down.
 document.addEventListener('scroll',function(e){
@@ -93,7 +109,7 @@ document.addEventListener('scroll',function(e){
 },true);
 // The box is a share of the window's height: turned or resized, one that
 // was at its end is put there again.
-window.addEventListener('resize',function(){if(wsFollow)wsToEnd();});
+window.addEventListener('resize',function(){if(wsFollow)wsToEnd();else wsFitApply();});
 function wsTyping(){var t=document.querySelector('textarea');return t&&(t.value!==''||document.activeElement===t);}
 function wsLive(url,ms){
   var flying=false,asked=0,shown=0;
@@ -289,6 +305,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <div id="scr" data-live="always">
 {{if .Screen}}<div class="sec">Its screen now <span class="d">(scroll up for what came before)</span></div><div class="box term">{{.Screen}}</div>{{end}}
 </div>
+<button type="button" id="fit" hidden onclick="wsFitToggle()">Fit to width</button>
 <div id="paused" hidden>Not following while you read further up.<button type="button" onclick="wsToEnd();if(window.wsNow)wsNow(true)">Back to the end</button></div>
 <div id="chips" data-live="idle"><div class="chips">
 {{range .Actions}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Row.Key}}"><input type="hidden" name="a" value="{{.A}}"><button>{{.Label}}</button></form>{{end}}
