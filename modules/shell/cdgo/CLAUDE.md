@@ -21,10 +21,23 @@ You are running inside a bubblewrap (bwrap) sandbox. Its /tmp is a private tmpfs
 - Containers only have UID 0. Images that switch to another user (postgres, redis's default entrypoint, gosu/su-exec) fail with `chown: Invalid argument`; work around with `--user 0` and `--entrypoint`.
 - All containers are stopped when the sandbox exits.
 
+## Tests and builds: only what your change touches
+
+This machine is the user's laptop, and dozens of sessions share it. A full test suite or a full build in one sandbox makes it unusable for them. CI runs everything on every push: lean on it.
+
+- Run only the tests of what you changed: the package you edited and the tests that cover it directly (`go test ./pkg/foo/...`, `go test -run 'TestName' ./pkg/foo`). Never `go test ./...`, `make test`, `make test-all` or the like at the top of a large repository.
+- Never run a whole suite of slow tests: all integration tests, all end-to-end tests, all conformance or certification tests (for example the components-contrib certification tests), all components of one kind. Run the one test or the one component your change is about, by name, and leave the rest to CI.
+- Build only what you need: the one binary or package (`go build ./cmd/daprd`, `go vet ./pkg/foo/...`), not every binary, and not again when nothing it is made from changed.
+- Lint the same way: `golangci-lint run ./pkg/foo/...`, not `./...`, in a large repository.
+- One heavy command at a time, in the foreground. Do not start builds or test runs in parallel, do not loop a test to look for flakes more than a few times, and do not use `-count` above 3 or `-race` on more than the packages you changed.
+- Before a run you expect to take more than about five minutes or to use every core, stop and think whether CI would tell you the same. If it would, say in your brief that it is left to CI, and name the test.
+- When a failure in CI is what you are fixing, run that failing test, not its whole job.
+- In `## How it was checked` of a brief, say exactly which tests you ran and which you left to CI. "Left to CI" is an honest answer, not a gap.
+
 ## Go
 
 - The Go module cache (`~/go/pkg/mod`) and build cache (`~/.cache/go-build`) are shared by every sandbox and kept across restarts. Use them as they are: never set `GOPATH`, `GOMODCACHE`, `GOCACHE` or `GOFLAGS=-modcacherw` to somewhere of your own (such as `/tmp`), which downloads and unpacks every module again and fills the disk. Never delete or edit anything in them, and never run `go clean -modcache` or `go clean -cache`.
-- Run `golangci-lint run ./...` when editing Go files to catch lint issues early.
+- Run `golangci-lint run` on the packages you edited to catch lint issues early (see Tests and builds).
 - Do not over-comment code. Only add comments where the logic is not self-evident.
 
 ## Dapr
@@ -32,9 +45,9 @@ You are running inside a bubblewrap (bwrap) sandbox. Its /tmp is a private tmpfs
 When working on Dapr repositories:
 
 - Integration tests: `go test -v --race --tags integration ./tests/integration/. --focus <TestNameRegex>`
-  Use `--focus` to target specific test names rather than running the full suite.
-- Run integration tests when your changes need verification beyond unit tests.
-- Custom compile Dapr binaries (daprd, placement, scheduler, sentry, operator, injector)
+  Always use `--focus` with the names of the tests your change is about. Never run the full suite: CI does.
+- Run the one or two integration tests that cover your change when unit tests cannot show it works. Leave the rest, and all certification and conformance tests of components-contrib beyond the one component you changed, to CI.
+- Custom compile only the Dapr binaries the test uses (of daprd, placement, scheduler, sentry, operator, injector)
   for integration tests using a unique output path so parallel runs do not interfere
   with each other. For example:
   `go build -tags allcomponents -o /tmp/daprd-<unique> ./cmd/daprd`
