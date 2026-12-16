@@ -492,14 +492,7 @@ func TestInbox(t *testing.T) {
 		return p
 	}
 	commit := func(p *ghPR, h int, checks string) {
-		p.Commits.Nodes = make([]struct {
-			Commit struct {
-				CommittedDate     time.Time `json:"committedDate"`
-				StatusCheckRollup *struct {
-					State string `json:"state"`
-				} `json:"statusCheckRollup"`
-			} `json:"commit"`
-		}, 1)
+		p.Commits.Nodes = make([]ghCommitNode, 1)
 		p.Commits.Nodes[0].Commit.CommittedDate = at(h)
 		p.Commits.Nodes[0].Commit.StatusCheckRollup = &struct {
 			State string `json:"state"`

@@ -22,12 +22,17 @@ import (
 
 // prPulse is where one open pull request stands, as one GitHub read saw it.
 type prPulse struct {
-	URL      string `json:"url"`
-	Title    string `json:"title,omitempty"`
-	Mine     bool   `json:"mine,omitempty"` // the user wrote it
-	Author   string `json:"author,omitempty"`
-	HeadRef  string `json:"head_ref,omitempty"`
-	Head     string `json:"head,omitempty"`   // its newest commit
+	URL     string `json:"url"`
+	Title   string `json:"title,omitempty"`
+	Mine    bool   `json:"mine,omitempty"` // the user wrote it
+	Author  string `json:"author,omitempty"`
+	HeadRef string `json:"head_ref,omitempty"`
+	Head    string `json:"head,omitempty"` // its newest commit
+	// Its newest commit that is work on it: not a merge of the base
+	// branch into it (github.go, work). And the one of those at which
+	// its checks were last seen to pass, kept from read to read.
+	Work     string `json:"work,omitempty"`
+	Green    string `json:"green,omitempty"`
 	Checks   string `json:"checks,omitempty"` // that commit's check rollup
 	Conflict bool   `json:"conflict,omitempty"`
 	// GitHub had not worked out whether it conflicts (it does that again
@@ -59,6 +64,7 @@ func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 			}
 			p := prPulse{URL: pr.URL, Title: pr.Title, Mine: own, Author: pr.Author.Login, HeadRef: pr.HeadRefName,
 				Head: pr.HeadRefOid, Conflict: pr.Mergeable == "CONFLICTING", MergeUnknown: pr.Mergeable == "UNKNOWN"}
+			p.Work, _ = pr.work()
 			for _, t := range pr.ReviewThreads.Nodes {
 				for _, c := range t.First.Nodes {
 					if id, err := strconv.ParseInt(c.ID, 10, 64); err == nil && t.IsResolved {
@@ -66,8 +72,8 @@ func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 					}
 				}
 			}
-			if n := pr.Commits.Nodes; len(n) > 0 && n[0].Commit.StatusCheckRollup != nil {
-				p.Checks = n[0].Commit.StatusCheckRollup.State
+			if _, checks := pr.newest(); checks != "" {
+				p.Checks = checks
 			}
 			p.OtherAt, p.OtherWho, p.OtherOn = activity(pr, func(a ghActor) bool {
 				return !strings.EqualFold(a.Login, me) && !isBot(a)
@@ -77,10 +83,7 @@ func pulses(requested, mine, reviewed ghResult) map[string]prPulse {
 			if reviewedByUser {
 				mineAt, _, how := activity(pr, func(a ghActor) bool { return strings.EqualFold(a.Login, me) })
 				authorAt, _, _ := activity(pr, func(a ghActor) bool { return strings.EqualFold(a.Login, pr.Author.Login) })
-				var committed time.Time
-				if n := pr.Commits.Nodes; len(n) > 0 {
-					committed = n[0].Commit.CommittedDate
-				}
+				_, committed := pr.work()
 				if !mineAt.IsZero() && !committed.After(mineAt) && !authorAt.After(mineAt) {
 					if how == "" {
 						how = "COMMENTED"
@@ -130,13 +133,17 @@ func diffPulses(old, now map[string]prPulse, gh ghCache, at time.Time) []prEvent
 			switch {
 			case failing(n.Checks) && (!failing(o.Checks) || o.Head != n.Head):
 				add(pr, n.URL+"/checks", "CI failed")
-			case n.Checks == "SUCCESS" && (o.Checks != "SUCCESS" || o.Head != n.Head):
+			// Not again for the same work, when only the base branch
+			// was merged in since it last passed.
+			case n.Checks == "SUCCESS" && (o.Checks != "SUCCESS" || o.Head != n.Head) && (n.Work == "" || o.Green != n.Work):
 				add(pr, n.URL+"/checks", "CI passed")
 			}
 			if n.Conflict && !o.Conflict {
 				add(pr, n.URL, "it now conflicts with its base branch")
 			}
-		} else if o.Head != "" && n.Head != o.Head {
+		} else if o.Head != "" && n.Head != o.Head && (n.Work == "" || o.Work == "" || n.Work != o.Work) {
+			// The base branch merged in, by a bot or by hand, is not
+			// new commits to look at: the work is what it was.
 			add(pr, n.URL+"/files", "@"+n.Author+" pushed new commits")
 		}
 		if n.OtherAt.After(o.OtherAt) && n.OtherWho != "" {
@@ -496,6 +503,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		// is raised once instead.
 		evs := standing(stillOpen(fresh), gh.Fetched)
 		if prw.Pulses != nil {
+			carryGreen(prw.Pulses, fresh)
 			evs = diffPulses(prw.Pulses, stillOpen(fresh), gh, gh.Fetched)
 		}
 		// A pull request that was on one that has merged is told so at
@@ -765,4 +773,17 @@ func maps2(a, b map[string]prPulse) map[string]prPulse {
 		out[k] = v
 	}
 	return out
+}
+
+// carryGreen notes, on what was just read, the work at which each pull
+// request's checks were last seen to pass: now, or as the read before had
+// it. In the read before it stays as it was, for comparing.
+func carryGreen(old, fresh map[string]prPulse) {
+	for pr, n := range fresh {
+		n.Green = old[pr].Green
+		if n.Checks == "SUCCESS" && n.Work != "" {
+			n.Green = n.Work
+		}
+		fresh[pr] = n
+	}
 }

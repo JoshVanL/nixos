@@ -931,6 +931,13 @@ workspace.`,
 			// first: it reads every file, and the state must not be held
 			// that long.
 			d, _ := loadDeclared(filepath.Join(root, task))
+			// Only work to be pushed is verified. A review or replies are
+			// words the user reads in full before posting, and once they
+			// are posted or the work is pushed there is nothing left to
+			// check: the task then declares no push.
+			if len(d.Push) == 0 {
+				return fmt.Errorf("%s has nothing staged to push, so there is nothing to verify: only work to commit and push is verified (a review or replies are read by the user as they post them, and what is already out is past checking). Do not ask again for this", task)
+			}
 			rec := verifyRec{Task: task, ID: newCheck(),
 				Quick: stagedPrint(filepath.Join(root, task), d, false), Deep: stagedPrint(filepath.Join(root, task), d, true)}
 			asked := ""

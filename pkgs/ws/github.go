@@ -121,7 +121,7 @@ const ghQuery = `query($q: String!) {
       reviews(last: 20) { nodes { author { login __typename } state submittedAt } }
       comments(last: 20) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 30) { nodes { isResolved first: comments(first: 5) { nodes { fullDatabaseId } } comments(last: 1) { nodes { author { login __typename } createdAt } } } }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      commits(last: 6) { nodes { commit { oid committedDate parents { totalCount } statusCheckRollup { state } } } }
     } }
   }
 }`
@@ -182,14 +182,7 @@ type ghPR struct {
 		} `json:"nodes"`
 	} `json:"reviewThreads"`
 	Commits struct {
-		Nodes []struct {
-			Commit struct {
-				CommittedDate     time.Time `json:"committedDate"`
-				StatusCheckRollup *struct {
-					State string `json:"state"`
-				} `json:"statusCheckRollup"`
-			} `json:"commit"`
-		} `json:"nodes"`
+		Nodes []ghCommitNode `json:"nodes"`
 	} `json:"commits"`
 }
 
@@ -441,16 +434,7 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 	other := func(me string) func(ghActor) bool {
 		return func(a ghActor) bool { return !strings.EqualFold(a.Login, me) && !isBot(a) }
 	}
-	lastCommit := func(pr ghPR) (time.Time, string) {
-		if n := pr.Commits.Nodes; len(n) > 0 {
-			c := n[0].Commit
-			if c.StatusCheckRollup != nil {
-				return c.CommittedDate, c.StatusCheckRollup.State
-			}
-			return c.CommittedDate, ""
-		}
-		return time.Time{}, ""
-	}
+	lastCommit := func(pr ghPR) (time.Time, string) { return pr.newest() }
 
 	// Review requested from the user personally.
 	me := requested.Data.Viewer.Login
@@ -500,7 +484,8 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 	me = reviewed.Data.Viewer.Login
 	for _, pr := range reviewed.Data.Search.Nodes {
 		mineAt, _, _ := activity(pr, is(me))
-		committed, _ := lastCommit(pr)
+		// A merge of the base branch is no new work to review.
+		_, committed := pr.work()
 		authorAt, _, _ := activity(pr, is(pr.Author.Login))
 		switch {
 		case committed.After(mineAt) && !committed.Before(authorAt):
@@ -639,4 +624,48 @@ func ghSearchKept(tok, q string, out *ghResult, now time.Time, ask func(tok, que
 	ghKeep.m[key] = ghKept{glance: string(glance), at: now, full: full}
 	ghKeep.Unlock()
 	return nil
+}
+
+// newest is when a pull request's newest commit was made, and the state
+// of its checks. GitHub gives the last few commits, oldest first.
+func (pr ghPR) newest() (time.Time, string) {
+	n := pr.Commits.Nodes
+	if len(n) == 0 {
+		return time.Time{}, ""
+	}
+	c := n[len(n)-1].Commit
+	if c.StatusCheckRollup != nil {
+		return c.CommittedDate, c.StatusCheckRollup.State
+	}
+	return c.CommittedDate, ""
+}
+
+// work is a pull request's newest commit that is work on it, and when it
+// was made: merges of the base branch into it, by a bot or by hand, are
+// passed over, as they bring nothing to review. With nothing but merges
+// among the last few, it is the oldest of those.
+func (pr ghPR) work() (oid string, at time.Time) {
+	n := pr.Commits.Nodes
+	for i := len(n) - 1; i >= 0; i-- {
+		if c := n[i].Commit; c.Parents.TotalCount < 2 || i == 0 {
+			return c.OID, c.CommittedDate
+		}
+	}
+	return "", time.Time{}
+}
+
+// ghCommitNode is one commit of a pull request, as GitHub gives it.
+type ghCommitNode struct {
+	Commit struct {
+		OID           string    `json:"oid"`
+		CommittedDate time.Time `json:"committedDate"`
+		// Two for a merge: the base branch brought in, by a bot or by
+		// hand, which is not new work.
+		Parents struct {
+			TotalCount int `json:"totalCount"`
+		} `json:"parents"`
+		StatusCheckRollup *struct {
+			State string `json:"state"`
+		} `json:"statusCheckRollup"`
+	} `json:"commit"`
 }

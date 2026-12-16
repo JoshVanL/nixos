@@ -638,3 +638,70 @@ func TestAnimals(t *testing.T) {
 		t.Fatalf("%d lines against %d:\n%s", len(moving), len(plain), strings.Join(moving, "\n"))
 	}
 }
+
+// A merge of the base branch into a pull request, by a bot or by hand, is
+// not new work: it asks for no new review, and its checks passing again
+// is no news.
+func TestBaseMergeIsNoNews(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	node := func(oid string, h, parents int) ghCommitNode {
+		var n ghCommitNode
+		n.Commit.OID, n.Commit.CommittedDate = oid, t0.Add(time.Duration(h)*time.Hour)
+		n.Commit.Parents.TotalCount = parents
+		return n
+	}
+	var pr ghPR
+	pr.Commits.Nodes = []ghCommitNode{node("a", 1, 1), node("b", 2, 1), node("m1", 5, 2), node("m2", 6, 2)}
+	if oid, at := pr.work(); oid != "b" || !at.Equal(t0.Add(2*time.Hour)) {
+		t.Fatalf("work: %s %s", oid, at)
+	}
+	if at, _ := pr.newest(); !at.Equal(t0.Add(6 * time.Hour)) {
+		t.Fatalf("newest: %s", at)
+	}
+	pr.Commits.Nodes = []ghCommitNode{node("m0", 1, 2), node("m1", 5, 2)}
+	if oid, _ := pr.work(); oid != "m0" {
+		t.Fatalf("nothing but merges: %s", oid)
+	}
+	if oid, at := (ghPR{}).work(); oid != "" || !at.IsZero() {
+		t.Fatal("work where there are no commits")
+	}
+
+	what := func(old, now map[string]prPulse) string {
+		carryGreen(old, now)
+		var out []string
+		for _, e := range diffPulses(old, now, ghCache{}, t0) {
+			out = append(out, e.What)
+		}
+		return strings.Join(out, "; ")
+	}
+	theirs := func(head, work string) map[string]prPulse {
+		return map[string]prPulse{"o/r#1": {URL: "u", Author: "ann", Head: head, Work: work}}
+	}
+	if got := what(theirs("b", "b"), theirs("m1", "b")); got != "" {
+		t.Errorf("the base merged into someone's pull request: %q", got)
+	}
+	if got := what(theirs("b", "b"), theirs("m1", "c")); !strings.Contains(got, "pushed new commits") {
+		t.Errorf("new work under a merge: %q", got)
+	}
+	if got := what(theirs("b", ""), theirs("c", "c")); !strings.Contains(got, "pushed new commits") {
+		t.Errorf("a read from before work was known: %q", got)
+	}
+	mine := func(head, work, checks, green string) map[string]prPulse {
+		return map[string]prPulse{"o/r#2": {URL: "u", Mine: true, Head: head, Work: work, Checks: checks, Green: green}}
+	}
+	// Green, then the base merged in: pending, then green again.
+	pending := mine("m1", "b", "PENDING", "")
+	if got := what(mine("b", "b", "SUCCESS", "b"), pending); got != "" || pending["o/r#2"].Green != "b" {
+		t.Errorf("while its checks run again: %q %+v", got, pending)
+	}
+	if got := what(pending, mine("m1", "b", "SUCCESS", "")); got != "" {
+		t.Errorf("passing again after a merge of the base: %q", got)
+	}
+	if got := what(pending, mine("m1", "b", "FAILURE", "")); got != "CI failed" {
+		t.Errorf("failing after a merge of the base: %q", got)
+	}
+	// New work that passes is news.
+	if got := what(mine("c", "c", "PENDING", "b"), mine("c", "c", "SUCCESS", "")); got != "CI passed" {
+		t.Errorf("new work passing: %q", got)
+	}
+}
