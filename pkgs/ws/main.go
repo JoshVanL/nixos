@@ -2458,7 +2458,9 @@ gave as your next step.`,
 					return fmt.Errorf("ws push asks you to confirm what it commits and pushes, so it runs only on a terminal")
 				}
 				printBrief(os.Stdout, dir, "")
-				pushed, err := pushWorkspace(dir, d.Push, os.Stdin, os.Stdout, sc)
+				marked := toResolve(dir)
+				resolveNotice(os.Stdout, marked)
+				pushed, left, heads, err := pushWorkspaceAll(dir, d.Push, os.Stdin, os.Stdout, sc, resolveKey(marked))
 				if len(pushed) > 0 {
 					// So that it moves its status on and watches CI.
 					text := "[ws] The user committed and pushed: " + strings.Join(pushed, "; ") + ". Your branch is at that commit now. Say where this stands with ws status."
@@ -2466,15 +2468,27 @@ gave as your next step.`,
 						fmt.Printf("%sThe session was not told (%s): tell it, or its status stays as it was.%s\n", dim, e, reset)
 					}
 				}
-				// What was drafted to post is the next thing, and its row
-				// may still say push.
-				if err == nil && sc == nil && stagedForGitHub(dir) {
-					fmt.Printf("\n%s also has something drafted to post: P on its row, or ws post <pull request>.\n", name)
-				}
 				// All of it pushed: the row leaves the list now, not when
 				// its session has said so.
 				if err == nil && len(pushed) == len(d.Push) {
 					setAside(statePath, name)
+				}
+				// The threads the change settles, once the whole of it is
+				// out: a fix that is half pushed settles nothing yet. Last,
+				// as it waits on GitHub; and also when everything was out
+				// already, so that a run that could not resolve them can
+				// be made again.
+				switch {
+				case len(marked) == 0:
+				case err == nil && left == 0 && len(heads) > 0:
+					resolveMarked(os.Stdout, dir, marked, heads)
+				case len(pushed) > 0:
+					fmt.Printf("No review thread was resolved: not all of it was pushed. Run ws push again when the rest is out.\n")
+				}
+				// What was drafted to post is the next thing, and its row
+				// may still say push.
+				if err == nil && sc == nil && stagedForGitHub(dir) {
+					fmt.Printf("\n%s also has something drafted to post: P on its row, or ws post <pull request>.\n", name)
 				}
 				return err
 			},

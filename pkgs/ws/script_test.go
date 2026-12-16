@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -481,5 +482,79 @@ func TestColourDiff(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in %q", want, got)
 		}
+	}
+}
+
+// A session marks the threads its pushed change settles; ws resolves
+// those, once each, and a reply to one is still posted.
+func TestResolveOnPush(t *testing.T) {
+	dir := t.TempDir()
+	text := "Notes for the user.\n\n" +
+		"https://github.com/o/r/pull/7#discussion_r101 (the nil check)\nresolve: on push\nAdded the check.\n\n" +
+		"https://github.com/o/r/pull/7#discussion_r102\nresolve: on push\n\n" +
+		"https://github.com/o/r/pull/7#discussion_r103\nNot changing this: resolve: on push is for fixes.\n\n" +
+		"https://github.com/o/r/pull/7#discussion_r104 (same thread as 101)\nResolve: on push.\nAnd here.\n\n" +
+		"https://github.com/o/r/pull/7\nresolve: on push\nAll done.\n"
+	if err := os.WriteFile(filepath.Join(dir, "replies-r-7.md"), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ds := findDrafts(dir, "")
+	if len(ds) != 4 || ds[0].Body != "Added the check." || !ds[0].Resolve || ds[1].Thread != 103 || ds[1].Resolve || ds[3].Thread != 0 {
+		t.Fatalf("drafts to post: %+v", ds)
+	}
+	// Resolved on GitHub since, and its reply is still wanted.
+	if got := stillWanted(ds, map[string][]int64{"o/r#7": {101, 103}}); len(got) != 3 || got[0].Thread != 101 {
+		t.Fatalf("still wanted: %+v", got)
+	}
+	marked := toResolve(dir)
+	if len(marked) != 3 || marked[0].Thread != 101 || marked[1].Thread != 102 || marked[2].Thread != 104 {
+		t.Fatalf("to resolve: %+v", marked)
+	}
+	var notice bytes.Buffer
+	resolveNotice(&notice, marked)
+	if s := notice.String(); !strings.Contains(s, "3 review threads") || !strings.Contains(s, "pull/7#discussion_r101  (the nil check)") {
+		t.Fatalf("notice: %s", s)
+	}
+
+	ask, do := askReviewThreads, resolveThread
+	defer func() { askReviewThreads, resolveThread = ask, do }()
+	heads := []string{pushHead("https://github.com/Fork/r", "Fix-7")}
+	askReviewThreads = func(pr string) ([]reviewThread, string, error) {
+		return []reviewThread{{ID: "T1", Comments: []int64{101}}, {ID: "T2", Comments: []int64{102}}}, "fork/r:fix-7", nil
+	}
+	var resolved []string
+	resolveThread = func(id string) error {
+		if id == "T1" {
+			return fmt.Errorf("no")
+		}
+		resolved = append(resolved, id)
+		return nil
+	}
+	// A push to another branch resolves nothing.
+	var out bytes.Buffer
+	if n := resolveMarked(&out, dir, marked, []string{"fork/r:other"}); n != 0 || len(resolved) != 0 || !strings.Contains(out.String(), "not to its branch") {
+		t.Fatalf("another branch: %d %v %s", n, resolved, out.String())
+	}
+	// One GitHub does not have is said, and one that fails does not stop the rest.
+	out.Reset()
+	if n := resolveMarked(&out, dir, marked, heads); n != 1 || resolved[0] != "T2" || !strings.Contains(out.String(), "Not resolved (no)") || !strings.Contains(out.String(), "no such thread") {
+		t.Fatalf("resolved %d %v: %s", n, resolved, out.String())
+	}
+	// What was resolved is not named again; what failed is, and is tried again.
+	left := toResolve(dir)
+	if len(left) != 2 || left[0].Thread != 101 || left[1].Thread != 104 || resolveKey(left) == resolveKey(marked) {
+		t.Fatalf("left: %+v", left)
+	}
+	askReviewThreads = func(pr string) ([]reviewThread, string, error) {
+		return []reviewThread{{ID: "T1", Comments: []int64{101, 104}}}, "fork/r:fix-7", nil
+	}
+	resolveThread = func(id string) error { resolved = append(resolved, id); return nil }
+	if n := resolveMarked(&out, dir, left, heads); n != 1 || len(resolved) != 2 || resolved[1] != "T1" || len(toResolve(dir)) != 0 {
+		t.Fatalf("second run: %d %v %+v", n, resolved, toResolve(dir))
+	}
+
+	got, head, err := parseReviewThreads([]byte(`{"data":{"repository":{"pullRequest":{"headRefName":"Fix-7","headRepository":{"nameWithOwner":"Fork/r"},"reviewThreads":{"nodes":[{"id":"T9","isResolved":true,"comments":{"nodes":[{"fullDatabaseId":"4574618995"}]}}]}}}}}`))
+	if err != nil || len(got) != 1 || got[0].ID != "T9" || !got[0].Resolved || got[0].Comments[0] != 4574618995 || head != heads[0] {
+		t.Fatalf("%+v %q %v", got, head, err)
 	}
 }

@@ -39,14 +39,25 @@ type draft struct {
 	File    string
 	Context string // filled in when posting: who said what, where
 	Skip    string // filled in when posting: why it is not offered
+	// The session says its pushed change settles the thread: ws resolves
+	// it after the push (resolve.go). Written as "resolve: on push" on
+	// the line after the link.
+	Resolve bool
 }
 
 var draftLink = regexp.MustCompile(`^\s*(?:[-*]\s+|#+\s+)?<?https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:#(discussion_r|issuecomment-)(\d+))?>?\s*(?:\((.*)\))?\s*:?\s*$`)
 
+// draftResolve is the line that asks for a thread to be resolved on push.
+var draftResolve = regexp.MustCompile(`(?i)^resolve:\s*on push\.?$`)
+
 var draftLabel = regexp.MustCompile(`(?i)^\**(reply|response|comment)\**:\**$`)
 
 // parseDrafts reads the drafts in one file.
-func parseDrafts(file, text string) []draft {
+func parseDrafts(file, text string) []draft { return parseDraftsAll(file, text, false) }
+
+// parseDraftsAll also gives, when asked, the drafts with no text: a thread
+// to resolve on push that gets no reply.
+func parseDraftsAll(file, text string, empty bool) []draft {
 	var out []draft
 	var cur *draft
 	var body []string
@@ -58,7 +69,7 @@ func parseDrafts(file, text string) []draft {
 			if first, rest, ok := strings.Cut(cur.Body, "\n"); ok && draftLabel.MatchString(strings.TrimSpace(first)) {
 				cur.Body = strings.TrimSpace(rest)
 			}
-			if cur.Body != "" {
+			if cur.Body != "" || (empty && cur.Resolve && cur.Thread != 0) {
 				out = append(out, *cur)
 			}
 		}
@@ -81,6 +92,8 @@ func parseDrafts(file, text string) []draft {
 			continue
 		}
 		switch {
+		case !fenced && draftResolve.MatchString(t) && strings.TrimSpace(strings.Join(body, "")) == "":
+			cur.Resolve = true
 		case strings.HasPrefix(t, "<!-- reply"):
 			fenced, body = true, nil
 		case t == "<!-- end -->":
@@ -98,7 +111,9 @@ func parseDrafts(file, text string) []draft {
 // findDrafts reads the drafts for a pull request from the Markdown files of
 // a workspace: at its top and in the folders a session made beside the
 // clones (replies/, a project's pr/replies/), but not inside a clone.
-func findDrafts(dir, pr string) []draft {
+func findDrafts(dir, pr string) []draft { return findDraftsAll(dir, pr, false) }
+
+func findDraftsAll(dir, pr string, empty bool) []draft {
 	var out []draft
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -122,7 +137,7 @@ func findDrafts(dir, pr string) []draft {
 		if err != nil {
 			return nil
 		}
-		for _, d := range parseDrafts(path, string(b)) {
+		for _, d := range parseDraftsAll(path, string(b), empty) {
 			if pr == "" || strings.EqualFold(d.PR, pr) {
 				out = append(out, d)
 			}
@@ -823,7 +838,8 @@ func resolvedIn(asked map[string]prThreads, pulses ...map[string]prPulse) map[st
 func stillWanted(ds []draft, resolved map[string][]int64) []draft {
 	var out []draft
 	for _, d := range ds {
-		if d.Thread == 0 || !slices.Contains(resolved[strings.ToLower(d.PR)], d.Thread) {
+		// One the session had resolved by its push is still answered.
+		if d.Thread == 0 || d.Resolve || !slices.Contains(resolved[strings.ToLower(d.PR)], d.Thread) {
 			out = append(out, d)
 		}
 	}

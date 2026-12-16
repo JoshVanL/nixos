@@ -88,6 +88,7 @@ When you draft replies to review comments on a pull request, write them to a Mar
 
 - One reply per thread: a line with only the thread's link (`https://github.com/<owner>/<repo>/pull/<n>#discussion_r<id>`, optionally followed by a short label in parentheses), then the reply text on the following lines.
 - A comment on the pull request itself: the same, with the pull request's plain link (`https://github.com/<owner>/<repo>/pull/<n>`).
+- To have a review thread resolved when your fix is pushed, write `resolve: on push` on the line after its link, with or without a reply under it. `ws push` names those threads before Josh's yes and resolves them once everything is pushed. Mark a thread only when the change you staged settles it fully. Never mark one you answer without changing anything, one where you disagree or ask something back, or one whose reviewer asked for more than you did: those stay open for the reviewer. A mark on the pull request's plain link does nothing.
 - The text runs to the next link or Markdown heading. If a reply needs a heading inside it, put the text between `<!-- reply -->` and `<!-- end -->` lines.
 - Write the reply exactly as it should appear, in Josh's voice. Notes for Josh go under a heading, not in a reply.
 

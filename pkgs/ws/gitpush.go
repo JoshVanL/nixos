@@ -142,6 +142,18 @@ func pushOver(url string) string {
 	return url
 }
 
+// pushHead names a branch of a repository on GitHub, as a pull request's
+// head is named: "owner/repo:branch" in lower case.
+func pushHead(url, branch string) string {
+	repo := url
+	for _, re := range []*regexp.Regexp{sshGitHub, httpsGitHub} {
+		if m := re.FindStringSubmatch(url); m != nil {
+			repo = m[1]
+		}
+	}
+	return strings.ToLower(repo + ":" + branch)
+}
+
 // under reports whether path, with every link in it followed, lies in dir.
 func under(path, dir string) bool {
 	real, err := filepath.EvalSymlinks(path)
@@ -773,6 +785,17 @@ func colourDiff(text string, colour bool) string {
 // asks, and commits and pushes on yes. It returns what was pushed, for
 // telling the session, and an error when one could not be.
 func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writer, sc *script) (pushed []string, err error) {
+	pushed, _, _, err = pushWorkspaceAll(workspace, specs, in, out, sc, "")
+	return pushed, err
+}
+
+// pushWorkspaceAll also says how many were left (skipped, or not reached;
+// one with nothing to push is neither pushed nor left), and which branches
+// of which repositories are on the remote now as the clones have them
+// (heads, "owner/repo:branch" in lower case). also is what else the user's
+// yes stands for, so that an answer given to one thing is not taken for
+// another.
+func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.Writer, sc *script, also string) (pushed []string, left int, heads []string, err error) {
 	read := bufio.NewReader(in)
 	ask := func(prompt string) string {
 		fmt.Fprint(out, prompt)
@@ -800,6 +823,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			withNew := w.canNew()
 			if !commits && w.AheadAll == 0 && len(w.Untracked) == 0 && !w.NewBranch {
 				fmt.Fprintln(out, "Nothing to push: it has no changes, and the remote branch has every commit.")
+				heads = append(heads, pushHead(w.URL, spec.Branch))
 				return true
 			}
 			// What is sent is the commit the clone is at, whatever its
@@ -861,6 +885,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			}
 			if !plainYes && !withNew {
 				fmt.Fprintln(out, "Nothing to push but new files, and the session named no commit message for them.")
+				left++
 				failed++
 				return true
 			}
@@ -874,7 +899,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 					withNew = false
 				}
 			}
-			id := askID("push", spec.Clone, spec.Remote, spec.Branch, w.URL, w.was, w.base, w.tree, w.treeNew, strconv.Itoa(w.AheadAll), string(w.Text))
+			id := askID("push", spec.Clone, spec.Remote, spec.Branch, w.URL, w.was, w.base, w.tree, w.treeNew, strconv.Itoa(w.AheadAll), string(w.Text), also)
 			var choices []choice
 			if plainYes {
 				choices = append(choices, choice{"y", "Commit and push"})
@@ -912,6 +937,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 						note += " (its clone could not be given that commit: there, run `git fetch " + spec.Remote + " " + spec.Branch + "` and `git reset FETCH_HEAD`, which keeps the files)"
 					}
 					pushed = append(pushed, note)
+					heads = append(heads, pushHead(w.URL, spec.Branch))
 					return true
 				case a == "d" || a == "diff":
 					if err := w.stageNew(); err != nil {
@@ -920,6 +946,7 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 					w.showDiff(out, withNew)
 				case a == "n" || a == "no" || a == "":
 					fmt.Fprintln(out, "Skipped.")
+					left++
 					return true
 				case a == "q" || a == "quit":
 					return false
@@ -927,10 +954,10 @@ func pushWorkspace(workspace string, specs []pushSpec, in io.Reader, out io.Writ
 			}
 		}()
 		if !done {
-			return pushed, nil
+			return pushed, left + len(specs) - i, heads, nil
 		}
 	}
-	return pushed, nil
+	return pushed, left, heads, nil
 }
 
 // in runs git in the clone, jailed with its workspace, to read it.

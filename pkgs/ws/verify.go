@@ -280,8 +280,14 @@ func stagedPrint(dir string, d declared, deep bool) string {
 					whole = false // not read whole: not vouched for
 					return nil
 				}
-				for _, dr := range parseDrafts(path, string(b)) {
-					fmt.Fprintf(h, "draft %q %q %d %q\n", path, dr.PR, dr.Thread, dr.Body)
+				for _, dr := range parseDraftsAll(path, string(b), true) {
+					// The mark only where there is one: prints made before it
+					// existed stay as they were.
+					mark := ""
+					if dr.Resolve {
+						mark = " resolve"
+					}
+					fmt.Fprintf(h, "draft %q %q %d %q%s\n", path, dr.PR, dr.Thread, dr.Body, mark)
 				}
 				return nil
 			}
