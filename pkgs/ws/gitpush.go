@@ -674,23 +674,44 @@ func (w pushWork) lineUp(sha string) bool {
 }
 
 // showDiff shows what a yes would send. Through a pager on a terminal: it
-// can be long. Without colour, so that the pager can show every control
-// character as text: colour codes are enough to hide part of a line.
+// can be long. git is asked for no colour, and every control character in
+// what it prints is made visible (plain): colour codes written into a file
+// are enough to hide part of a line. The colours are then put on here, by
+// what each line is, so that the only codes the terminal gets are ws's.
 func (w pushWork) showDiff(out io.Writer, withNew bool) {
+	f, _ := out.(*os.File)
+	st, err := os.Stdout.Stat()
+	terminal := f == os.Stdout && err == nil && st.Mode()&os.ModeCharDevice != 0
+	var page bytes.Buffer
 	show := func(args ...string) {
-		cmd := w.git(append([]string{"-c", "core.pager=less -FX", "-c", "color.ui=never", "--paginate"}, args...)...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, out, out
-		_ = cmd.Run()
+		cmd := w.git(append([]string{"-c", "color.ui=never", "--no-pager"}, args...)...)
+		text, _ := cmd.CombinedOutput()
+		page.WriteString(colourDiff(plain(string(text)), terminal))
 	}
+	defer func() {
+		less, err := exec.LookPath("less")
+		if !terminal || err != nil {
+			_, _ = out.Write(page.Bytes())
+			return
+		}
+		// -R passes colours through, and only those; LESSSECURE takes
+		// away its shell, its editor and its files.
+		cmd := exec.Command(less, "-FXR")
+		cmd.Env = append(os.Environ(), "LESSSECURE=1", "LESS=", "LESSOPEN=", "LESSCLOSE=")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = &page, out, out
+		if cmd.Run() != nil {
+			_, _ = out.Write(page.Bytes())
+		}
+	}()
 	const safe = "--no-ext-diff"
 	after := "HEAD"
 	if w.tree != "" {
 		after = w.tree
-		fmt.Fprintf(out, "%sUncommitted, as y commits it:%s\n", bold, reset)
+		fmt.Fprintf(&page, "%sUncommitted, as y commits it:%s\n", bold, reset)
 		show("diff", safe, "--no-textconv", "HEAD", w.tree)
 	}
 	if withNew && w.treeNew != "" {
-		fmt.Fprintf(out, "%sThe new files, which only a commits besides:%s\n", bold, reset)
+		fmt.Fprintf(&page, "%sThe new files, which only a commits besides:%s\n", bold, reset)
 		show("diff", safe, "--no-textconv", after, w.treeNew)
 	}
 	if w.AheadAll > 0 {
@@ -700,19 +721,52 @@ func (w pushWork) showDiff(out io.Writer, withNew bool) {
 		// What the other branch brought is that branch's, and is counted
 		// in the total below, not shown commit by commit.
 		own, _ := w.out("", append([]string{"rev-list", "--count", "--first-parent"}, w.lacks...)...)
-		fmt.Fprintf(out, "%sCommits the remote lacks, along this branch (%s of %d; the rest came in through merges):%s\n", bold, own, w.AheadAll, reset)
+		fmt.Fprintf(&page, "%sCommits the remote lacks, along this branch (%s of %d; the rest came in through merges):%s\n", bold, own, w.AheadAll, reset)
 		show(append([]string{"log", "-p", "--stat", "--first-parent", "--diff-merges=remerge", safe, "--no-textconv"}, w.lacks...)...)
 	}
 	if after == "HEAD" && w.AheadAll == 0 {
 		if !withNew || w.treeNew == "" {
-			fmt.Fprintln(out, "Nothing to show: no uncommitted changes and no commits the remote lacks.")
+			fmt.Fprintln(&page, "Nothing to show: no uncommitted changes and no commits the remote lacks.")
 		}
 		return
 	}
 	// The whole of it, merges and all: nothing reaches the branch that is
 	// not counted here.
-	fmt.Fprintf(out, "%sIn all, against what %s has of this branch now:%s\n", bold, plain(w.Remote), reset)
+	fmt.Fprintf(&page, "%sIn all, against what %s has of this branch now:%s\n", bold, plain(w.Remote), reset)
 	show("diff", "--stat", "--stat-count=40", safe, "--no-textconv", w.base, after)
+}
+
+// colourDiff colours a diff, or a log with diffs, that holds no control
+// characters: added lines green, removed red, the place in the file cyan,
+// a file's and a commit's heading bold.
+func colourDiff(text string, colour bool) string {
+	if !colour {
+		return text
+	}
+	const cyan = "\033[36m"
+	var b strings.Builder
+	for line := range strings.SplitSeq(text, "\n") {
+		c := ""
+		switch {
+		case strings.HasPrefix(line, "+++ "), strings.HasPrefix(line, "--- "), strings.HasPrefix(line, "diff --"), strings.HasPrefix(line, "index "):
+			c = bold
+		case strings.HasPrefix(line, "commit "):
+			c = bold + yellow
+		case strings.HasPrefix(line, "@@"):
+			c = cyan
+		case strings.HasPrefix(line, "+"):
+			c = green
+		case strings.HasPrefix(line, "-"):
+			c = red
+		}
+		if c != "" && line != "" {
+			b.WriteString(c + line + reset)
+		} else {
+			b.WriteString(line)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // pushWorkspace walks the user through a workspace's pushes: shows each,

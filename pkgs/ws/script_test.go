@@ -464,3 +464,22 @@ func TestPushOver(t *testing.T) {
 		}
 	}
 }
+
+// A diff is coloured by ws, by what each line is, and only after what a
+// file could have put in it is made visible.
+func TestColourDiff(t *testing.T) {
+	in := plain("commit abc\n    a message\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old \x1b[2K\n+new\n same\n")
+	if strings.Contains(in, "\x1b") {
+		t.Fatal("a control character got through")
+	}
+	if got := colourDiff(in, false); got != in {
+		t.Fatalf("changed without colour: %q", got)
+	}
+	got := colourDiff(in, true)
+	for _, want := range []string{bold + yellow + "commit abc" + reset, bold + "--- a/f" + reset, bold + "+++ b/f" + reset,
+		"\033[36m@@ -1 +1 @@" + reset, red + "-old ?[2K" + reset, green + "+new" + reset, "\n same\n", "\n    a message\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in %q", want, got)
+		}
+	}
+}
