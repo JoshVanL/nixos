@@ -610,6 +610,12 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 	put(-1, "")
 	if len(top) == 0 {
 		put(-1, s.paint(bold+green, "Nothing needs you."))
+		if s.animate {
+			put(-1, "")
+			for _, l := range animalLines(s.frame, min(s.width, 100), s.seed) {
+				put(-1, s.paint(dim, l))
+			}
+		}
 	}
 	// On the phone nothing is posted or pushed (those take a y at a
 	// terminal), so there the list is in two: what can be done from it,

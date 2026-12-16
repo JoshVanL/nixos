@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,14 +36,20 @@ type ui struct {
 	warn    []string // workspaces left with two sandboxes
 	now     time.Time
 
-	sel       string // key of the selected row, which survives a refresh
-	top       int    // first line shown
-	width     int
-	height    int
-	all       bool   // list QUIET rows
-	view      string // which list: see screen.view
-	sessions  bool   // only workspaces and sessions that need the user
-	filter    string
+	sel      string // key of the selected row, which survives a refresh
+	top      int    // first line shown
+	width    int
+	height   int
+	all      bool   // list QUIET rows
+	view     string // which list: see screen.view
+	sessions bool   // only workspaces and sessions that need the user
+	filter   string
+	// The empty Inbox's animal: whether it shows, how far it has come and
+	// whether its timer runs.
+	calm      bool
+	frame     int
+	animating bool
+	seed      uint64 // which animals come, picked anew each time ws is opened
 	filtering bool   // typing the filter
 	help      bool   // the keys are shown
 	note      string // the result of the last action
@@ -84,6 +91,7 @@ type (
 	jobsMsg     []job
 	noteMsg     string
 	tickMsg     time.Time
+	animMsg     struct{}
 	reviewedMsg struct { // a `ws review` came back
 		pr   string
 		note noteMsg
@@ -105,6 +113,11 @@ func rowKey(r row) string {
 func (m ui) Init() tea.Cmd {
 	// The rows first: the slower lookups would only compete with them.
 	return tea.Batch(m.load(), tick())
+}
+
+// animTick moves the empty Inbox's animal on a step.
+func animTick() tea.Cmd {
+	return tea.Tick(70*time.Millisecond, func(time.Time) tea.Msg { return animMsg{} })
 }
 
 func tick() tea.Cmd {
@@ -515,6 +528,9 @@ func (m *ui) render() {
 		return (r.Parent == "" || !leads[r.Parent] || (m.view == "tree" && r.Kind == "github")) && (r.Level != quiet || m.all)
 	}
 	s.view, s.views = m.view, m.views
+	// Nothing in the Inbox: an animal crosses it, moved by its own timer.
+	m.calm = m.loaded && m.view == "inbox" && m.filter == "" && !slices.ContainsFunc(m.shown, listed)
+	s.animate, s.frame, s.seed = m.calm, m.frame, m.seed
 	s.project = m.inProject
 	s.progress = progressOf(m.w.statePath, m.now)
 	if m.view == "tree" {
@@ -598,7 +614,24 @@ func (m *ui) render() {
 	}
 }
 
+// Update handles a message, and sets the empty Inbox's animal going the
+// moment the Inbox is found empty, not at the next round.
 func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	n, ok := next.(ui)
+	if !ok || !n.calm || n.animating {
+		return next, cmd
+	}
+	n.animating = true
+	if n.seed == 0 {
+		// Already in view: it does not have to walk in from the edge.
+		n.seed, n.frame = rand.Uint64()|1, animalStart
+		n.render()
+	}
+	return n, tea.Batch(cmd, animTick())
+}
+
+func (m ui) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -651,6 +684,14 @@ func (m ui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.render()
 		return m, m.load()
+	case animMsg:
+		if !m.calm {
+			m.animating = false
+			return m, nil
+		}
+		m.frame++
+		m.render()
+		return m, animTick()
 	case tickMsg:
 		cmds := []tea.Cmd{tick()}
 		if !m.loading {

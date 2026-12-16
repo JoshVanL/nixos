@@ -587,3 +587,54 @@ func TestBarUsage(t *testing.T) {
 		t.Error("a switch was not seen")
 	}
 }
+
+// The empty Inbox's animals: each crosses the field and leaves it, they
+// never draw outside it, and the list below does not move.
+func TestAnimals(t *testing.T) {
+	const width = 60
+	seen := map[string]bool{}
+	for step := 0; step < 2000; step++ {
+		ls := animalLines(step, width, 7)
+		if len(ls) != animalHeight {
+			t.Fatalf("step %d: %d lines", step, len(ls))
+		}
+		for _, l := range ls {
+			if len(l) > width || strings.ContainsAny(l, "`\t") {
+				t.Fatalf("step %d: %q", step, l)
+			}
+			for _, r := range l {
+				if r < 0x20 || r > 0x7e {
+					t.Fatalf("step %d: not ASCII: %q", step, l)
+				}
+			}
+		}
+		seen[strings.Join(ls, "\n")] = true
+	}
+	if !seen[strings.Repeat("\n", animalHeight-1)] || len(seen) < 200 {
+		t.Fatalf("%d pictures, and none empty: %v", len(seen), seen[strings.Repeat("\n", animalHeight-1)])
+	}
+	if got := animalLines(5, 10, 7); strings.Join(got, "") != "" {
+		t.Fatalf("drawn in a field too narrow: %q", got)
+	}
+	// Which comes is by chance: another first with another seed, each of
+	// them in time, and never the same twice running.
+	first, all := map[int]bool{}, map[int]bool{}
+	for seed := uint64(1); seed < 60; seed++ {
+		first[animalAt(0, seed)] = true
+	}
+	for n := 0; n < 300; n++ {
+		all[animalAt(n, 7)] = true
+		if animalAt(n, 7) == animalAt(n+1, 7) {
+			t.Fatalf("the same animal twice running, at %d", n)
+		}
+	}
+	if len(first) != len(animals) || len(all) != len(animals) {
+		t.Fatalf("first: %d of them, in all: %d", len(first), len(all))
+	}
+	// Only in the interactive list's empty Inbox.
+	plain, _ := screen{now: time.Now(), width: 80, view: "inbox"}.inbox(nil, nil)
+	moving, _ := screen{now: time.Now(), width: 80, view: "inbox", animate: true, frame: 40}.inbox(nil, nil)
+	if len(moving) != len(plain)+1+animalHeight || strings.TrimSpace(strings.Join(moving[len(plain):], "")) == "" {
+		t.Fatalf("%d lines against %d:\n%s", len(moving), len(plain), strings.Join(moving, "\n"))
+	}
+}

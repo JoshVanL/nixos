@@ -158,7 +158,12 @@ type screen struct {
 	phone bool
 
 	selected bool // the interactive list: the row at sel is highlighted
-	sel      int
+	// An empty Inbox of the interactive list has an animal cross it
+	// (animals.go): frame is how far it has come.
+	animate bool
+	frame   int
+	seed    uint64
+	sel     int
 }
 
 func (s screen) paint(colour, text string) string {
