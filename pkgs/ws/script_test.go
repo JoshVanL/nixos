@@ -558,3 +558,32 @@ func TestResolveOnPush(t *testing.T) {
 		t.Fatalf("%+v %q %v", got, head, err)
 	}
 }
+
+// The bar shows the live account's fullest limit from 75%, with its age
+// when the reading is old, and nothing for one too old to mean anything.
+func TestBarUsage(t *testing.T) {
+	now := time.Now()
+	acc := func(pct float64, age time.Duration) account {
+		return account{Live: true, Usage: &usage{Fetched: now.Add(-age), Limits: []limit{{Label: "week", Percent: pct}, {Label: "session", Percent: 10}}}}
+	}
+	if got := barUsage(acc(86, time.Minute), now); got != "week 86%" {
+		t.Errorf("%q", got)
+	}
+	if got := barUsage(acc(86, 2*time.Hour), now); !strings.HasPrefix(got, "week 86% (as of ") || strings.Count(got, "as of") != 1 {
+		t.Errorf("%q", got)
+	}
+	if got := barUsage(acc(86, 7*time.Hour), now) + barUsage(acc(40, time.Minute), now) + barUsage(account{Live: true}, now); got != "" {
+		t.Errorf("%q", got)
+	}
+	// A change of login is seen by the files it writes.
+	home := t.TempDir()
+	a := accounts{home: home}
+	if !a.changed().IsZero() {
+		t.Error("a login where there is none")
+	}
+	_ = os.MkdirAll(a.dir(), 0o700)
+	_ = os.WriteFile(filepath.Join(a.dir(), ".current"), []byte("x\n"), 0o600)
+	if a.changed().IsZero() {
+		t.Error("a switch was not seen")
+	}
+}

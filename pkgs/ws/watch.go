@@ -307,7 +307,8 @@ func watch(w world, home string) {
 		}
 	}
 	accs := accounts{home: home, whois: tokenOwner}
-	var usageAt time.Time
+	var usageAt, loginAt time.Time
+	var usageFresh bool
 	var usageText string
 	var jobs []job
 	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt, threadsAt time.Time
@@ -351,11 +352,25 @@ func watch(w world, home string) {
 		var notes []string
 		// The live account's usage, shown in the bar from 75% of any limit.
 		// Looked at every 5 minutes, but read anew only every usageEvery.
+		// Another login is live (ws account use, or a /login in a
+		// session): the figure shown is the last account's. It goes now,
+		// and the new one's is read anew, not taken from when it was
+		// last live.
+		maxAge := usageEvery
+		if at := accs.changed(); !at.Equal(loginAt) {
+			if !loginAt.IsZero() {
+				usageAt, usageText, usageFresh = time.Time{}, "", true
+			}
+			loginAt = at
+		}
+		if usageFresh {
+			maxAge = time.Minute
+		}
 		if now.Sub(usageAt) > 5*time.Minute {
-			usageAt = now
+			usageAt, usageFresh = now, false
 			go func() {
 				select {
-				case usageDone <- accs.list(usageEvery):
+				case usageDone <- accs.list(maxAge):
 				default:
 				}
 			}()
@@ -365,8 +380,8 @@ func watch(w world, home string) {
 			usageText = ""
 			notes = append(notes, wt.usageNotes(list)...)
 			for _, acc := range list {
-				if top, ok := acc.Usage.highest(); acc.Live && ok && top.Percent >= 75 {
-					usageText = fmt.Sprintf("%s %.0f%%", top.Label, top.Percent)
+				if acc.Live {
+					usageText = barUsage(acc, now)
 				}
 			}
 		default:

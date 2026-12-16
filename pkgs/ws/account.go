@@ -665,3 +665,28 @@ func resetTime(t, now time.Time) string {
 	}
 	return t.Format("Mon 02/01")
 }
+
+// changed is when the live login last changed hands: the later of the
+// live login's file and the note of which profile it is. Claude Code
+// rewrites the first when it refreshes a token, which is rare and costs
+// one reading.
+func (a accounts) changed() time.Time {
+	var at time.Time
+	for _, p := range []string{a.live(), filepath.Join(a.dir(), ".current")} {
+		if st, err := os.Stat(p); err == nil && st.ModTime().After(at) {
+			at = st.ModTime()
+		}
+	}
+	return at
+}
+
+// barUsage is the live account's usage for the bar: its fullest limit,
+// from 75%, with the reading's age when it is not a current one. "" below
+// that, and for a reading too old to say anything.
+func barUsage(acc account, now time.Time) string {
+	top, ok := acc.Usage.highest()
+	if !ok || top.Percent < 75 || acc.stale(now) {
+		return ""
+	}
+	return fmt.Sprintf("%s %.0f%%", top.Label, top.Percent) + acc.aged(now)
+}
