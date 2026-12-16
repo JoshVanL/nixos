@@ -349,3 +349,8 @@ func priSetOn(r row, st state) (level string, own bool) {
 	}
 	return "", false
 }
+
+// priColour is the colour a priority is shown in.
+func priColour(p string) string {
+	return map[string]string{priUrgent: bold + red, priHigh: yellow, priNormal: dim, priLow: dim}[p]
+}

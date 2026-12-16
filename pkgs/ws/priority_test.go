@@ -156,3 +156,20 @@ func TestPriorityReaches(t *testing.T) {
 		t.Fatalf("handed back: %+v", got)
 	}
 }
+
+// The Projects tab says each project's priority, normal as well.
+func TestProjectTagPriority(t *testing.T) {
+	for _, c := range []struct {
+		r    row
+		want string
+	}{
+		{row{Project: "p", Lead: true, Pri: priUrgent, PriSet: true}, "urgent"},
+		{row{Project: "p", Lead: true, Pri: priHigh}, "high~"},
+		{row{Project: "p", Lead: true, Pri: priNormal}, "normal"},
+		{row{Project: "p", Lead: true}, "normal"},
+	} {
+		if got := projectTag(c.r, nil); len(got) == 0 || got[0].text != c.want {
+			t.Errorf("%+v: %+v, want %s first", c.r, got, c.want)
+		}
+	}
+}

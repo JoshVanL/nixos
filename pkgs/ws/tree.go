@@ -540,7 +540,7 @@ func inboxSegs(r row, kids []row, step string) []seg {
 		segs = append([]seg{{risk + " risk", riskColour(risk)}}, segs...)
 	}
 	if tag := priTag(r); tag != "" {
-		segs = append([]seg{{tag, map[string]string{priUrgent: bold + red, priHigh: yellow, priLow: dim}[r.Pri]}}, segs...)
+		segs = append([]seg{{tag, priColour(r.Pri)}}, segs...)
 	}
 	if p := projectFor(r, kids); p != "" {
 		segs = append([]seg{{p, magenta}}, segs...)
@@ -969,7 +969,12 @@ func projectTag(r row, views []projectView) []seg {
 	}
 	own := r
 	own.WavesTotal = 0
-	out := append([]seg{{wave, dim}, {fmt.Sprintf("%d open", v.Open), dim}}, tag(own, nil)...)
+	// Its priority first, normal as well: this is where projects are ranked.
+	pri := priTag(r)
+	if pri == "" {
+		pri = priNormal
+	}
+	out := append([]seg{{pri, priColour(r.Pri)}, {wave, dim}, {fmt.Sprintf("%d open", v.Open), dim}}, tag(own, nil)...)
 	switch {
 	case v.PullsWaiting == 1:
 		out = append(out, seg{"1 PR needs you", yellow})
