@@ -182,11 +182,13 @@ The intake list holds them until each is turned into work or dropped.
   says that a project or task here is an issue or a project in Linear.
   `<what>` is an intake item's number (`ws link dapr-x 4 30`) or the
   item's address in full (`ws link dapr-x https://linear.app/...`), several
-  at once is fine. Run it: it runs at once, with no prompt, so tell Josh in
-  a line what you linked and why (`ws unlink <workspace> <item>` in his
+  at once is fine. Run it: a link is a change, so Claude Code asks Josh to
+  approve the command, and he says yes or no there. Say in
+  a line what you are linking and why (`ws unlink <workspace> <item>` in his
   shell takes one back).
-  Never tell him you cannot link, and never hand him the command to type:
-  not for a number, not for an address.
+  Never tell him you cannot link, and never hand him the command to type
+  himself, whether for a number or an address: run it and let him approve
+  it.
   Give a number bare (`4`, not `#4`): a `#` starts a comment in the shell,
   and the command would then do nothing.
   The link shows on the project (`ws project <name>`, `ws link`), takes the
