@@ -175,3 +175,29 @@ func TestIdledState(t *testing.T) {
 		t.Error("ws idle --now allowed to a manager")
 	}
 }
+
+// A session's row says what the session is doing, and the first line
+// counts them.
+func TestLiveMark(t *testing.T) {
+	rs := []row{
+		{Kind: "session", State: "busy"}, {Kind: "session", State: "idle", Eff: "review"}, {Kind: "session", State: "waiting"},
+		{Kind: "session", State: "stopped", Eff: "review"}, {Kind: "session", State: "stopped"}, {Kind: "github", State: "review"}, {Kind: "sandbox", State: "no-claude"},
+	}
+	var marks []string
+	for _, r := range rs {
+		marks = append(marks, liveMark(r))
+	}
+	if got := strings.Join(marks, ""); got != "▶●?○○●●" {
+		t.Errorf("marks: %s", got)
+	}
+	if got := (screen{}).liveLine(rs); !strings.Contains(got, "sessions: 4 live (1 working), 2 stopped") {
+		t.Errorf("%q", got)
+	}
+	if got := (screen{}).liveLine([]row{{Kind: "github"}}); got != "" {
+		t.Errorf("with no session: %q", got)
+	}
+	line := screen{now: time.Now(), width: 100}.rowLine(0, row{Kind: "session", State: "stopped", Workspace: "w", Level: turn}, "w", nil, "", 10, 10, 3)
+	if !strings.Contains(line, "○ w") {
+		t.Errorf("the row: %q", line)
+	}
+}

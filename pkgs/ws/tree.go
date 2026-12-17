@@ -51,7 +51,7 @@ func (s screen) grouped(rs []row, footer []string) (lines []string, rowOf []int)
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
-	put(-1, s.summary(counts(rs)))
+	put(-1, s.head(rs))
 	if s.account != "" {
 		put(-1, s.account)
 	}
@@ -680,7 +680,7 @@ func (s screen) projectRows(rs []row, footer []string) (lines []string, rowOf []
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
-	put(-1, s.summary(counts(rs)))
+	put(-1, s.head(rs))
 	if s.account != "" {
 		put(-1, s.account)
 	}
@@ -917,7 +917,7 @@ func (s screen) recentRows(rs []row, footer []string) (lines []string, rowOf []i
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
-	put(-1, s.summary(counts(rs)))
+	put(-1, s.head(rs))
 	if s.account != "" {
 		put(-1, s.account)
 	}

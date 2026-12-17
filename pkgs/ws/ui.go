@@ -1109,6 +1109,12 @@ const uiHelp = `
                  first: what last changed or you last opened), Urgency
                  and Dev (the dev
                  window: enter opens it, started if need be)
+  The mark a session's row starts with says what the session is doing:
+  ▶ working, ? showing a question, ● at its prompt, ○ stopped. A stopped
+  session was idle for long and holds no memory; it is started again,
+  conversation carried on, when you open it or there is something for
+  it (ws idle lists them). The first line counts them.
+
   a              also list quiet rows
   /              filter by text; esc clears
   r              fetch GitHub now

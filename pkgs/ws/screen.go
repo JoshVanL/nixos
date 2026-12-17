@@ -243,7 +243,7 @@ func (s screen) layoutRows(rs []row, footer []string) (lines []string, rowOf []i
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
-	put(-1, s.summary(counts(rs)))
+	put(-1, s.head(rs))
 	if s.account != "" {
 		put(-1, s.account)
 	}
@@ -640,7 +640,7 @@ func (s screen) compact(rs []row, footer []string) (lines []string, rowOf []int)
 	put := func(i int, text string) {
 		lines, rowOf = append(lines, text), append(rowOf, i)
 	}
-	put(-1, s.summary(counts(rs)))
+	put(-1, s.head(rs))
 	if s.account != "" {
 		put(-1, s.account)
 	}
@@ -743,7 +743,7 @@ func (s screen) rowLine(i int, r row, label string, segs []seg, indent string, n
 		age = until(left) // not yet due
 	}
 	if s.selected && i == s.sel {
-		text := indent + "● " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
+		text := indent + liveMark(r) + " " + name + pad(name, nameW) + "  " + whole + pad(whole, tagW) + "  " + pad(age, ageW) + age
 		return reverse + bold + text + pad(text, s.width) + reset
 	}
 	var t []string
@@ -767,6 +767,6 @@ func (s screen) rowLine(i int, r row, label string, segs []seg, indent string, n
 	if r.Level == quiet {
 		nameColour = dim
 	}
-	return indent + s.paint(levelColour(r.Level), "●") + " " + s.paint(nameColour, name) + pad(name, nameW) + "  " +
+	return indent + s.paint(levelColour(r.Level), liveMark(r)) + " " + s.paint(nameColour, name) + pad(name, nameW) + "  " +
 		strings.Join(t, s.paint(dim, " · ")) + pad(whole, tagW) + "  " + pad(age, ageW) + s.paint(ageColour, age)
 }

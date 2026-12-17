@@ -467,3 +467,63 @@ func idleCommand(w world, cfg config, out io.Writer, stopNow bool) error {
 	}
 	return nil
 }
+
+// liveMark is the mark a row starts with. Its colour says how much the
+// row needs the user; for a session its shape says what the session is
+// doing, whatever it last said of itself: working, asking, at its prompt,
+// or stopped (to be started again when there is something for it).
+func liveMark(r row) string {
+	if r.Kind != "session" && r.Kind != "sandbox" {
+		return "●"
+	}
+	switch r.State {
+	case "busy":
+		return "▶"
+	case "waiting", "blocked":
+		return "?"
+	case "stopped":
+		return "○"
+	}
+	return "●"
+}
+
+// liveLine is the end of the list's first line: how many sessions run,
+// how many of those work, and how many are stopped.
+func (s screen) liveLine(rs []row) string {
+	var running, busy, stopped int
+	for _, r := range rs {
+		if r.Kind != "session" && r.Kind != "sandbox" {
+			continue
+		}
+		switch r.State {
+		case "stopped":
+			stopped++
+		case "busy":
+			busy++
+			running++
+		default:
+			running++
+		}
+	}
+	if running+stopped == 0 {
+		return ""
+	}
+	text := fmt.Sprintf("%d live", running)
+	if busy > 0 {
+		text += fmt.Sprintf(" (%d working)", busy)
+	}
+	if stopped > 0 {
+		text += fmt.Sprintf(", %d stopped", stopped)
+	}
+	return s.paint(dim, "  |  sessions: "+text)
+}
+
+// head is the list's first line: what needs the user, then the sessions,
+// where there is room for them.
+func (s screen) head(rs []row) string {
+	line := s.summary(counts(rs))
+	if live := s.liveLine(rs); s.width == 0 || visible(line)+visible(live) <= s.width {
+		line += live
+	}
+	return line
+}

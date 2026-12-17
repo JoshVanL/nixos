@@ -3014,7 +3014,7 @@ func TestGroupedView(t *testing.T) {
 	lines, rowOf := screen{now: now, view: "tree", views: views}.layout(rs, nil)
 	got := strings.Join(lines[1:], "\n")
 	var want []string
-	for _, w := range []string{"● beta  wave 1/1", "  ● session", "  ● o/r#1", "  ○ o/r#2", "● alpha  waves done", "REVIEWS", "  ● o/r#9", "OTHER", "  ● o/r#8", "  ● plain"} {
+	for _, w := range []string{"● beta  wave 1/1", "  ? session", "  ● o/r#1", "  ○ o/r#2", "● alpha  waves done", "REVIEWS", "  ● o/r#9", "OTHER", "  ● o/r#8", "  ● plain"} {
 		want = append(want, w)
 	}
 	at := 0
@@ -3098,7 +3098,7 @@ func TestInboxView(t *testing.T) {
 		"3 ● post    newer-post", "request changes, 3 comments",
 		"4 ● merge   to-merge", "green and approved",
 		"5 ● push    to-push", "CI fix staged",
-		"6 ● decide  asks", "which branch?",
+		"6 ? decide  asks", "which branch?",
 		"7 ● fix     proj", "o/r#1 (CI failing)",
 		"8 ● review  o/r#9", "@x asked for your review",
 		"1 working · 1 quiet",
