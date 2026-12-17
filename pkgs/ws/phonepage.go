@@ -61,7 +61,8 @@ button.go{background:var(--green);color:#1d2021;font-weight:700}
 button:disabled{opacity:.5}
 .bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:.6em .7em calc(.6em + env(safe-area-inset-bottom));z-index:3}
 .bar .row{display:flex;gap:.5em;align-items:flex-end}
-.bar textarea{flex:1;min-height:2.6em;max-height:9em;font:inherit;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:18px;padding:.55em .8em;resize:none}
+.bar textarea{flex:1;min-height:2.6em;max-height:45vh;overflow-y:auto;font:inherit;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:18px;padding:.55em .8em;resize:none}
+.bar textarea:focus{min-height:7.5em}
 .bar .keys{display:flex;flex-wrap:wrap;gap:.4em}
 .bar .hint{color:var(--dim);font-size:.8em;margin-bottom:.4em}
 .fresh{color:var(--dim);font-size:.75em;margin-top:1.5em;text-align:center}
@@ -120,6 +121,11 @@ document.addEventListener('scroll',function(e){
 // was at its end is put there again.
 window.addEventListener('resize',function(){if(wsFollow)wsToEnd();else wsFitApply();});
 function wsTyping(){var t=document.querySelector('textarea');return t&&(t.value!==''||document.activeElement===t);}
+// A message box grows with what is typed in it, up to about half the
+// screen, and is a few lines tall while it is being typed in.
+function wsGrow(t){if(!t||t.tagName!=='TEXTAREA')return;t.style.height='auto';if(t.value!=='')t.style.height=(t.scrollHeight+2)+'px';}
+document.addEventListener('input',function(e){wsGrow(e.target);});
+document.addEventListener('focusin',function(e){wsGrow(e.target);});
 function wsLive(url,ms){
   var flying=false,asked=0,shown=0;
   // force: after a button, when a look already under way would be of before it.
@@ -175,7 +181,7 @@ document.addEventListener('submit',function(e){
       if(d.back&&d.back!==location.pathname+location.search&&!d.bad){location.assign(d.back);return;}
       wsToast(d.note,d.bad);
       if(d.reload){setTimeout(function(){location.reload();},d.reload*1000);}
-      var t=f.querySelector('textarea');if(t&&!d.bad){t.value='';t.blur();}
+      var t=f.querySelector('textarea');if(t&&!d.bad){t.value='';t.blur();wsGrow(t);}
     })
     .catch(function(){wsToast('Did not reach the computer.',true);})
     .then(function(){

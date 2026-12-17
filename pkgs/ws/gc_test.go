@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -499,5 +500,41 @@ func TestGCLineAfterRemoval(t *testing.T) {
 	}
 	if l, _ := loadIntake(path); len(l.Items) != 0 {
 		t.Fatalf("%+v", l.Items)
+	}
+}
+
+// A list is given the sizes the watcher has not measured, and keeps them.
+func TestGCMeasure(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	// Bytes that do not compress: what is measured is what the disk holds.
+	noise := func(n int) []byte {
+		b := make([]byte, n)
+		_, _ = rand.Read(b)
+		return b
+	}
+	for name, n := range map[string]int{"small": 1 << 12, "big": 1 << 21} {
+		_ = os.MkdirAll(filepath.Join(root, name, ".containers"), 0o755)
+		_ = os.WriteFile(filepath.Join(root, name, "f"), noise(n), 0o644)
+		_ = os.WriteFile(filepath.Join(root, name, ".containers", "layer"), noise(1<<16), 0o644)
+	}
+	g := &gc{w: world{root: root}, now: time.Now(), sizes: map[string]gcSize{"known": {At: time.Now().UnixMilli(), Bytes: 7}}}
+	items := []gcItem{{Name: "small"}, {Name: "known", Bytes: 7}, {Name: "big"}, {Name: "kept", Kept: "open"}}
+	g.measure(items)
+	// How much a file just written takes is not said at once by every
+	// filesystem, so only that each was measured is checked, not how big.
+	by := map[string]gcItem{}
+	for _, it := range items {
+		by[it.Name] = it
+	}
+	if by["big"].Bytes <= 0 || by["small"].Bytes <= 0 || by["big"].Containers <= 0 || by["big"].Containers > by["big"].Bytes || by["known"].Bytes != 7 {
+		t.Fatalf("%+v", items)
+	}
+	if items[len(items)-1].Name != "kept" {
+		t.Fatalf("what is kept is listed last: %+v", items)
+	}
+	kept := loadSizes(root)
+	if kept["big"].Bytes != by["big"].Bytes || kept["small"].Bytes == 0 || kept["known"].Bytes != 0 {
+		t.Fatalf("kept: %+v", kept)
 	}
 }

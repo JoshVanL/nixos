@@ -1117,9 +1117,10 @@ func gcCommand(w world, cfg config, in io.Reader, out io.Writer, names []string,
 		return nil
 	}
 	if !asJSON {
-		fmt.Fprintf(out, "%sLooking at every finished workspace, and asking git about each clone: this takes a while.%s\n", dim, reset)
+		fmt.Fprintf(out, "%sLooking at every finished workspace, asking git about each clone and measuring what has no size yet: this takes a while, the first time most of all.%s\n", dim, reset)
 	}
 	items := g.list(true, nil)
+	g.measure(items)
 	if len(names) > 0 {
 		items = slices.DeleteFunc(items, func(it gcItem) bool { return !slices.Contains(names, it.Name) })
 		for _, n := range names {
@@ -1250,6 +1251,7 @@ func gcReport(w world, cfg config, out io.Writer, now time.Time) error {
 		return fmt.Errorf("nothing looked at: %s", g.blind)
 	}
 	items := g.list(true, nil)
+	g.measure(items)
 	if b, err := json.MarshalIndent(struct {
 		At    int64     `json:"at"`
 		Items []gcItem  `json:"workspaces"`
@@ -1296,5 +1298,61 @@ func fileGCLine(statePath, text string, now time.Time, onlyReplace bool) error {
 			delete(l.Seen, key)
 		}
 		return l.add(text, gcFrom, "", key, now) > 0 || len(gone) > 0, nil
+	})
+}
+
+// measure fills in the sizes the watcher has not got to yet, or that are
+// old, for the workspaces listed, a few at once, and keeps them for the
+// next look. `ws gc` is slow already, and a list without sizes says little.
+func (g *gc) measure(items []gcItem) {
+	type got struct {
+		i           int
+		total, cont int64
+	}
+	var want []int
+	for i, it := range items {
+		if s := g.sizes[it.Name]; s.At == 0 || g.now.Sub(time.UnixMilli(s.At)) > 7*24*time.Hour {
+			want = append(want, i)
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	jobs, done := make(chan int), make(chan got)
+	for range 4 {
+		go func() {
+			for i := range jobs {
+				total, cont := diskUsage(filepath.Join(g.w.root, items[i].Name))
+				done <- got{i, total, cont}
+			}
+		}()
+	}
+	go func() {
+		for _, i := range want {
+			jobs <- i
+		}
+		close(jobs)
+	}()
+	for range want {
+		r := <-done
+		items[r.i].Bytes, items[r.i].Containers = r.total, r.cont
+		g.sizes[items[r.i].Name] = gcSize{At: time.Now().UnixMilli(), Bytes: r.total, Containers: r.cont}
+	}
+	// Over what the watcher has written meanwhile, for these names only.
+	all := loadSizes(g.w.root)
+	for _, i := range want {
+		all[items[i].Name] = g.sizes[items[i].Name]
+	}
+	if b, err := json.Marshal(all); err == nil {
+		tmp := fmt.Sprintf("%s.%d.tmp", gcSizesPath(g.w.root), os.Getpid())
+		if os.MkdirAll(filepath.Dir(tmp), 0o755) == nil && os.WriteFile(tmp, b, 0o644) == nil {
+			_ = os.Rename(tmp, gcSizesPath(g.w.root))
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if (items[i].Kept == "") != (items[j].Kept == "") {
+			return items[i].Kept == ""
+		}
+		return items[i].Bytes > items[j].Bytes
 	})
 }
