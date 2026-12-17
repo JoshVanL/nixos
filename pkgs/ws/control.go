@@ -511,6 +511,15 @@ var (
 // exact next steps, then opens it unless background is set. A workspace with
 // no sandbox running gets one, with Claude started on the same message.
 func next(w world, home, name string, background bool) error {
+	// A session ws stopped for being idle takes it in its own
+	// conversation, started again: not a new one beside it (idle.go).
+	if st, err := loadState(w.statePath); err == nil {
+		if _, was := st.Idled[parkKey(w.root, name)]; was {
+			if err := wakeUp(w, loadConfig(), parkKey(w.root, name)); err != nil {
+				return err
+			}
+		}
+	}
 	msg := handoff(name, time.Now())
 	h, err := findHolder(w.root, name)
 	if err != nil {

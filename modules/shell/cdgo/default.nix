@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays wakeSessions reviewAuthors;
+    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
@@ -84,6 +84,27 @@ in {
         jobs: a 5 field cron spec in local time. It lists the finished
         workspaces that are safe to remove and files one line on the intake
         list. It removes nothing.
+      '';
+    };
+
+    idleStopHours = mkOption {
+      type = types.either types.ints.unsigned types.float;
+      default = 2;
+      description = ''
+        Hours a Claude session may sit at its prompt before ws stops it to
+        free its memory. Its conversation is on disk: it is listed as it
+        stood and started again, conversation carried on, when there is
+        something for it. 0 stops none.
+      '';
+    };
+
+    maxLive = mkOption {
+      type = types.ints.unsigned;
+      default = 30;
+      description = ''
+        How many sandboxes ws lets run at once when it starts one that it
+        had stopped for being idle: beyond that, the one idle longest is
+        stopped first. 0 for no limit.
       '';
     };
 

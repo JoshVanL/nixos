@@ -40,7 +40,7 @@ func doorPath(home string) string {
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
 	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source", "gc",
-	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "priority", "kill", "next",
+	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "priority", "kill", "next", "idle",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
 
@@ -86,6 +86,10 @@ func doorAllows(args []string) (bool, string) {
 		}
 	}
 	// What may be removed is listed for it; removing is the user's alone.
+	// Which sessions are stopped is ws's to decide, not the control session's.
+	if first == "idle" && len(args) > 1 {
+		return false, "ws idle only lists here: stopping sessions is ws's own, or the user's"
+	}
 	if first == "gc" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "ws gc only lists here (ws gc, ws gc --json): removing a workspace is the user's, in their own shell"
 	}
@@ -124,6 +128,10 @@ func devDoorAllows(args []string) (bool, string) {
 		return false, foundOnlyLists
 	}
 	// What may be removed is listed for it; removing is the user's alone.
+	// Which sessions are stopped is ws's to decide, not the control session's.
+	if first == "idle" && len(args) > 1 {
+		return false, "ws idle only lists here: stopping sessions is ws's own, or the user's"
+	}
 	if first == "gc" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "ws gc only lists here (ws gc, ws gc --json): removing a workspace is the user's, in their own shell"
 	}

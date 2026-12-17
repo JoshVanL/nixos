@@ -408,6 +408,15 @@ passed to claude as they are:
 				}
 				command = strings.Join(words, " ")
 			}
+			// One ws stopped for being idle is started again first, so that
+			// its own conversation takes the prompt (idle.go).
+			if st, err := loadState(statePath); err == nil && command != "" {
+				if ws := workspaceOf(root, dir); ws != "" && st.Idled[ws].At != 0 {
+					if err := wakeUp(w, loadConfig(), ws); err != nil {
+						return err
+					}
+				}
+			}
 			// A workspace has one sandbox: one already running takes the
 			// prompt, and is never joined by a second.
 			if h, ok := holderIn(root, dir); ok {
@@ -1142,6 +1151,30 @@ sessions of more pressing work are woken and verified first.
 		},
 	}
 	priorityCmd.Flags().Bool("json", false, "print as JSON")
+
+	idleCmd := &cobra.Command{
+		Use:   "idle",
+		Short: "List the idle sessions ws would stop to free memory, or stop them now",
+		Long: `A Claude session at its prompt still holds memory. ws watch stops a session
+that has been idle for the configured time (idleStopHours), one at a time: its
+conversation is on disk, its row stays in the list as it stood, marked
+stopped, and it is started again with the conversation carried on when there
+is something for it (a change on its pull requests, ws send, ws open).
+
+Never stopped: a session that is busy, shows a question, is open in a window,
+only just finished, has a background shell or containers running, or was
+handed something in the last ten minutes. Nor control or the dev window.
+
+  ws idle          what would be stopped, and why each other one is not
+  ws idle --now    stop every one that can be, whatever its idle time`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, _ []string) error {
+			stopNow, _ := c.Flags().GetBool("now")
+			return idleCommand(w, loadConfig(), os.Stdout, stopNow)
+		},
+	}
+	idleCmd.Flags().Bool("now", false, "stop every session that can be stopped now")
 
 	gcCmd := &cobra.Command{
 		Use:   "gc [<workspace>...]",
@@ -2589,6 +2622,7 @@ rows that each waited an hour are ten hours.`,
 		snoozeCmd,
 		waitCmd,
 		gcCmd,
+		idleCmd,
 		priorityCmd,
 		&cobra.Command{
 			Use:               "note <next step>",
@@ -3153,7 +3187,10 @@ type state struct {
 	Waiting map[string]int64 `json:"waiting,omitempty"`
 	// What the user set as the priority of a project or a row, by name:
 	// urgent, high, normal or low (priority.go).
-	Priority    map[string]string     `json:"priority,omitempty"`
+	Priority map[string]string `json:"priority,omitempty"`
+	// The workspaces whose sessions ws stopped for being idle (idle.go),
+	// to start again when something is to be handed to them.
+	Idled       map[string]idled      `json:"idled,omitempty"`
 	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
 	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
 	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it
@@ -3596,6 +3633,20 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 
 	entries, _ := os.ReadDir(root)
 	for _, e := range entries {
+		// One whose session is stopped and whose word still stands
+		// (idle.go): listed as its session was, however old, and hidden
+		// by done only for what it said before that.
+		if e.IsDir() && !seen[e.Name()] {
+			if r, ok := stoppedRow(root, e.Name(), st, gh, now); ok {
+				if at, parked := st.Parked[e.Name()]; parked && !r.Since.After(time.UnixMilli(at)) && !r.DeclaredAt.After(time.UnixMilli(at)) {
+					continue
+				}
+				describe(&r, filepath.Join(root, e.Name()))
+				project(&r)
+				out = append(out, r)
+				continue
+			}
+		}
 		if _, parked := st.Parked[e.Name()]; !e.IsDir() || seen[e.Name()] || parked {
 			continue
 		}
@@ -3745,7 +3796,7 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 				if g.SnoozedUntil.IsZero() {
 					g.Level = act
 				}
-			case "idle", "idle+shell":
+			case "idle", "idle+shell", "stopped":
 				// Ready only when there is something on disk for `ws post`:
 				// a session that kept its findings in its conversation has
 				// nothing to post yet.

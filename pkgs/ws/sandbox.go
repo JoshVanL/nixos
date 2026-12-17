@@ -26,6 +26,8 @@ type config struct {
 	BackupDir             string              `json:"backupDir"`             // where `ws backup` copies plans, drafts and state; "" for off
 	BackupKeepDays        int                 `json:"backupKeepDays"`        // days a copy outlives its workspace or clone; 0 for ever
 	TrashKeepDays         int                 `json:"trashKeepDays"`         // days a removed workspace stays in the trash (gc.go); 0 for ever
+	IdleStopHours         float64             `json:"idleStopHours"`         // hours at its prompt after which a session is stopped (idle.go); 0 for never
+	MaxLive               int                 `json:"maxLive"`               // sandboxes that run at once; 0 for no limit
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 	WakeSessions          bool                `json:"wakeSessions"`          // tell sessions when their pull requests change (events.go)
 	Phone                 phoneConfig         `json:"phone"`                 // the list and its notifications on the user's phone (serve.go, notify.go)

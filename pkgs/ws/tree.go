@@ -273,7 +273,7 @@ func why(r row, kids []row) string {
 		lead = "Claude is asking you something"
 	case r.State == "blocked":
 		lead = "Claude is blocked and needs you"
-	case r.State == "idle" || r.State == "idle+shell":
+	case r.State == "idle" || r.State == "idle+shell" || r.State == "stopped":
 		lead = "Claude finished its turn without saying what it needs"
 	case r.State == "stalled":
 		lead = "nothing has happened here for a while"
@@ -850,19 +850,21 @@ func noteOpened(h holder) {
 		return
 	}
 	path := filepath.Join(home, "sandbox", ".ws", "state.json")
-	st, err := loadState(path)
-	if err != nil {
-		return
-	}
-	if st.Opened == nil {
-		st.Opened = map[string]int64{}
-	}
 	name := h.Workspace
 	if name == "" {
 		name = h.Name
 	}
-	st.Opened[name] = time.Now().UnixMilli()
-	_ = st.save(path)
+	_ = verifyLocked(path, func() error {
+		st, err := loadState(path)
+		if err != nil {
+			return err
+		}
+		if st.Opened == nil {
+			st.Opened = map[string]int64{}
+		}
+		st.Opened[name] = time.Now().UnixMilli()
+		return st.save(path)
+	})
 }
 
 // recency is when a row was last active, and whether that was the user

@@ -70,7 +70,7 @@ func levelOf(r row, now time.Time) string {
 	switch r.State {
 	case "waiting", "blocked":
 		return act
-	case "idle", "idle+shell": // at its prompt without having said why
+	case "idle", "idle+shell", "stopped": // at its prompt, or stopped there, without having said why
 		return turn
 	case "busy":
 		return working
@@ -576,6 +576,8 @@ func tag(r row, kids []row) []seg {
 			out = append(out, seg{"working", green})
 		case "idle", "idle+shell":
 			out = append(out, seg{"idle", yellow})
+		case "stopped":
+			out = append(out, seg{"stopped", dim})
 		case "stalled", "untracked":
 			out = append(out, seg{r.State, yellow})
 		case "finished":

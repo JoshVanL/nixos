@@ -28,6 +28,7 @@
       "Bash(ws gc)",
       "Bash(ws help *)",
       "Bash(ws help)",
+      "Bash(ws idle)",
       "Bash(ws intake --json)",
       "Bash(ws intake)",
       "Bash(ws link *)",

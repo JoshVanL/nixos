@@ -23,8 +23,10 @@ type watcher struct {
 	// loop, and where it reports how it went.
 	waking   bool
 	wakeDone chan wakeResult
-	prs      map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
-	warned   map[string]bool // account limits already warned about, by limit and reset
+	// When starting a stopped session for what waits was last tried.
+	tried  map[string]time.Time
+	prs    map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
+	warned map[string]bool // account limits already warned about, by limit and reset
 
 	// Workspaces whose session ws has just restarted: its coming back to its
 	// prompt is not news.
@@ -315,6 +317,8 @@ func watch(w world, home string) {
 	var tokening atomic.Bool
 	var gcAt time.Time
 	var gcBusy atomic.Bool
+	var idleAt time.Time
+	var idling atomic.Bool
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
 	fl := &flower{statePath: w.statePath}
@@ -436,6 +440,21 @@ func watch(w world, home string) {
 			go func() {
 				defer verifying.Store(false)
 				startQueued(w, home)
+			}()
+		}
+		// Sessions idle for long are stopped, one a round, beside the
+		// loop (idle.go): each holds memory the machine does not have.
+		if now.Sub(idleAt) > 20*time.Second && idling.CompareAndSwap(false, true) {
+			idleAt = now
+			go func() {
+				defer idling.Store(false)
+				name, err := idleRound(w, loadConfig(), time.Now())
+				switch {
+				case err != nil:
+					fmt.Fprintf(os.Stderr, "idle: %s\n", err)
+				case name != "":
+					fmt.Fprintf(os.Stderr, "idle: %s stopped; it starts again when there is something for it\n", name)
+				}
 			}()
 		}
 		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {

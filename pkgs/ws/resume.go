@@ -99,6 +99,11 @@ func stopped(statePath string, hs []holder) []running {
 		// One ws is restarting for new instructions (reload.go) is down
 		// for a moment, not stopped. If it has not come back in two
 		// minutes, it has.
+		// One ws stopped for being idle (idle.go) is started when there
+		// is something for it, not with all the others.
+		if _, ok := st.Idled[filepath.Base(r.Dir)]; ok {
+			continue
+		}
 		if rl, ok := st.Reloaded[filepath.Base(r.Dir)]; ok && time.Since(time.UnixMilli(rl.At)) < 2*time.Minute {
 			continue
 		}

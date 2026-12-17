@@ -527,18 +527,28 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			}
 		}
 		if len(evs) > 0 {
+			// A session ws stopped for being idle counts as there: it is
+			// started for what is handed to it (idle.go).
 			said := map[string]string{}
+			there := map[string]bool{}
 			for _, h := range hs {
-				if h.Workspace == "" {
+				there[h.Workspace] = h.Workspace != ""
+			}
+			for ws := range st.Idled {
+				there[ws] = true
+			}
+			for ws, ok := range there {
+				if !ok {
 					continue
 				}
-				if d, ok := loadDeclared(filepath.Join(w.root, h.Workspace)); ok && d.PR != "" {
-					said[strings.ToLower(d.PR)] = h.Workspace
+				if d, ok := loadDeclared(filepath.Join(w.root, ws)); ok && d.PR != "" {
+					said[strings.ToLower(d.PR)] = ws
 				}
 			}
 			own := owners(w.root, loadProjects(w.root), gh, said, maps2(prw.Pulses, fresh), func(ws string) bool {
 				_, ok := holderIn(w.root, filepath.Join(w.root, ws))
-				return ok
+				_, idle := st.Idled[ws]
+				return ok || idle
 			})
 			for _, e := range evs {
 				ws := own[e.PR]
@@ -587,6 +597,8 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		switch {
 		case st.NoWake[project]:
 			return reachNever
+		case st.Idled[project].At != 0: // stopped for being idle: started for it
+			return reachNow
 		case !slices.ContainsFunc(hs, func(h holder) bool { return h.Name == project || filepath.Base(h.Dir) == project }):
 			return reachLater
 		}
@@ -615,7 +627,8 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	wasAsked, wasOwed := maps.Clone(prw.LinearAsked), maps.Clone(prw.LinearOwed)
 	for ws, evs := range linearAsks(w.root, st, prw.LinearAsked, prw.LinearOwed, slices.Sorted(maps.Keys(mergedFor)), func(ws string) bool {
 		_, ok := holderIn(w.root, filepath.Join(w.root, ws))
-		return ok
+		_, idle := st.Idled[ws]
+		return ok || idle
 	}, now) {
 		prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
 		log = append(log, fmt.Sprintf("%s: asked for an update to Linear", ws))
@@ -723,6 +736,30 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		if i >= 0 {
 			in = sessionsIn(hs[i], w.sessionsDir)
 		}
+		// Stopped by ws for being idle: started, conversation carried
+		// on, and handed what waits. Tried again only after a while when
+		// that fails (no room under the cap, say).
+		if _, was := st.Idled[ws]; i < 0 && was {
+			if now.Sub(wt.tried[ws]) < 2*time.Minute {
+				continue
+			}
+			if wt.tried == nil {
+				wt.tried = map[string]time.Time{}
+			}
+			wt.tried[ws] = now
+			wt.waking = true
+			text, about := wakeText(evs), wokenFor(evs)
+			go func() {
+				at := time.Now()
+				err := wakeUp(w, loadConfig(), ws)
+				if err == nil {
+					at = time.Now()
+					err = send(w.root, w.sessionsDir, home, ws, text)
+				}
+				wt.wakeDone <- wakeResult{ws: ws, sent: len(evs), about: about, at: at, err: err}
+			}()
+			break
+		}
 		due, held := wakeDecision(i >= 0, in, time.UnixMilli(st.Woken[ws].At), now)
 		if held && st.Woken[ws].Held != len(evs) {
 			markWoken(w.statePath, ws, func(k *woken) { k.Held = len(evs) })
@@ -751,17 +788,21 @@ type woken struct {
 
 // markWoken updates a workspace's record in the state file.
 func markWoken(statePath, ws string, change func(*woken)) {
-	st, err := loadState(statePath)
-	if err != nil {
-		return
-	}
-	if st.Woken == nil {
-		st.Woken = map[string]woken{}
-	}
-	k := st.Woken[ws]
-	change(&k)
-	st.Woken[ws] = k
-	_ = st.save(statePath)
+	// Under the state's lock: other things write the state beside the
+	// watcher's loop (idle.go), and a save of an older copy would undo them.
+	_ = verifyLocked(statePath, func() error {
+		st, err := loadState(statePath)
+		if err != nil {
+			return err
+		}
+		if st.Woken == nil {
+			st.Woken = map[string]woken{}
+		}
+		k := st.Woken[ws]
+		change(&k)
+		st.Woken[ws] = k
+		return st.save(statePath)
+	})
 }
 
 func maps2(a, b map[string]prPulse) map[string]prPulse {

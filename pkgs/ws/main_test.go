@@ -4807,13 +4807,17 @@ func TestWokenRows(t *testing.T) {
 	}
 	st.Woken["b"] = woken{At: now.Add(-5 * time.Minute).UnixMilli(), For: "o/r#2 CI failed"}
 	b := session{SessionID: "sb", Cwd: busyDir, Status: "idle", StatusUpdatedAt: now.Add(-time.Minute).UnixMilli()}
-	if rs := rows(root, nil, []session{b}, nil, nil, ghCache{}, st, now); rs[0].Woken != "o/r#2 CI failed" {
-		t.Fatalf("a status from the turn before the message cleared it: %+v", rs[0])
+	// (w, whose session is not in this list, is there too: stopped, with
+	// what it last said.)
+	rs = rows(root, nil, []session{b}, nil, nil, ghCache{}, st, now)
+	if i := slices.IndexFunc(rs, func(r row) bool { return r.Workspace == "b" }); i < 0 || rs[i].Woken != "o/r#2 CI failed" {
+		t.Fatalf("a status from the turn before the message cleared it: %+v", rs)
 	}
 	// Held behind a question.
 	st.Woken["w"] = woken{At: now.Add(-20 * time.Minute).UnixMilli(), For: "x", Held: 2}
-	if rs := rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now); !strings.Contains(rs[0].Woken, "2 changes on its PRs wait behind its question") {
-		t.Fatalf("held: %+v", rs[0])
+	rs = rows(root, nil, []session{s}, nil, nil, ghCache{}, st, now)
+	if i := slices.IndexFunc(rs, func(r row) bool { return r.Workspace == "w" }); i < 0 || !strings.Contains(rs[i].Woken, "2 changes on its PRs wait behind its question") {
+		t.Fatalf("held: %+v", rs)
 	}
 }
 

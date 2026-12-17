@@ -153,19 +153,22 @@ func reload(w world, h holder, s session, want string) error {
 	if cmd == "" {
 		return fmt.Errorf("%s has no conversation on disk to carry on; left running", h.Name)
 	}
-	st, err := loadState(w.statePath)
+	err := verifyLocked(w.statePath, func() error {
+		st, err := loadState(w.statePath)
+		if err != nil {
+			return err
+		}
+		if st.Reloaded == nil {
+			st.Reloaded = map[string]reloaded{}
+		}
+		since := s.StatusUpdatedAt
+		if old, ok := st.Reloaded[h.Workspace]; ok && since < old.At+reloadGrace.Milliseconds() {
+			since = old.Since // restarted before, and idle ever since
+		}
+		st.Reloaded[h.Workspace] = reloaded{At: time.Now().UnixMilli(), Since: since, For: want}
+		return st.save(w.statePath)
+	})
 	if err != nil {
-		return err
-	}
-	if st.Reloaded == nil {
-		st.Reloaded = map[string]reloaded{}
-	}
-	since := s.StatusUpdatedAt
-	if old, ok := st.Reloaded[h.Workspace]; ok && since < old.At+reloadGrace.Milliseconds() {
-		since = old.Since // restarted before, and idle ever since
-	}
-	st.Reloaded[h.Workspace] = reloaded{At: time.Now().UnixMilli(), Since: since, For: want}
-	if err := st.save(w.statePath); err != nil {
 		return err
 	}
 	if err := tmux("kill-session", "-t", "="+h.Name).Run(); err != nil {

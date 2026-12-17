@@ -519,3 +519,21 @@ for removal ("" when it is safe), and what each takes on disk.
 - A workspace under `kept` with unpushed work or undrafted replies is
   worth a line when he asks what is left over: it names work that was
   never sent.
+
+## Stopped sessions
+
+`ws` stops a session that has sat idle at its prompt for a couple of
+hours, to free memory: the machine cannot hold a hundred live sessions.
+Its row stays in the list as it stood, with `state` `stopped`, and what it
+asked of Josh is still asked.
+
+- A stopped session is normal, not a problem. Do not report it, and do
+  not start one for its own sake.
+- `ws send <workspace> '...'` to a stopped session starts it first, with
+  its conversation carried on, then hands it the message. It takes some
+  seconds longer. `ws` does the same when a pull request of its changes.
+- `ws idle` lists what runs, what would be stopped next and why each
+  other one is kept. Read it when Josh asks why the machine is slow.
+- When a send answers that there is no room (as many sessions run as may
+  at once, and none can be stopped), say so and try again later: do not
+  stop sessions yourself.

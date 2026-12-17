@@ -571,7 +571,19 @@ func shown(in []session) []session {
 func send(root, sessionsDir, home, name, text string) error {
 	h, err := findHolder(root, name)
 	if err != nil {
-		return err
+		// A session ws stopped for being idle is started for it (idle.go).
+		w := world{root: root, sessionsDir: sessionsDir, projectsDir: filepath.Join(home, ".claude", "projects"), statePath: statePathOf(root)}
+		ws := parkKey(root, name)
+		st, serr := loadState(w.statePath)
+		if _, was := st.Idled[ws]; serr != nil || !was || !exists(root, ws) {
+			return err
+		}
+		if werr := wakeUp(w, loadConfig(), ws); werr != nil {
+			return fmt.Errorf("%s was stopped for being idle, and could not be started: %w", ws, werr)
+		}
+		if h, err = findHolder(root, ws); err != nil {
+			return err
+		}
 	}
 	name = h.Name // the name given may have been the workspace's
 	in := shown(sessionsIn(h, sessionsDir))
