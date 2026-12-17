@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive wakeSessions reviewAuthors;
+    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
@@ -105,6 +105,21 @@ in {
         How many sandboxes ws lets run at once when it starts one that it
         had stopped for being idle: beyond that, the one idle longest is
         stopped first. 0 for no limit.
+      '';
+    };
+
+    models = mkOption {
+      type = types.attrsOf (types.strMatching "[A-Za-z0-9][]A-Za-z0-9._[-]{0,63}");
+      default = { manager = "opus"; task = "opus"; };
+      example = { manager = "opus"; task = "opus"; verifier = "sonnet"; };
+      description = ''
+        The model a workspace's Claude session is started on, by what the
+        session is for: `manager` (a project's own session), `verifier`,
+        and `task` for every other (a task, a review), which also stands
+        in for a kind not named. A session started with its own
+        `-- --model ...` keeps that. Empty leaves every session to Claude
+        Code's own setting. The control session and the dev window are
+        not covered.
       '';
     };
 

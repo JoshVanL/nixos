@@ -473,7 +473,11 @@ func (s screen) flowLines(t *flowTallies) (lines []string) {
 		}
 		lines = append(lines, s.paint(dim, line))
 	}
-	for _, l := range [][2]string{{fmt.Sprintf("Tokens, last %d days: ", flowDays), tokenLine(t.Tokens.Days)}, {"Tokens today: ", tokenLine(t.Tokens.Today)}} {
+	// Where they go, by weight: what is written counts most, what is
+	// read from the cache least (stall.go, weight).
+	byKind, byModel := shares(t.Tokens.Kinds), shares(t.Tokens.Models)
+	for _, l := range [][2]string{{fmt.Sprintf("Tokens, last %d days: ", flowDays), tokenLine(t.Tokens.Days)},
+		{"  of those, by kind of session: ", byKind}, {"  of those, by model: ", byModel}, {"Tokens today: ", tokenLine(t.Tokens.Today)}} {
 		if l[1] == "" {
 			continue
 		}

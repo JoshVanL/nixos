@@ -397,7 +397,8 @@ passed to claude as they are:
 			}
 			skip, _ := c.Flags().GetBool("skip-permissions")
 			if prompt != "" || len(claudeArgs) > 0 || skip {
-				words := []string{sandboxClaude}
+				noteModel(dir, claudeArgs)
+				words := []string{sandboxClaude + modelFlag(dir, claudeArgs)}
 				for _, a := range claudeArgs {
 					words = append(words, shellQuote(a))
 				}

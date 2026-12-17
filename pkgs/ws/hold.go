@@ -736,7 +736,8 @@ func prep(root, pr string, claudeArgs []string) (name, did string, err error) {
 		return name, "resumed", nil
 	}
 
-	words := []string{sandboxClaude}
+	noteModel(filepath.Join(root, ws), claudeArgs)
+	words := []string{sandboxClaude + modelFlag(filepath.Join(root, ws), claudeArgs)}
 	for _, a := range claudeArgs {
 		words = append(words, shellQuote(a))
 	}

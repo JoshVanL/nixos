@@ -1239,6 +1239,8 @@ func TestReviewsAndResume(t *testing.T) {
 	if err := os.Chtimes(newer, later, later); err != nil {
 		t.Fatal(err)
 	}
+	// The machine's own settings are not the test's.
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
 	if got := resumeCommand(projectsDir, dir2, ""); got != "claude-d --resume 'new'" {
 		t.Errorf("resumeCommand = %q", got)
 	}

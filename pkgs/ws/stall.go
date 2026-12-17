@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -104,6 +106,10 @@ type tokenBook struct {
 	Sessions map[string]*sessionTokens `json:"sessions"`
 	// By day (2006-01-02, local) and project ("" for none): what was used.
 	Days map[string]map[string]tokenUse `json:"days"`
+	// The same by kind of session (manager, task, review, verifier,
+	// control, other) and by model, to see where the tokens go.
+	Kinds  map[string]map[string]tokenUse `json:"kinds,omitempty"`
+	Models map[string]map[string]tokenUse `json:"models,omitempty"`
 	// By workspace: its session was asked for its hand-over at this fill
 	// of its conversation. By workspace, because a conversation carried
 	// on after a restart has another session ID.
@@ -144,9 +150,11 @@ func loadTokens(statePath string) tokenBook {
 }
 
 func (b tokenBook) save(statePath string, now time.Time) error {
-	for day := range b.Days {
-		if at, err := time.ParseInLocation("2006-01-02", day, time.Local); err != nil || now.Sub(at) > tokenKeep {
-			delete(b.Days, day)
+	for _, by := range []map[string]map[string]tokenUse{b.Days, b.Kinds, b.Models} {
+		for day := range by {
+			if at, err := time.ParseInLocation("2006-01-02", day, time.Local); err != nil || now.Sub(at) > tokenKeep {
+				delete(by, day)
+			}
 		}
 	}
 	for id, s := range b.Sessions {
@@ -179,7 +187,7 @@ func (b tokenBook) save(statePath string, now time.Time) error {
 // ponytail: transcripts are Claude Code's own files, not a documented
 // interface (transcript.go). The work of sub-agents is in files of their
 // own and is not counted.
-func (b tokenBook) scan(path, id, project string, from, now time.Time) bool {
+func (b *tokenBook) scan(path, id, project, kind string, from, now time.Time) bool {
 	s := b.Sessions[id]
 	if s == nil {
 		s = &sessionTokens{}
@@ -231,6 +239,7 @@ func (b tokenBook) scan(path, id, project string, from, now time.Time) bool {
 			Timestamp   string `json:"timestamp"`
 			Message     struct {
 				ID    string `json:"id"`
+				Model string `json:"model"`
 				Usage *struct {
 					In    int64 `json:"input_tokens"`
 					Write int64 `json:"cache_creation_input_tokens"`
@@ -265,6 +274,19 @@ func (b tokenBook) scan(path, id, project string, from, now time.Time) bool {
 			b.Days[key] = map[string]tokenUse{}
 		}
 		b.Days[key][project] = b.Days[key][project].add(tokenUse{Out: u.Out, In: u.In, Write: u.Write, Read: u.Read})
+		use := tokenUse{Out: u.Out, In: u.In, Write: u.Write, Read: u.Read}
+		for _, by := range []struct {
+			book *map[string]map[string]tokenUse
+			name string
+		}{{&b.Kinds, kind}, {&b.Models, modelName(e.Message.Model)}} {
+			if *by.book == nil {
+				*by.book = map[string]map[string]tokenUse{}
+			}
+			if (*by.book)[key] == nil {
+				(*by.book)[key] = map[string]tokenUse{}
+			}
+			(*by.book)[key][by.name] = (*by.book)[key][by.name].add(use)
+		}
 	}
 	return true
 }
@@ -274,11 +296,13 @@ type tokenTallies struct {
 	Today    tokenUse            `json:"today"`
 	Days     tokenUse            `json:"last_7_days"`
 	Projects map[string]tokenUse `json:"by_project_last_7_days,omitempty"`
+	Kinds    map[string]tokenUse `json:"by_kind_last_7_days,omitempty"`
+	Models   map[string]tokenUse `json:"by_model_last_7_days,omitempty"`
 }
 
 // tally sums the book over today and the last days.
 func (b tokenBook) tally(now time.Time) tokenTallies {
-	t := tokenTallies{Projects: map[string]tokenUse{}}
+	t := tokenTallies{Projects: map[string]tokenUse{}, Kinds: map[string]tokenUse{}, Models: map[string]tokenUse{}}
 	for i := 0; i < flowDays; i++ {
 		for project, u := range b.Days[now.AddDate(0, 0, -i).Format("2006-01-02")] {
 			if i == 0 {
@@ -286,6 +310,12 @@ func (b tokenBook) tally(now time.Time) tokenTallies {
 			}
 			t.Days = t.Days.add(u)
 			t.Projects[project] = t.Projects[project].add(u)
+		}
+		for kind, u := range b.Kinds[now.AddDate(0, 0, -i).Format("2006-01-02")] {
+			t.Kinds[kind] = t.Kinds[kind].add(u)
+		}
+		for model, u := range b.Models[now.AddDate(0, 0, -i).Format("2006-01-02")] {
+			t.Models[model] = t.Models[model].add(u)
 		}
 	}
 	return t
@@ -401,7 +431,7 @@ func watchTokens(w world, rs []row, started map[string]time.Time, st state, cfg 
 		if project == "" {
 			project = r.Project
 		}
-		if b.scan(path, r.SessionID, project, started[r.SessionID], now) {
+		if b.scan(path, r.SessionID, project, sessionKind(r, st), started[r.SessionID], now) {
 			changed = true
 		}
 	}
@@ -433,4 +463,75 @@ func contextPill(ctx, limit int64) string {
 		return ""
 	}
 	return "context " + tokenText(ctx)
+}
+
+// sessionKind is what a session is for, to count its tokens under: a
+// project's manager, a task of one, a verifier, a review of someone's
+// pull request, the control session, or other.
+func sessionKind(r row, st state) string {
+	switch {
+	case r.Sandbox == "control":
+		return "control"
+	case st.Verifies[r.Workspace].Task != "" || strings.HasSuffix(r.Workspace, verifySuffix):
+		return "verifier"
+	case r.Project != "" && r.Workspace == r.Project:
+		return "manager"
+	case r.ReviewOf != "":
+		return "review"
+	case r.TaskOf != "" || r.Project != "":
+		return "task"
+	}
+	return "other"
+}
+
+// modelName is a model's family, from the name a transcript gives it
+// (claude-opus-..., claude-sonnet-...): what the limits are counted by.
+func modelName(id string) string {
+	id = strings.ToLower(id)
+	for _, f := range []string{"opus", "sonnet", "haiku", "fable", "mythos"} {
+		if strings.Contains(id, f) {
+			return f
+		}
+	}
+	if id == "" || strings.HasPrefix(id, "<") {
+		return "unknown"
+	}
+	return id
+}
+
+// weight is a rough measure of what a use of tokens costs against a
+// limit, for comparing shares: text written counts most, text sent fresh
+// next, and what is read from the cache least. The proportions are those
+// of the public price list (5 : 1.25 : 1 : 0.1 for written, cached anew,
+// sent, read from cache); what a subscription's limits count is not
+// published, so it is a guide, not a bill.
+func (u tokenUse) weight() float64 {
+	return 5*float64(u.Out) + 1.25*float64(u.Write) + float64(u.In) + 0.1*float64(u.Read)
+}
+
+// shares is each name's share of the whole by weight, largest first, as
+// "task 61% · manager 22% · ...".
+func shares(by map[string]tokenUse) string {
+	var total float64
+	names := make([]string, 0, len(by))
+	for n, u := range by {
+		if u.weight() > 0 {
+			total += u.weight()
+			names = append(names, n)
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if a, b := by[names[i]].weight(), by[names[j]].weight(); a != b {
+			return a > b
+		}
+		return names[i] < names[j]
+	})
+	parts := make([]string, 0, len(names))
+	for _, n := range names {
+		parts = append(parts, fmt.Sprintf("%s %.0f%%", n, 100*by[n].weight()/total))
+	}
+	return strings.Join(parts, " · ")
 }

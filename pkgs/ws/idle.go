@@ -107,7 +107,7 @@ func (w world) machineKeeps(h holder, s session) string {
 	switch {
 	case containersIn(h):
 		return "containers are running in it"
-	case resumeCommand(w.projectsDir, h.Dir, s.SessionID) == "":
+	case !hasConversation(w.projectsDir, h.Dir, s.SessionID):
 		return "it has no conversation on disk to carry on"
 	}
 	return ""

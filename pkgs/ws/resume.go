@@ -193,7 +193,7 @@ func resumeCommand(projectsDir, dir, session string) string {
 		return ""
 	}
 	_ = skip // every sandboxed session skips them now: see sandboxClaude
-	return sandboxClaude + " --resume " + shellQuote(session)
+	return sandboxClaude + modelFlag(dir, nil) + " --resume " + shellQuote(session)
 }
 
 // sandboxClaude is how ws starts Claude inside a sandbox: without permission
@@ -250,4 +250,88 @@ func resume(w world, names []string) error {
 		return fmt.Errorf("%d of %d did not start", failed, len(list))
 	}
 	return nil
+}
+
+// modelFlag is the option that names the model a workspace's session
+// runs on, with a leading space, or "" to leave it to Claude Code's own
+// setting. A model the session was started on by name (`-- --model x`)
+// is kept for it (chosenModel). Else the configuration names one by kind
+// of session (models): "manager" for a project's own session, "verifier"
+// for a verifier, and "task" for every other, which also stands in where
+// a kind has none. Not when the command already names a model.
+func modelFlag(dir string, given []string) string {
+	if slices.ContainsFunc(given, func(a string) bool { return a == "--model" || strings.HasPrefix(a, "--model=") }) {
+		return ""
+	}
+	m := chosenModel(dir)
+	if m == "" {
+		models := loadConfig().Models
+		if len(models) == 0 {
+			return ""
+		}
+		root, name := filepath.Dir(dir), filepath.Base(dir)
+		kind := "task"
+		if _, ok := loadProjects(root)[name]; ok {
+			kind = "manager"
+		} else if st, err := loadState(statePathOf(root)); strings.HasSuffix(name, verifySuffix) || (err == nil && st.Verifies[name].Task != "") {
+			kind = "verifier"
+		}
+		if m = models[kind]; m == "" {
+			m = models["task"]
+		}
+	}
+	if m == "" {
+		return ""
+	}
+	if !modelRE.MatchString(m) {
+		fmt.Fprintf(os.Stderr, "ws: %q is not a model's name: %s starts on Claude Code's own\n", plain(m), filepath.Base(dir))
+		return ""
+	}
+	return " --model " + shellQuote(m)
+}
+
+// modelRE is what a model's name may be made of.
+var modelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$`)
+
+func chosenPath(dir string) string { return filepath.Join(dir, ".ws", "model") }
+
+// chosenModel is the model a workspace's session was started on by name,
+// which it keeps when ws starts it again; "" for none.
+func chosenModel(dir string) string {
+	b, err := os.ReadFile(chosenPath(dir))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// noteModel keeps the model named in a command that starts a session
+// (`--model x` or `--model=x` among given), or forgets one kept when the
+// command names none: the newest start decides.
+func noteModel(dir string, given []string) {
+	m := ""
+	for i, a := range given {
+		if v, ok := strings.CutPrefix(a, "--model="); ok {
+			m = v
+		} else if a == "--model" && i+1 < len(given) {
+			m = given[i+1]
+		}
+	}
+	if m == "" || !modelRE.MatchString(m) {
+		_ = os.Remove(chosenPath(dir))
+		return
+	}
+	if os.MkdirAll(filepath.Dir(chosenPath(dir)), 0o755) == nil {
+		_ = os.WriteFile(chosenPath(dir), []byte(m+"\n"), 0o644)
+	}
+}
+
+// hasConversation reports whether there is a conversation on disk to
+// carry on for a workspace: the one named, or the last held in it.
+func hasConversation(projectsDir, dir, session string) bool {
+	if session != "" && transcriptPath(projectsDir, session) != "" {
+		return true
+	}
+	id, _ := lastConversation(projectsDir, dir)
+	return id != ""
 }

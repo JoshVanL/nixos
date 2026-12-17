@@ -526,7 +526,7 @@ func next(w world, home, name string, background bool) error {
 		if !exists(w.root, name) || filepath.IsAbs(name) {
 			return fmt.Errorf("no sandbox or workspace named %q (see `ws`)", name)
 		}
-		started, err := start(w.root, filepath.Join(w.root, name), "claude -- "+shellQuote(msg))
+		started, err := start(w.root, filepath.Join(w.root, name), "claude"+modelFlag(filepath.Join(w.root, name), nil)+" -- "+shellQuote(msg))
 		if err != nil {
 			return err
 		}
