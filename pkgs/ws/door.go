@@ -39,7 +39,7 @@ func doorPath(home string) string {
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
-	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source",
+	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source", "gc",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "priority", "kill", "next",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
@@ -85,6 +85,10 @@ func doorAllows(args []string) (bool, string) {
 			return false, "the control session reads a workspace's links or an intake item: ws ref <workspace>, ws ref <n>"
 		}
 	}
+	// What may be removed is listed for it; removing is the user's alone.
+	if first == "gc" && !listOnly(args[1:], []string{"--json"}) {
+		return false, "ws gc only lists here (ws gc, ws gc --json): removing a workspace is the user's, in their own shell"
+	}
 	if first == "source" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "ws source only lists: ws source, ws source --json"
 	}
@@ -110,7 +114,7 @@ func devDoorAllows(args []string) (bool, string) {
 	if len(args) > 0 {
 		first = args[0]
 	}
-	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "source", "help"}, first) {
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "source", "gc", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
@@ -118,6 +122,10 @@ func devDoorAllows(args []string) (bool, string) {
 	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists
+	}
+	// What may be removed is listed for it; removing is the user's alone.
+	if first == "gc" && !listOnly(args[1:], []string{"--json"}) {
+		return false, "ws gc only lists here (ws gc, ws gc --json): removing a workspace is the user's, in their own shell"
 	}
 	if first == "source" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "ws source only lists: ws source, ws source --json"

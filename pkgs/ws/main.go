@@ -1143,6 +1143,52 @@ sessions of more pressing work are woken and verified first.
 	}
 	priorityCmd.Flags().Bool("json", false, "print as JSON")
 
+	gcCmd := &cobra.Command{
+		Use:   "gc [<workspace>...]",
+		Short: "List the finished workspaces that are safe to remove, and remove them on your yes",
+		Long: `ws never removes a workspace by itself, so finished ones pile up with their
+clones, container stores and conversations. ws gc lists the workspaces that
+are finished and hold nothing that exists nowhere else, and what each takes.
+
+A workspace is finished when the pull requests it names are merged or closed,
+when you marked it done, or when its session said done. It is offered only
+when, besides: no sandbox or session is in it, no clone holds changes, commits
+or stashes that no remote has (git is asked, each time), nothing in it is
+staged for you to post or push, it is not part of an open project, it was not
+used in the last three days, and its notes are in the machine's backup. One
+check that fails, or cannot be made, keeps it, and the list says which.
+
+  ws gc                      the list: safe to remove, and finished but kept
+  ws gc --remove [<ws>...]   move the safe ones to the trash, after your yes
+  ws gc --containers [<ws>...]  clear the container stores of workspaces with
+                             no sandbox open: images are pulled again
+  ws gc --trash              what is in the trash, and when each is deleted
+  ws gc --restore <ws>       bring one back, as it was
+  ws gc --empty              delete the trash now, for good
+  ws gc --report             for a weekly job: one line on the intake list
+                             when something is safe to remove. Removes nothing
+
+What is removed is moved to ~/sandbox/.trash with its conversations, and
+deleted for good by the watcher after the configured number of days. Nothing
+else in ws deletes a workspace.`,
+		ValidArgsFunction: rowNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			flag := func(n string) bool { b, _ := c.Flags().GetBool(n); return b }
+			restore, _ := c.Flags().GetString("restore")
+			if flag("report") {
+				return gcReport(w, loadConfig(), os.Stdout, time.Now())
+			}
+			return gcCommand(w, loadConfig(), os.Stdin, os.Stdout, args, flag("remove"), flag("containers"), flag("trash"), flag("empty"), flag("json"), restore)
+		},
+	}
+	gcCmd.Flags().Bool("remove", false, "move what is safe to remove to the trash, after your yes")
+	gcCmd.Flags().Bool("containers", false, "clear the container stores of workspaces with no sandbox open")
+	gcCmd.Flags().Bool("trash", false, "list the trash")
+	gcCmd.Flags().Bool("empty", false, "delete the trash now, for good")
+	gcCmd.Flags().String("restore", "", "bring a workspace back from the trash")
+	gcCmd.Flags().Bool("json", false, "print the list as JSON")
+	gcCmd.Flags().Bool("report", false, "work the list out with no terminal and file one line on the intake list when something is safe to remove: for a weekly job")
+
 	waitCmd := &cobra.Command{
 		Use:   "wait <name>...",
 		Short: "Set a row to wait for GitHub: nothing is left for you on it until something happens there",
@@ -2542,6 +2588,7 @@ rows that each waited an hour are ten hours.`,
 		logCmd,
 		snoozeCmd,
 		waitCmd,
+		gcCmd,
 		priorityCmd,
 		&cobra.Command{
 			Use:               "note <next step>",

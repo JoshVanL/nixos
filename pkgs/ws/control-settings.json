@@ -24,6 +24,8 @@
       "Bash(ws diff *)",
       "Bash(ws found --json)",
       "Bash(ws found)",
+      "Bash(ws gc --json)",
+      "Bash(ws gc)",
       "Bash(ws help *)",
       "Bash(ws help)",
       "Bash(ws intake --json)",

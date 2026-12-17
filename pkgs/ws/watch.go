@@ -313,6 +313,8 @@ func watch(w world, home string) {
 	var jobs []job
 	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt, threadsAt time.Time
 	var tokening atomic.Bool
+	var gcAt time.Time
+	var gcBusy atomic.Bool
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
 	fl := &flower{statePath: w.statePath}
@@ -545,6 +547,23 @@ func watch(w world, home string) {
 			trimJournal(journalPath(w.statePath), now)
 			trimFlow(flowPath(w.statePath), now)
 			trimFound(foundPath(w.statePath), now)
+		}
+		// The sizes of the workspaces, a few at a time, and the trash
+		// emptied of what has been in it long enough (gc.go). Beside the
+		// loop: both read or delete whole trees.
+		if now.Sub(gcAt) > 2*time.Minute && gcBusy.CompareAndSwap(false, true) {
+			gcAt = now
+			go func() {
+				defer gcBusy.Store(false)
+				for began := time.Now(); time.Since(began) < 20*time.Second; {
+					if !measureNext(w.root, time.Now()) {
+						break
+					}
+				}
+				for _, name := range expireTrash(w.root, cfg.TrashKeepDays, time.Now()) {
+					fmt.Fprintf(os.Stderr, "gc: %s deleted from the trash\n", name)
+				}
+			}()
 		}
 
 		// Keep the control Claude's suggestion current: when what needs the

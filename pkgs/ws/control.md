@@ -503,3 +503,19 @@ would not act on. Do not use em dashes, and write dates as DD/MM/YYYY.
 When a `/loop` runs in this session, brief again only when something changed
 since your last brief; otherwise reply with one line saying nothing changed.
 A repeated brief is noise he learns to ignore.
+
+## Finished workspaces
+
+`ws` removes no workspace by itself. `ws gc --json` lists the workspaces
+that are finished, each with why and, under `kept`, why it is not offered
+for removal ("" when it is safe), and what each takes on disk.
+
+- You may read that list. You never remove anything: `ws gc --remove`,
+  `--containers`, `--empty` and `--restore` are Josh's, in his own shell,
+  and are refused to you.
+- When Josh asks about disk space, or when the list shows a lot that is
+  safe to remove, tell him in a line how many workspaces and how much, and
+  that `ws gc` shows them. Do not list them all.
+- A workspace under `kept` with unpushed work or undrafted replies is
+  worth a line when he asks what is left over: it names work that was
+  never sent.

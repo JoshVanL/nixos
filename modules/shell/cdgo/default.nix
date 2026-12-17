@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays wakeSessions reviewAuthors;
+    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
@@ -73,6 +73,27 @@ in {
         reviews, each clone's unpushed commits and uncommitted changes, and
         its own state. Workspaces are kept where they are not backed up;
         this should be somewhere that is. Empty for off.
+      '';
+    };
+
+    gcReportCron = mkOption {
+      type = types.str;
+      default = "0 10 * * 1";
+      description = ''
+        When `ws gc --report` runs where Catalyst schedules the machine's
+        jobs: a 5 field cron spec in local time. It lists the finished
+        workspaces that are safe to remove and files one line on the intake
+        list. It removes nothing.
+      '';
+    };
+
+    trashKeepDays = mkOption {
+      type = types.ints.unsigned;
+      default = 14;
+      description = ''
+        How many days a workspace removed with `ws gc --remove` stays in the
+        trash (~/sandbox/.trash), from which `ws gc --restore` brings it
+        back, before the watcher deletes it for good. 0 keeps it for ever.
       '';
     };
 
@@ -319,6 +340,16 @@ in {
       user = config.me.username;
     };
 
+    # The weekly look at what is finished and safe to remove (`ws gc
+    # --report`): it files one line on ws's intake list and removes nothing.
+    # By Catalyst where the machine schedules its jobs with it, so that a
+    # failure is seen like any other job's, else by a timer.
+    me.data.catalyst.jobs.ws-gc = mkIf catalyst {
+      cron = cfg.gcReportCron;
+      unit = "ws-gc.service";
+      user = config.me.username;
+    };
+
     home-manager.users.${config.me.username} = {
       home.packages = [ pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ claudeDSH ]);
 
@@ -336,6 +367,27 @@ in {
           IOSchedulingClass = "idle";
           ExecStart = "${pkgs.ws}/bin/ws backup --quiet";
         };
+      };
+      systemd.user.services.ws-gc = {
+        Unit = {
+          Description = "ws: list the finished workspaces that are safe to remove";
+          X-SwitchMethod = "keep-old";
+        };
+        Service = {
+          Type = "oneshot";
+          # It asks git about every clone: never in the way of the work.
+          Nice = 15;
+          IOSchedulingClass = "idle";
+          ExecStart = "${pkgs.ws}/bin/ws gc --report";
+        };
+      };
+      systemd.user.timers.ws-gc = mkIf (!catalyst) {
+        Unit.Description = "ws: weekly look at what can be removed";
+        Timer = {
+          OnCalendar = "Mon 09:00";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
       };
       systemd.user.timers.ws-backup = mkIf (cfg.backupDir != "" && !catalyst) {
         Unit.Description = "ws: periodic backup";
