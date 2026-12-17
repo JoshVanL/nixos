@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -343,6 +344,8 @@ func (acc account) aged(now time.Time) string {
 // list returns every account with its usage, fetched when the cached reading
 // is older than maxAge and the account's access token is still valid.
 func (a accounts) list(maxAge time.Duration) []account {
+	accountMu.Lock()
+	defer accountMu.Unlock()
 	liveName := a.liveName()
 	var out []account
 	add := func(name, email, creds string, live bool) {
@@ -442,6 +445,8 @@ func (a accounts) save(name string) error {
 // use makes a profile the live login, first folding the live login's latest
 // tokens back into its own profile, since tokens rotate on every refresh.
 func (a accounts) use(name string) error {
+	accountMu.Lock()
+	defer accountMu.Unlock()
 	if _, err := os.Stat(a.creds(name)); err != nil {
 		return fmt.Errorf("no account %q (see `ws account`)", name)
 	}
@@ -689,4 +694,131 @@ func barUsage(acc account, now time.Time) string {
 		return ""
 	}
 	return fmt.Sprintf("%s %.0f%%", top.Label, top.Percent) + acc.aged(now)
+}
+
+// Switching by itself. The user names the accounts in the order they are
+// to be used (`ws account order`): the first that has room is the one to
+// be on. ws leaves the live account for a later one only when the live
+// one is at a limit, and comes back to an earlier one as soon as that has
+// room again, which for a session limit is the moment it resets.
+
+// switchAt is the share of a limit at which an account counts as full.
+const switchAt = 95.0
+
+func (a accounts) orderPath() string { return filepath.Join(a.dir(), ".order") }
+
+// order is the accounts in the order they are to be used; none for not
+// switching by itself.
+func (a accounts) order() []string {
+	b, err := os.ReadFile(a.orderPath())
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(b))
+}
+
+func (a accounts) setOrder(names []string) error {
+	if len(names) == 0 {
+		err := os.Remove(a.orderPath())
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	have := a.names()
+	for i, n := range names {
+		if !slices.Contains(have, n) {
+			return fmt.Errorf("no account %q (see `ws account`)", n)
+		}
+		if slices.Contains(names[:i], n) {
+			return fmt.Errorf("%s is named twice", n)
+		}
+	}
+	return os.WriteFile(a.orderPath(), []byte(strings.Join(names, "\n")+"\n"), 0o600)
+}
+
+// The user's own switch (`ws account use`) holds: held is the account
+// they chose, which ws does not leave for an earlier one, only when it is
+// full. A switch ws makes ends the hold.
+func (a accounts) heldPath() string { return filepath.Join(a.dir(), ".held") }
+
+func (a accounts) held() string {
+	b, _ := os.ReadFile(a.heldPath())
+	return strings.TrimSpace(string(b))
+}
+
+func (a accounts) hold(name string) {
+	if name == "" {
+		_ = os.Remove(a.heldPath())
+		return
+	}
+	_ = os.WriteFile(a.heldPath(), []byte(name+"\n"), 0o600)
+}
+
+// accountMu keeps a switch and a reading of usage apart in one process:
+// a reading taken across a switch would be filed under the wrong account.
+var accountMu sync.Mutex
+
+// room says whether an account has room at every limit Anthropic lists
+// for it (session, week, and a week for a model), as far as its last
+// reading tells: a limit whose reset has passed is empty again, and a
+// reading that lists none is one with nothing used. full is the limit in
+// the way, and known is false when there is no reading to go by (for the
+// live account, none that is recent: it is being used, so an old one
+// says nothing).
+func (acc account) room(now time.Time) (ok, known bool, full limit) {
+	if acc.Usage == nil || acc.Usage.Fetched.IsZero() || (acc.Live && now.Sub(acc.Usage.Fetched) > 2*usageEvery) {
+		return false, false, limit{}
+	}
+	for _, l := range acc.Usage.Limits {
+		if now.Before(l.Resets) && l.Percent >= switchAt && (full.Label == "" || l.Resets.After(full.Resets)) {
+			full = l
+		}
+	}
+	return full.Label == "", true, full
+}
+
+// pickAccount says which account to make live, and why, or "" to stay.
+// full reports that the live account is known to be at a limit, which is
+// when a switch is not to be put off. note is something to tell the user
+// without switching. held is the account the user switched to by hand.
+func pickAccount(accs []account, order []string, held string, now time.Time) (to, why, note string, full bool) {
+	at := func(name string) int { return slices.Index(order, name) }
+	var live *account
+	for i := range accs {
+		if accs[i].Live {
+			live = &accs[i]
+		}
+	}
+	// A login that is not saved, or an account the user left out of the
+	// order, is theirs to leave.
+	if live == nil || live.Name == "" || len(order) == 0 || at(live.Name) < 0 {
+		return "", "", "", false
+	}
+	liveOK, liveKnown, liveFull := live.room(now)
+	full = liveKnown && !liveOK
+	for _, name := range order {
+		i := slices.IndexFunc(accs, func(a account) bool { return a.Name == name })
+		if i < 0 || name == live.Name {
+			if name == live.Name && (liveOK || !liveKnown) {
+				return "", "", "", full
+			}
+			continue
+		}
+		if ok, known, _ := accs[i].room(now); !ok || !known {
+			continue
+		}
+		switch {
+		case full:
+			return name, fmt.Sprintf("%s is at %.0f%% of its %s limit until %s", live.Name, liveFull.Percent, liveFull.Label, resetTime(liveFull.Resets, now)), "", true
+		// One that comes first has room again: back to it, unless the
+		// user chose the live one themselves.
+		case at(name) < at(live.Name) && held != live.Name:
+			return name, name + " has room again, and comes before " + live.Name, "", false
+		}
+	}
+	if full {
+		note = fmt.Sprintf("Claude %s is at its %s limit until %s, and no other account is known to have room", live.Name, liveFull.Label, resetTime(liveFull.Resets, now))
+	}
+	return "", "", note, full
 }

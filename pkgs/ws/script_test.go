@@ -705,3 +705,102 @@ func TestBaseMergeIsNoNews(t *testing.T) {
 		t.Errorf("new work passing: %q", got)
 	}
 }
+
+// Which account to be on: the first in the order that has room; a later
+// one only when the live one is full; back the minute an earlier one's
+// limit has reset; and never one there is no reading of.
+func TestPickAccount(t *testing.T) {
+	now := time.Now()
+	u := func(session, week float64, resets time.Duration) *usage {
+		return &usage{Fetched: now.Add(-time.Minute), Limits: []limit{
+			{Label: "session", Percent: session, Resets: now.Add(resets)}, {Label: "week", Percent: week, Resets: now.Add(72 * time.Hour)}}}
+	}
+	order := []string{"a", "b", "home"}
+	accs := func(live string, a, b, home *usage) []account {
+		out := []account{{Name: "a", Usage: a}, {Name: "b", Usage: b}, {Name: "home", Usage: home}}
+		for i := range out {
+			out[i].Live = out[i].Name == live
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name     string
+		accs     []account
+		to, note string
+	}{
+		{"room where it is", accs("a", u(50, 20, time.Hour), u(0, 0, time.Hour), u(0, 0, time.Hour)), "", ""},
+		{"full: on to the next", accs("a", u(96, 20, time.Hour), u(10, 30, time.Hour), u(0, 0, time.Hour)), "b", ""},
+		{"both full: the last resort", accs("b", u(100, 20, time.Hour), u(100, 30, 2*time.Hour), u(5, 5, time.Hour)), "home", ""},
+		{"the first has reset: back to it", accs("home", u(100, 20, -time.Minute), u(100, 30, 2*time.Hour), u(5, 5, time.Hour)), "a", ""},
+		{"its week is full: not back to it", accs("home", u(0, 99, -time.Minute), u(100, 30, 2*time.Hour), u(5, 5, time.Hour)), "", ""},
+		{"the second has reset, the first not", accs("home", u(100, 20, time.Hour), u(100, 30, -time.Minute), u(5, 5, time.Hour)), "b", ""},
+		{"no reading of the last resort: not switched blind", accs("b", u(100, 20, time.Hour), u(100, 30, 2*time.Hour), nil), "", "no other account is known to have room"},
+		{"on the last resort with no reading of it, nothing ahead free", accs("home", u(100, 20, time.Hour), u(100, 30, time.Hour), nil), "", ""},
+		{"everything full", accs("a", u(100, 20, time.Hour), u(100, 30, time.Hour), u(99, 5, time.Hour)), "", "no other account is known to have room"},
+	} {
+		to, why, note, _ := pickAccount(c.accs, order, "", now)
+		if to != c.to || !strings.Contains(note, c.note) || (c.note == "") != (note == "") || (to != "") != (why != "") {
+			t.Errorf("%s: to %q (%s), note %q; want %q, %q", c.name, to, why, note, c.to, c.note)
+		}
+	}
+	// A live account's old reading says nothing of now.
+	old := accs("a", u(100, 20, time.Hour), u(0, 0, time.Hour), u(0, 0, time.Hour))
+	old[0].Usage.Fetched = now.Add(-3 * time.Hour)
+	if to, _, _, _ := pickAccount(old, order, "", now); to != "" {
+		t.Errorf("left the live account on a reading hours old: %q", to)
+	}
+	// No order, or a login that is not saved: never.
+	if to, _, _, _ := pickAccount(accs("a", u(100, 0, time.Hour), u(0, 0, 0), u(0, 0, 0)), nil, "", now); to != "" {
+		t.Errorf("switched with no order set: %q", to)
+	}
+	// Chosen by hand: kept while it has room, left when it is full.
+	chosen := accs("b", u(50, 20, time.Hour), u(60, 30, time.Hour), u(0, 0, time.Hour))
+	if to, _, _, _ := pickAccount(chosen, order, "b", now); to != "" {
+		t.Errorf("a switch made by hand was undone: %q", to)
+	}
+	if to, _, _, _ := pickAccount(chosen, order, "", now); to != "a" {
+		t.Errorf("with no hold: %q", to)
+	}
+	chosen[1].Usage = u(99, 30, time.Hour)
+	if to, _, _, full := pickAccount(chosen, order, "b", now); to != "a" || !full {
+		t.Errorf("held and full: %q %v", to, full)
+	}
+	// An account left out of the order is the user's to leave.
+	out := append(accs("", u(0, 0, time.Hour), u(0, 0, time.Hour), u(0, 0, time.Hour)), account{Name: "other", Live: true, Usage: u(100, 0, time.Hour)})
+	if to, _, _, _ := pickAccount(out, order, "", now); to != "" {
+		t.Errorf("left an account that is not in the order: %q", to)
+	}
+	// A reading that lists no limit is one with nothing used.
+	empty := accs("b", &usage{Fetched: now.Add(-50 * time.Hour)}, u(99, 0, time.Hour), nil)
+	if to, why, _, _ := pickAccount(empty, order, "", now); to != "a" || !strings.Contains(why, "until ") {
+		t.Errorf("an account with nothing used: %q (%s)", to, why)
+	}
+	// The order is kept, and only of accounts there are.
+	a := accounts{home: t.TempDir()}
+	for _, n := range []string{"a", "b"} {
+		_ = os.MkdirAll(filepath.Join(a.dir(), n), 0o700)
+		_ = os.WriteFile(a.creds(n), []byte("{}"), 0o600)
+	}
+	if err := a.setOrder([]string{"b", "nope"}); err == nil {
+		t.Error("an account that is not there was taken")
+	}
+	if err := a.setOrder([]string{"b", "b"}); err == nil {
+		t.Error("an account named twice was taken")
+	}
+	if err := a.setOrder([]string{"b", "a"}); err != nil || strings.Join(a.order(), " ") != "b a" {
+		t.Errorf("order: %v %v", a.order(), err)
+	}
+	if err := a.setOrder(nil); err != nil || len(a.order()) != 0 {
+		t.Errorf("off: %v %v", a.order(), err)
+	}
+}
+
+// A switch ws makes is no alarm, and is told every time.
+func TestSwitchPopup(t *testing.T) {
+	if level, _, _ := popup("Account switched to a: a has room again, and comes before b"); level == "critical" {
+		t.Error("a switch is shown as critical")
+	}
+	if level, _, _ := popup("Claude a is at its session limit until 20:40, and no other account is known to have room"); level != "critical" {
+		t.Errorf("nothing has room: %s", level)
+	}
+}

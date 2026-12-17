@@ -37,7 +37,7 @@ type watcher struct {
 
 // usageNotes warns once per limit and reset when the live account passes
 // 90%, naming the account with the most room.
-func (w *watcher) usageNotes(accs []account) (notes []string) {
+func (w *watcher) usageNotes(accs []account, auto bool) (notes []string) {
 	for _, acc := range accs {
 		if !acc.Live || acc.Usage == nil {
 			continue
@@ -50,7 +50,8 @@ func (w *watcher) usageNotes(accs []account) (notes []string) {
 			}
 			w.warned[key] = true
 			note := fmt.Sprintf("Claude %s is at %.0f%% of its %s limit", acc.Name, l.Percent, l.Label)
-			if alt, al, ok := alternative(accs, l.Label); ok {
+			// With an order set ws switches by itself: no hint to.
+			if alt, al, ok := alternative(accs, l.Label); ok && !auto {
 				note += fmt.Sprintf("; ws account use %s (%.0f%%)", alt.Name, al.Percent)
 			}
 			notes = append(notes, note)
@@ -319,6 +320,9 @@ func watch(w world, home string) {
 	var gcBusy atomic.Bool
 	var idleAt time.Time
 	var idling atomic.Bool
+	var switchAt2, switched time.Time
+	var switching atomic.Bool
+	switchNote := make(chan string, 2)
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
 	fl := &flower{statePath: w.statePath}
@@ -384,11 +388,58 @@ func watch(w world, home string) {
 		select {
 		case list := <-usageDone:
 			usageText = ""
-			notes = append(notes, wt.usageNotes(list)...)
+			notes = append(notes, wt.usageNotes(list, len(accs.order()) > 0)...)
 			for _, acc := range list {
 				if acc.Live {
 					usageText = barUsage(acc, now)
 				}
+			}
+		default:
+		}
+		// The account to be on (account.go): looked at every minute from
+		// the readings there are, with nothing asked of Anthropic, so that
+		// an account is come back to the minute its limit resets.
+		if now.Sub(switchAt2) > time.Minute && switching.CompareAndSwap(false, true) {
+			switchAt2 = now
+			go func() {
+				defer switching.Store(false)
+				order := accs.order()
+				if len(order) == 0 {
+					return
+				}
+				to, why, note, full := pickAccount(accs.list(1000*time.Hour), order, accs.held(), time.Now())
+				if note != "" {
+					select {
+					case switchNote <- note:
+					default:
+					}
+				}
+				// Not to and fro: a switch stands for a while, unless the
+				// account switched to turns out to be full itself.
+				if to == "" || (!full && time.Since(switched) < 10*time.Minute) {
+					return
+				}
+				if err := accs.use(to); err != nil {
+					fmt.Fprintf(os.Stderr, "account: not switched to %s: %s\n", to, err)
+					return
+				}
+				accs.hold("")
+				switched = time.Now()
+				fmt.Fprintf(os.Stderr, "account: switched to %s: %s\n", to, why)
+				select {
+				case switchNote <- "Account switched to " + to + ": " + why:
+				default:
+				}
+			}()
+		}
+		select {
+		case n := <-switchNote:
+			// A switch is always said. That nothing has room is said
+			// once for each time it comes about (the note names when
+			// the limit resets).
+			if strings.HasPrefix(n, "Account switched") || !wt.warned["account "+n] {
+				wt.warned["account "+n] = true
+				notes = append(notes, n)
 			}
 		default:
 		}

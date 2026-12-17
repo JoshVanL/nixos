@@ -1462,10 +1462,57 @@ saved back into its own profile.`,
 				if err := accs.use(args[0]); err != nil {
 					return err
 				}
+				// Your own choice holds: ws does not go back to an earlier
+				// account while this one has room (ws account order).
+				if len(accs.order()) > 0 {
+					accs.hold(args[0])
+				}
 				fmt.Printf("%s is live: new sessions use it now, running ones at their next request.\n", args[0])
 				return nil
 			},
 		},
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Bool("off", false, "stop switching by itself")
+		}, &cobra.Command{
+			Use:   "order [<name>...]",
+			Short: "Say in which order the accounts are used, for ws to switch between them by itself",
+			Long: `Name the accounts in the order they are to be used. ws watch then keeps
+the first that has room as the live login: it leaves the live account for a
+later one only when the live one is at 95% of any limit Anthropic lists for
+it (session, week, or a week for one model), and
+comes back to an earlier one the minute that one's limit resets.
+
+  ws account order work-a work-b personal   work-a first, personal as the last resort
+  ws account order                          show the order
+  ws account order --off                    stop switching by itself
+
+A switch moves every session at their next request, and each then reads its
+conversation anew on the other account, which costs tokens: so ws does not
+switch to and fro. An account you switch to yourself (ws account use) is kept
+until it is full. It never switches to an account it has no reading of, and
+says so when the live one is full and nothing else is known to have room.`,
+			ValidArgsFunction: accountNames,
+			RunE: func(c *cobra.Command, args []string) error {
+				off, _ := c.Flags().GetBool("off")
+				switch {
+				case off:
+					if err := accs.setOrder(nil); err != nil {
+						return err
+					}
+					fmt.Println("ws no longer switches accounts by itself.")
+				case len(args) > 0:
+					if err := accs.setOrder(args); err != nil {
+						return err
+					}
+					fmt.Printf("Used in this order: %s. ws watch switches between them by itself.\n", strings.Join(args, ", "))
+				case len(accs.order()) == 0:
+					fmt.Println("No order set: ws does not switch accounts by itself (ws account order <name>...).")
+				default:
+					fmt.Printf("Used in this order: %s.\n", strings.Join(accs.order(), ", "))
+				}
+				return nil
+			},
+		}),
 		&cobra.Command{
 			Use:               "save <name>",
 			Short:             "Save the live login as a named account",
