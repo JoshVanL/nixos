@@ -542,12 +542,17 @@ func tag(r row, kids []row) []seg {
 	case "stalled":
 		out = append(out, seg{"stalled", red})
 	case "review":
-		// What a review workspace finished is a review to post; elsewhere
-		// it is the user's own work to look over.
-		if r.ReviewOf != "" {
+		// The step it leaves the user, as the session named it. With
+		// none named: a review workspace finished a review to post, and
+		// anything else is something to read.
+		step := map[string]string{"post": "to post", "push": "to push", "merge": "to merge", "ci": "CI needs you", "decide": "to decide", "read": "to read"}[r.Do]
+		switch {
+		case step != "":
+			out = append(out, seg{step, yellow})
+		case r.ReviewOf != "":
 			out = append(out, seg{"to post", yellow})
-		} else {
-			out = append(out, seg{"your work", yellow})
+		default:
+			out = append(out, seg{"to read", yellow})
 		}
 	case "waiting":
 		on := map[string]string{"ci": "CI", "author": "author", "reviewer": "reviewer"}[r.On]

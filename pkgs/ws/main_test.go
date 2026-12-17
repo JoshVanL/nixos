@@ -4374,7 +4374,7 @@ func TestStatusSections(t *testing.T) {
 		}
 		at += i + len(w)
 	}
-	for _, w := range []string{"blocked · cannot push", "asking · OK to rename?", "stalled · says it is working", "your work · wave 4 diff ready", "to post · 2 blocking, 1 nit"} {
+	for _, w := range []string{"blocked · cannot push", "asking · OK to rename?", "stalled · says it is working", "to read · wave 4 diff ready", "to post · 2 blocking, 1 nit"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("%q missing in:\n%s", w, got)
 		}

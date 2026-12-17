@@ -201,3 +201,27 @@ func TestLiveMark(t *testing.T) {
 		t.Errorf("the row: %q", line)
 	}
 }
+
+// A session that finished something is labelled with the step it leaves
+// the user, not with a word for the work.
+func TestReviewLabel(t *testing.T) {
+	for _, c := range []struct {
+		r    row
+		want string
+	}{
+		{row{Kind: "session", Eff: "review", Do: "push"}, "to push"},
+		{row{Kind: "session", Eff: "review", Do: "post"}, "to post"},
+		{row{Kind: "session", Eff: "review", Do: "decide"}, "to decide"},
+		{row{Kind: "session", Eff: "review", Do: "merge"}, "to merge"},
+		{row{Kind: "session", Eff: "review", Do: "ci"}, "CI needs you"},
+		{row{Kind: "session", Eff: "review", Do: "read"}, "to read"},
+		{row{Kind: "session", Eff: "review"}, "to read"},
+		{row{Kind: "session", Eff: "review", ReviewOf: "o/r#1"}, "to post"},
+		{row{Kind: "session", Eff: "review", ReviewOf: "o/r#1", Do: "push"}, "to push"},
+	} {
+		got := plainTag(tag(c.r, nil))
+		if !strings.Contains(got, c.want) || strings.Contains(got, "your work") {
+			t.Errorf("%+v: %q, want %q", c.r.Do, got, c.want)
+		}
+	}
+}
