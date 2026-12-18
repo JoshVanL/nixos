@@ -514,7 +514,7 @@ func next(w world, home, name string, background bool) error {
 	// A session ws stopped for being idle takes it in its own
 	// conversation, started again: not a new one beside it (idle.go).
 	if st, err := loadState(w.statePath); err == nil {
-		if _, was := st.Idled[parkKey(w.root, name)]; was {
+		if _, was := asleep(w.statePath, st, w.root, parkKey(w.root, name)); was && exists(w.root, parkKey(w.root, name)) {
 			if err := wakeUp(w, loadConfig(), parkKey(w.root, name)); err != nil {
 				return err
 			}

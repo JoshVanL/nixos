@@ -225,3 +225,36 @@ func TestReviewLabel(t *testing.T) {
 		}
 	}
 }
+
+// A session that was running and is not, whatever stopped it, is one ws
+// may start for news: also when the record of its stop was lost. Not one
+// the user killed, and none at all between ws stop and ws resume.
+func TestAsleep(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	path := filepath.Join(home, "sandbox", ".ws", "state.json")
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	b, _ := json.Marshal([]running{{Dir: filepath.Join(root, "lost"), Session: "s-lost"}, {Dir: filepath.Join(root, "idled"), Session: "s-old"}})
+	if err := os.WriteFile(runningPath(path), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := state{Idled: map[string]idled{"idled": {At: 5, Session: "s-new"}}}
+	if rec, ok := asleep(path, st, root, "idled"); !ok || rec.Session != "s-new" {
+		t.Errorf("one ws stopped: %+v %v", rec, ok)
+	}
+	if rec, ok := asleep(path, st, root, "lost"); !ok || rec.Session != "s-lost" {
+		t.Errorf("one whose record was lost: %+v %v", rec, ok)
+	}
+	if _, ok := asleep(path, st, root, "killed"); ok {
+		t.Error("one the user killed is started")
+	}
+	if _, ok := asleep(path, st, root, ""); ok {
+		t.Error("no workspace")
+	}
+	st.Paused = 1
+	for _, ws := range []string{"idled", "lost"} {
+		if _, ok := asleep(path, st, root, ws); ok {
+			t.Errorf("%s is started after ws stop", ws)
+		}
+	}
+}

@@ -206,6 +206,15 @@ const sandboxClaude = "claude-d"
 // resume starts the sandboxes that were running and are not now, each with
 // its Claude conversation resumed. names limits it to those workspaces.
 func resume(w world, names []string) error {
+	// What ws stop held still moves again.
+	_ = verifyLocked(w.statePath, func() error {
+		st, err := loadState(w.statePath)
+		if err != nil || st.Paused == 0 {
+			return err
+		}
+		st.Paused = 0
+		return st.save(w.statePath)
+	})
 	list := stopped(w.statePath, holders(w.root))
 	if len(names) > 0 {
 		list = nil

@@ -412,7 +412,8 @@ passed to claude as they are:
 			// One ws stopped for being idle is started again first, so that
 			// its own conversation takes the prompt (idle.go).
 			if st, err := loadState(statePath); err == nil && command != "" {
-				if ws := workspaceOf(root, dir); ws != "" && st.Idled[ws].At != 0 {
+				if _, sleeps := asleep(statePath, st, root, workspaceOf(root, dir)); sleeps {
+					ws := workspaceOf(root, dir)
 					if err := wakeUp(w, loadConfig(), ws); err != nil {
 						return err
 					}
@@ -1815,6 +1816,16 @@ that turn, so let busy ones finish first (ws shows them under WORKING).`,
 					}
 					fmt.Printf("%-40s stopped\n", h.Name)
 				}
+				// Held still until ws resume: ws starts none by itself for
+				// news meanwhile (idle.go).
+				_ = verifyLocked(statePath, func() error {
+					st, err := loadState(statePath)
+					if err != nil {
+						return err
+					}
+					st.Paused = time.Now().UnixMilli()
+					return st.save(statePath)
+				})
 				fmt.Println("\nStart them again, conversations resumed: ws resume")
 				return nil
 			},
@@ -3238,7 +3249,10 @@ type state struct {
 	Priority map[string]string `json:"priority,omitempty"`
 	// The workspaces whose sessions ws stopped for being idle (idle.go),
 	// to start again when something is to be handed to them.
-	Idled       map[string]idled      `json:"idled,omitempty"`
+	Idled map[string]idled `json:"idled,omitempty"`
+	// When the user stopped every sandbox (ws stop), until ws resume: ws
+	// starts none by itself meanwhile.
+	Paused      int64                 `json:"paused,omitempty"`
 	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
 	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
 	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it

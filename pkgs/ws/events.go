@@ -537,6 +537,11 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			for ws := range st.Idled {
 				there[ws] = true
 			}
+			for _, r := range loadRunning(w.statePath) {
+				if _, sleeps := asleep(w.statePath, st, w.root, filepath.Base(r.Dir)); sleeps && filepath.Dir(r.Dir) == w.root {
+					there[filepath.Base(r.Dir)] = true
+				}
+			}
 			for ws, ok := range there {
 				if !ok {
 					continue
@@ -547,7 +552,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			}
 			own := owners(w.root, loadProjects(w.root), gh, said, maps2(prw.Pulses, fresh), func(ws string) bool {
 				_, ok := holderIn(w.root, filepath.Join(w.root, ws))
-				_, idle := st.Idled[ws]
+				_, idle := asleep(w.statePath, st, w.root, ws)
 				return ok || idle
 			})
 			for _, e := range evs {
@@ -597,7 +602,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		switch {
 		case st.NoWake[project]:
 			return reachNever
-		case st.Idled[project].At != 0: // stopped for being idle: started for it
+		case func() bool { _, ok := asleep(w.statePath, st, w.root, project); return ok }(): // stopped: started for it
 			return reachNow
 		case !slices.ContainsFunc(hs, func(h holder) bool { return h.Name == project || filepath.Base(h.Dir) == project }):
 			return reachLater
@@ -627,7 +632,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	wasAsked, wasOwed := maps.Clone(prw.LinearAsked), maps.Clone(prw.LinearOwed)
 	for ws, evs := range linearAsks(w.root, st, prw.LinearAsked, prw.LinearOwed, slices.Sorted(maps.Keys(mergedFor)), func(ws string) bool {
 		_, ok := holderIn(w.root, filepath.Join(w.root, ws))
-		_, idle := st.Idled[ws]
+		_, idle := asleep(w.statePath, st, w.root, ws)
 		return ok || idle
 	}, now) {
 		prw.Pending[ws] = trimPending(append(prw.Pending[ws], evs...), now)
@@ -739,7 +744,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		// Stopped by ws for being idle: started, conversation carried
 		// on, and handed what waits. Tried again only after a while when
 		// that fails (no room under the cap, say).
-		if _, was := st.Idled[ws]; i < 0 && was {
+		if _, was := asleep(w.statePath, st, w.root, ws); i < 0 && was && exists(w.root, ws) {
 			if now.Sub(wt.tried[ws]) < 2*time.Minute {
 				continue
 			}

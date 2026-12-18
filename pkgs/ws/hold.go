@@ -575,7 +575,7 @@ func send(root, sessionsDir, home, name, text string) error {
 		w := world{root: root, sessionsDir: sessionsDir, projectsDir: filepath.Join(home, ".claude", "projects"), statePath: statePathOf(root)}
 		ws := parkKey(root, name)
 		st, serr := loadState(w.statePath)
-		if _, was := st.Idled[ws]; serr != nil || !was || !exists(root, ws) {
+		if _, was := asleep(w.statePath, st, root, ws); serr != nil || !was || !exists(root, ws) {
 			return err
 		}
 		if werr := wakeUp(w, loadConfig(), ws); werr != nil {

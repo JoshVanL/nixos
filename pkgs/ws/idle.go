@@ -288,12 +288,12 @@ func wakeUp(w world, cfg config, ws string) error {
 	if err != nil {
 		return err
 	}
-	rec, was := st.Idled[ws]
+	rec, was := asleep(w.statePath, st, w.root, ws)
 	if h, ok := holderIn(w.root, dir); ok {
 		// Started a moment ago, by another that woke it or by the user:
 		// at its prompt before anything is typed.
 		if was {
-			_ = forgetIdled(w.statePath, ws, rec.At)
+			_ = forgetIdled(w.statePath, ws, 0)
 			return atPrompt(w, h.Name)
 		}
 		return nil
@@ -315,7 +315,7 @@ func wakeUp(w world, cfg config, ws string) error {
 	if err != nil {
 		return err
 	}
-	if err := forgetIdled(w.statePath, ws, rec.At); err != nil {
+	if err := forgetIdled(w.statePath, ws, 0); err != nil {
 		return err
 	}
 	return atPrompt(w, name)
@@ -526,4 +526,27 @@ func (s screen) head(rs []row) string {
 		line += live
 	}
 	return line
+}
+
+// asleep says whether a workspace's session is one ws may start by
+// itself when there is something for it, and which conversation to carry
+// on: one ws stopped for being idle, or one that was running and no
+// longer is (a reboot, a logout, or a stop whose record was lost), which
+// `ws resume` would start as well. Not one the user stopped with ws
+// kill, which is off that list, and none at all after `ws stop`, until
+// `ws resume`: that is the user holding everything still.
+func asleep(statePath string, st state, root, ws string) (idled, bool) {
+	if st.Paused != 0 || ws == "" {
+		return idled{}, false
+	}
+	if rec, ok := st.Idled[ws]; ok {
+		return rec, true
+	}
+	dir := filepath.Join(root, ws)
+	for _, r := range loadRunning(statePath) {
+		if r.Dir == dir {
+			return idled{Session: r.Session}, true
+		}
+	}
+	return idled{}, false
 }
