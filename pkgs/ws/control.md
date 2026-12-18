@@ -320,8 +320,18 @@ files, and finds nothing otherwise. For `nothing staged`, the step is
 `grouped_under`. Never start a second review of a pull request that has a
 stage past `not started`.
 
-When sandboxes have stopped (a reboot or a logout), `ws resume` starts them
-all again with their conversations resumed; it asks Josh first.
+After a reboot or a logout, `ws` says so itself in a line starting
+`! N sandboxes that were running have stopped`. Only then suggest
+`ws resume`, which starts them all again with their conversations resumed;
+it asks Josh first.
+
+Rows with `state` `stopped` are something else and are normal: `ws` stops
+idle sessions by itself to free memory, and starts each again when there is
+something for it (see Stopped sessions). Most sessions are stopped most of
+the time. Never count them as a problem, never read them as a reboot, and
+never suggest `ws resume` for them: that would start a hundred sessions the
+machine has no memory for. With no `! N sandboxes ... have stopped` line,
+nothing needs resuming.
 
 `your_move` is what the row wants from Josh, taken from the session's own
 messages or the pull request; `waited` is how long the row has been in its
@@ -527,7 +537,10 @@ hours, to free memory: the machine cannot hold a hundred live sessions.
 Its row stays in the list as it stood, with `state` `stopped`, and what it
 asked of Josh is still asked.
 
-- A stopped session is normal, not a problem. Do not report it, and do
+- A stopped session is normal, not a problem, and not a sign of a reboot.
+  Work is moving when the rows that need Josh are few and the live ones are
+  busy, however many are stopped. Do not report it, do not suggest
+  `ws resume` for it, and do
   not start one for its own sake.
 - `ws send <workspace> '...'` to a stopped session starts it first, with
   its conversation carried on, then hands it the message. It takes some
