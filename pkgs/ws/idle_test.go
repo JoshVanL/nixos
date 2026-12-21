@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,5 +257,172 @@ func TestAsleep(t *testing.T) {
 		if _, ok := asleep(path, st, root, ws); ok {
 			t.Errorf("%s is started after ws stop", ws)
 		}
+	}
+}
+
+// A session that waits on a pull request which has merged is not put in
+// front of the user while its session is told and says what is left.
+// It is their turn when nothing tells it, or it was told and said nothing.
+func TestWaitOverMerged(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	conf := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("WS_CONFIG", conf)
+	wakes := func(on bool) {
+		t.Helper()
+		if err := os.WriteFile(conf, []byte(fmt.Sprintf(`{"wakeSessions":%v}`, on)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wakes(true)
+	said := now.Add(-3 * 24 * time.Hour)
+	say := func(ws string, d declared, at time.Time) {
+		t.Helper()
+		d.TurnAt, d.At = at.Add(-time.Minute).UnixMilli(), at.UnixMilli()
+		dir := filepath.Join(root, ws)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.save(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("merged", declared{State: "waiting", Line: "on CI", On: "ci", PR: "o/r#1"}, said)
+	say("closed", declared{State: "waiting", Line: "on a review", On: "reviewer", PR: "o/r#2"}, said)
+	say("green", declared{State: "waiting", Line: "on CI", On: "ci", PR: "o/r#3"}, said)
+	say("open", declared{State: "waiting", Line: "on a review", On: "reviewer", PR: "o/r#4"}, said)
+	gh := ghCache{Fetched: now, Closed: map[string]string{"O/R#2": "CLOSED"}, Mine: []myPR{
+		{PR: "o/r#1", State: "MERGED", Checks: "SUCCESS"}, {PR: "o/r#3", State: "OPEN", Checks: "SUCCESS"}, {PR: "o/r#4", State: "OPEN"},
+	}}
+	if got := prOver("O/R#1", gh) + "|" + prOver("o/r#2", gh) + "|" + prOver("o/r#3", gh) + "|" + prOver("o/x#9", gh); got != overMerged+"|"+overClosed+"||" {
+		t.Fatalf("how each ended: %q", got)
+	}
+	st := state{Idled: map[string]idled{"merged": {At: now.UnixMilli()}, "closed": {At: now.UnixMilli()}, "green": {At: now.UnixMilli()}, "open": {At: now.UnixMilli()}}}
+	effs := func(st state, at time.Time) string {
+		var out []string
+		for _, ws := range []string{"merged", "closed", "green", "open"} {
+			r, _ := stoppedRow(root, ws, st, gh, at)
+			out = append(out, ws+"="+r.Eff)
+		}
+		return strings.Join(out, " ")
+	}
+	// Merged or closed stays out of the Inbox; passing checks on an open
+	// pull request are the user's turn, as before.
+	if got := effs(st, now); got != "merged=waiting closed=waiting green=review open=waiting" {
+		t.Fatalf("as rows: %s", got)
+	}
+	if r, _ := stoppedRow(root, "merged", st, gh, now); !strings.Contains(r.Note, "it merged") || needsUser(levelOf(r, now)) {
+		t.Errorf("the merged one: %q, level %s", r.Note, levelOf(r, now))
+	}
+	// With nothing that tells sessions, or for one taken out of it, the
+	// user is shown it, as they always were.
+	wakes(false)
+	if got := effs(st, now); !strings.HasPrefix(got, "merged=review closed=review") {
+		t.Errorf("with no waking: %s", got)
+	}
+	wakes(true)
+	off := st
+	off.NoWake = map[string]bool{"merged": true}
+	if got := effs(off, now); !strings.HasPrefix(got, "merged=review closed=waiting") {
+		t.Errorf("with one taken out: %s", got)
+	}
+	// Its session is told once, whether it runs or is one ws starts for news.
+	prw := &prWatch{Pending: map[string][]prEvent{}, Log: map[string][]prEvent{}}
+	hs := []holder{{Name: "closed", Workspace: "closed"}, {Name: "green", Workspace: "green"}, {Name: "open", Workspace: "open"}}
+	tell := state{Idled: map[string]idled{"merged": {At: now.UnixMilli()}}}
+	got := oversToTell(w, tell, hs, gh, prw, now)
+	if len(got) != 2 || got["merged"].What != overMerged || got["merged"].PR != "o/r#1" || got["closed"].What != overClosed || !strings.HasSuffix(got["merged"].URL, "/o/r/pull/1") {
+		t.Fatalf("to tell: %+v", got)
+	}
+	if again := oversToTell(w, tell, hs, gh, prw, now.Add(time.Minute)); len(again) != 0 {
+		t.Fatalf("told twice: %+v", again)
+	}
+	if err := prw.save(root); err != nil {
+		t.Fatal(err)
+	}
+	// Told, and silent past the grace: the user's turn after all.
+	if got := effs(st, now.Add(overGrace-time.Minute)); !strings.HasPrefix(got, "merged=waiting") {
+		t.Errorf("within the grace: %s", got)
+	}
+	if got := effs(st, now.Add(overGrace+time.Minute)); !strings.HasPrefix(got, "merged=review") {
+		t.Errorf("told and silent: %s", got)
+	}
+	// It says again that it waits on the same merged pull request (a
+	// release, say): its choice, kept out of the Inbox, and not told again.
+	say("merged", declared{State: "waiting", Line: "on the release", On: "other", PR: "o/r#1"}, now.Add(time.Minute))
+	if got := effs(st, now.Add(2*overGrace)); !strings.HasPrefix(got, "merged=waiting") {
+		t.Errorf("after it said so again: %s", got)
+	}
+	if again := oversToTell(w, tell, hs, gh, prw, now.Add(5*time.Minute)); len(again) != 0 {
+		t.Fatalf("told again for the same pull request: %+v", again)
+	}
+	// Told already by the pull request's own news: not again.
+	prw2 := &prWatch{Pending: map[string][]prEvent{"closed": {{PR: "o/r#2", What: "it was closed without merging", At: now}}}, Log: map[string][]prEvent{}}
+	if got := oversToTell(w, state{}, hs, gh, prw2, now); len(got) != 0 {
+		t.Fatalf("told beside its own news: %+v", got)
+	}
+	// It waits on another pull request that is over: told of that one.
+	say("merged", declared{State: "waiting", Line: "on a review", On: "reviewer", PR: "o/r#2"}, now.Add(2*time.Minute))
+	if got := oversToTell(w, tell, nil, gh, prw, now.Add(6*time.Minute)); got["merged"].What != overClosed {
+		t.Fatalf("a new wait that is over: %+v", got)
+	}
+}
+
+// The edges of a wait that ended in a merge: a session nothing can start
+// is the user's to see; one that said it waits after the merge chose to;
+// and one told by the pull request's own news has answered by what it
+// said since.
+func TestWaitOverMergedEdges(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	conf := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("WS_CONFIG", conf)
+	if err := os.WriteFile(conf, []byte(`{"wakeSessions":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	say := func(ws string, d declared, at time.Time) {
+		t.Helper()
+		d.TurnAt, d.At = at.Add(-time.Minute).UnixMilli(), at.UnixMilli()
+		dir := filepath.Join(root, ws)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.save(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	merged := now.Add(-time.Hour)
+	gh := ghCache{Fetched: now, Mine: []myPR{{PR: "o/r#1", State: "MERGED", Checks: "SUCCESS", MergedAt: merged}}}
+	wait := declared{State: "waiting", Line: "on CI", On: "ci", PR: "o/r#1"}
+	// Killed: in no record ws could start it from.
+	say("killed", wait, merged.Add(-time.Hour))
+	if r, ok := stoppedRow(root, "killed", state{}, gh, now); ok && r.Eff != "review" {
+		t.Errorf("a killed session's merged wait: %q (%s)", r.Eff, r.Note)
+	}
+	// Said after the merge: no wait that GitHub ends.
+	say("knew", declared{State: "waiting", Line: "on the release", On: "ci", PR: "o/r#1"}, merged.Add(10*time.Minute))
+	d, _ := loadDeclared(filepath.Join(root, "knew"))
+	if over := waitOver(d, gh); over != "" {
+		t.Errorf("a wait said after the merge is over: %q", over)
+	}
+	// Told by the merge's own news, then it said it waits: its answer,
+	// also once the grace has passed (here GitHub gave no merge time).
+	gh2 := ghCache{Fetched: now, Mine: []myPR{{PR: "o/r#1", State: "MERGED"}}}
+	told := now.Add(-2 * overGrace)
+	say("answered", declared{State: "waiting", Line: "on the release", On: "other", PR: "o/r#1"}, told.Add(time.Minute))
+	prw := &prWatch{Pending: map[string][]prEvent{}, Log: map[string][]prEvent{"answered": {{PR: "o/r#1", What: "it merged", At: told}}}}
+	st := state{Idled: map[string]idled{"answered": {At: now.UnixMilli()}}}
+	if got := oversToTell(w, st, nil, gh2, prw, now); len(got) != 0 || prw.OverTold["answered"].At != told.UnixMilli() {
+		t.Fatalf("told by its own news: %+v, %+v", got, prw.OverTold)
+	}
+	if err := prw.save(root); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := stoppedRow(root, "answered", st, gh2, now); r.Eff != "waiting" {
+		t.Errorf("it answered its news, and is shown: %q (%s)", r.Eff, r.Note)
 	}
 }

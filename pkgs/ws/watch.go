@@ -24,7 +24,9 @@ type watcher struct {
 	waking   bool
 	wakeDone chan wakeResult
 	// When starting a stopped session for what waits was last tried.
-	tried  map[string]time.Time
+	tried map[string]time.Time
+	// When sessions waiting on a finished pull request were last looked for.
+	overAt time.Time
 	prs    map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
 	warned map[string]bool // account limits already warned about, by limit and reset
 
@@ -555,6 +557,7 @@ func watch(w world, home string) {
 		w.fill(rs)
 		// Which rows are stuck on their screen (stuck.go): here only, as
 		// it reads screens, and only with its key on.
+		stuckW.menus = loadConfig().Inbox.AnswerMenus
 		stuckW.mark(rs, loadConfig().Stuck.Detect, now)
 		noteRunning(w.statePath, hs, rs)
 		// The transcripts, for how full each session is and what was

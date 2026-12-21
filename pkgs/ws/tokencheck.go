@@ -115,7 +115,7 @@ var askToken = func(ctx context.Context, tok string) (status int, expires string
 	if err != nil {
 		return 0, "", false
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	return res.StatusCode, res.Header.Get("github-authentication-token-expiration"), true
 }
 

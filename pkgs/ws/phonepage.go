@@ -286,9 +286,9 @@ wsPending();
 document.addEventListener('visibilitychange',function(){if(!document.hidden)wsPending();});
 `
 
-var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><head><meta charset="utf-8">
+var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html{{if .Class}} class="{{.Class}}"{{end}}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#282828"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="{{.ThemeColor}}"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json">
 <title>{{.Title}}</title><style>{{.CSS}}</style></head><body>
@@ -325,6 +325,9 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 {{else if .Mono}}<div class="mono">{{.HTML}}</div>
 {{else}}<div class="info">{{.HTML}}</div>{{end}}{{end}}
 </div>{{end}}
+{{if .Zoo}}<pre id="zoo" class="mono" aria-hidden="true" style="white-space:pre;overflow:hidden;color:var(--dim);margin:0 .6em">{{.ZooStill}}</pre>
+<script>(function(){var f={{.Zoo}},i=0,z=document.getElementById('zoo');if(!z||!f.length||matchMedia('(prefers-reduced-motion: reduce)').matches)return;setInterval(function(){i=(i+1)%f.length;z.textContent=f[i];},70);})();</script>{{end}}
+{{if .More}}<main>{{range .More}}<a class="card" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span></div></a>{{end}}</main>{{end}}
 {{with .Project}}{{if .Manager}}<div class="bar" id="bar" data-live="idle"><form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.Key}}"><input type="hidden" name="a" value="send">
 <div class="row"><textarea name="text" rows="1" placeholder="Message the manager of {{.Name}}"></textarea><button class="go">Send</button></div></form></div>{{end}}{{end}}
 {{if .StartControl}}<main><h1>Control</h1>
@@ -371,7 +374,9 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html><
 <div class="fresh">Live: this page keeps itself up to date.</div>
 </main>
 <div class="bar" id="bar" data-live="idle">
-{{if .Keys}}<div class="hint">It is showing a question. Read it under "Its screen now", then press:</div><div class="keys">
+{{if .Keys}}{{if .Options}}<div class="hint">It is showing a menu. Pick an answer:</div><div class="keys" style="max-height:38vh;overflow-y:auto">
+{{range .Options}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Row.Key}}"><input type="hidden" name="a" value="opt"><input type="hidden" name="n" value="{{.N}}"><input type="hidden" name="menu" value="{{$.Row.Menu}}"><button class="go">{{.N}} {{.Label}}</button></form>{{end}}</div>
+<div class="hint" style="margin-top:.6em">Or press a key yourself:</div>{{else}}<div class="hint">It is showing a question. Read it under "Its screen now", then press:</div>{{end}}<div class="keys">
 {{range .Keys}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{$.Row.Key}}"><input type="hidden" name="a" value="key"><input type="hidden" name="key" value="{{.}}"><button>{{.}}</button></form>{{end}}
 </div>{{else if .CanSend}}<form method="post" action="/do"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="k" value="{{.Key}}"><input type="hidden" name="a" value="send">
 <div class="row"><textarea name="text" rows="1" placeholder="Message {{.Name}}"></textarea><button class="go">Send</button></div></form>{{end}}

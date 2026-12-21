@@ -272,6 +272,10 @@ type prWatch struct {
 	// When a pull request of a workspace last merged, to check that its
 	// linked issue was closed (linearops.go).
 	LinearMerges map[string]merge `json:"linear_merges,omitempty"`
+	// By workspace: the wait on a pull request that was over (merged or
+	// closed) which its session was last told of, as the pull request and
+	// when it said it waits.
+	OverTold map[string]overTold `json:"over_told,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -598,6 +602,18 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 	if prw.Found == nil {
 		prw.Found = map[string]int64{}
 	}
+	// A session that waits on a pull request which has merged or closed
+	// is told so, once: it has things to tidy up, and the user nothing to
+	// do (status.go, waitOver). Whichever way the merge was noticed, and
+	// whoever else was told of it.
+	if now.Sub(wt.overAt) > time.Minute {
+		wt.overAt = now
+		for ws, e := range oversToTell(w, st, hs, gh, prw, now) {
+			prw.Pending[ws] = trimPending(append(prw.Pending[ws], e), now)
+			log = append(log, fmt.Sprintf("%s: %s %s (it waits on it)", ws, e.PR, e.What))
+		}
+		_ = prw.save(w.root)
+	}
 	found, fevs := gatherFound(w.root, loadProjects(w.root), st, prw.Found, now, func(project string) string {
 		switch {
 		case st.NoWake[project]:
@@ -832,4 +848,67 @@ func carryGreen(old, fresh map[string]prPulse) {
 		}
 		fresh[pr] = n
 	}
+}
+
+// oversToTell is, by workspace, the news that the pull request its
+// session waits on has merged or closed, for the sessions not yet told:
+// those that run, and those ws starts for news. It notes whom it gives.
+func oversToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, now time.Time) map[string]prEvent {
+	out := map[string]prEvent{}
+	names := map[string]bool{}
+	for _, h := range hs {
+		if h.Workspace != "" {
+			names[h.Workspace] = true
+		}
+	}
+	for ws := range st.Idled {
+		names[ws] = true
+	}
+	for _, r := range loadRunning(w.statePath) {
+		if filepath.Dir(r.Dir) == w.root {
+			names[filepath.Base(r.Dir)] = true
+		}
+	}
+	for ws := range names {
+		if st.NoWake[ws] || !exists(w.root, ws) {
+			continue
+		}
+		dir := filepath.Join(w.root, ws)
+		d, ok := loadDeclared(dir)
+		if !ok || !d.current() || d.State != "waiting" {
+			continue
+		}
+		if d.PR == "" { // a review workspace speaks of its pull request
+			d.PR = reviewOf(dir)
+		}
+		// Once for a pull request and how it ended, however often its
+		// session says again that it waits on it.
+		how := prOver(d.PR, gh)
+		if t := prw.OverTold[ws]; how == "" || (t.PR == strings.ToLower(d.PR) && t.How == how) {
+			continue
+		}
+		if prw.OverTold == nil {
+			prw.OverTold = map[string]overTold{}
+		}
+		prw.OverTold[ws] = overTold{PR: strings.ToLower(d.PR), How: how, At: now.UnixMilli()}
+		// Told of it already, by the pull request's own news: not twice.
+		// Told of it already, by the pull request's own news: not twice,
+		// and what it said since then is its answer.
+		told := false
+		for _, e := range append(slices.Clone(prw.Pending[ws]), prw.Log[ws]...) {
+			if strings.EqualFold(e.PR, d.PR) && (strings.HasPrefix(e.What, "it merged") || strings.HasPrefix(e.What, "it was closed")) {
+				told = true
+				prw.OverTold[ws] = overTold{PR: strings.ToLower(d.PR), How: how, At: e.At.UnixMilli()}
+			}
+		}
+		if told {
+			continue
+		}
+		url := ""
+		if m := prRE.FindStringSubmatch(d.PR); m != nil {
+			url = fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
+		}
+		out[ws] = prEvent{PR: d.PR, What: how, URL: url, At: now}
+	}
+	return out
 }

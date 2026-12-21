@@ -575,6 +575,10 @@ func tag(r row, kids []row) []seg {
 		// none named: a review workspace finished a review to post, and
 		// anything else is something to read.
 		step := map[string]string{"post": "to post", "push": "to push", "merge": "to merge", "ci": "CI needs you", "decide": "to decide", "read": "to read"}[r.Do]
+		// A push that also opens a pull request says so.
+		if r.Do == "push" && slices.ContainsFunc(r.SaidPush, func(p pushSpec) bool { return p.PR != "" }) {
+			step = "to push, open PR"
+		}
 		switch {
 		case step != "":
 			out = append(out, seg{step, yellow})

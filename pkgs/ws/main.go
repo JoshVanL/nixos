@@ -1987,6 +1987,31 @@ notification to the phones that have turned notifications on.`,
 			},
 		},
 		&cobra.Command{
+			Use:    "__opt <sandbox> <n> <menu>",
+			Hidden: true, // for ws serve and the list: pick an option of the menu a session shows (answer.go)
+			Args:   cobra.ExactArgs(3),
+			RunE: func(_ *cobra.Command, args []string) error {
+				n, err := strconv.Atoi(args[1])
+				if err != nil || n < 1 || n > 9 {
+					return fmt.Errorf("not an option's number: %q", args[1])
+				}
+				h, err := findHolder(root, args[0])
+				if err != nil {
+					return err
+				}
+				read := func() (string, error) {
+					b, err := tmux("capture-pane", "-p", "-t", pane(h.Name)).Output()
+					return string(b), err
+				}
+				press := func(key string) error { return tmux("send-keys", "-t", pane(h.Name), key).Run() }
+				if err := answerOption(n, args[2], read, press, func() { time.Sleep(answerWait) }); err != nil {
+					return err
+				}
+				fmt.Printf("%s: option %d picked\n", h.Name, n)
+				return nil
+			},
+		},
+		&cobra.Command{
 			Use:    "__key <sandbox> <key>",
 			Hidden: true, // for ws serve: one key press in a session showing a question or menu
 			Args:   cobra.ExactArgs(2),
@@ -2104,7 +2129,7 @@ With no arguments, print what was last said.`,
 			on := c.Flags().String("on", "", "for waiting: ci, author, reviewer or other")
 			pr := c.Flags().String("pr", "", "the pull request it is about (owner/repo#number or its URL)")
 			do := c.Flags().String("do", "", "the user's step: post, merge, ci, push, decide or read")
-			pushes := c.Flags().StringArray("push", nil, "with --do push, what to commit and push: clone=<directory>,remote=<remote>,branch=<branch>[,message=<file with the commit message>]; once per clone")
+			pushes := c.Flags().StringArray("push", nil, "with --do push, what to commit and push, and the pull request to open for it if it has none: clone=<directory>,remote=<remote>,branch=<branch>[,message=<file with the commit message>][,pr=<file with its title and description>,into=<owner/repo>[,base=<branch>]]; once per clone")
 			risk := c.Flags().String("risk", "", "with --do post or push, how much of the user's attention it needs: low, normal or high")
 			brief := c.Flags().String("brief", "", "with --do post or push, the file at the top of the workspace that says what changed, why, how it was checked and what to look at first")
 			hook := c.Flags().String("hook", "", "run as a Claude Code hook: prompt or stop")
@@ -2154,9 +2179,24 @@ With no arguments, print what was last said.`,
 				}
 				// Checked before anything is written: a status with a step
 				// that cannot be read would leave the list guessing.
-				step, _, err := checkAction(*do, *pushes)
+				// A pull request is opened by ws after the user's yes, not
+				// by a command handed to them (openpr.go).
+				if strings.Contains(*next, "gh pr create") || strings.Contains(line, "gh pr create") {
+					return fmt.Errorf("do not hand the user a gh pr create command: name the pull request with its push, and ws opens it after their yes.\n  ws status %s \"...\" --do push %s\nThe pr file is at the top of the workspace: line 1 \"# <title>\", then the description. It works the same when the branch is pushed already", args[0], pushForm)
+				}
+				step, specs, err := checkAction(*do, *pushes)
 				if err != nil {
 					return err
+				}
+				// A pull request that cannot be opened as written is said
+				// now, not after its branch is pushed.
+				for _, sp := range specs {
+					if sp.PR == "" {
+						continue
+					}
+					if _, _, err := prText(dir, sp.PR); err != nil {
+						return fmt.Errorf("--push pr: %w (line 1 is \"# <title>\", the rest the description)", err)
+					}
 				}
 				if err := checkBrief(dir, step, *risk, *brief); err != nil {
 					return err
@@ -3489,9 +3529,14 @@ type row struct {
 	SaidLine string
 	// For a waiting session: "question" when its transcript holds one it
 	// asked on purpose, "menu" when it waits with none asked.
-	Asks        string
-	SaidPush    []pushSpec
-	Stuck       *stuck
+	Asks     string
+	SaidPush []pushSpec
+	Stuck    *stuck
+	// The menu on its screen, when it is one ws can read whole, and the
+	// sandbox to answer it in: its own, or for a pull request's row the
+	// session's that reviews it (answer.go).
+	Options     []option
+	OptionsOf   string
 	Overtaken   bool      // it says post, and all it drafted answers threads resolved on GitHub since
 	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
 	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
@@ -3624,6 +3669,9 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
+			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix) && overQuiet(root, ws, d, gh, st, true, now) {
+				r.Eff, r.Note = "waiting", overNote(d, gh)
+			}
 			if note := longTurn(state, r.Since, d, ok, now, stall.longTurn()); note != "" {
 				r.Eff, r.Note = "stalled", note
 			}

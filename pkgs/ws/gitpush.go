@@ -47,9 +47,15 @@ type pushSpec struct {
 	Remote  string `json:"remote"`            // one of the clone's own remotes
 	Branch  string `json:"branch"`            // the branch on that remote
 	Message string `json:"message,omitempty"` // a file in the workspace holding the commit message
+	// A pull request to open once the branch is pushed (openpr.go): the
+	// file with its title and description, the repository it goes to,
+	// and the branch there, when not that repository's main one.
+	PR   string `json:"pr,omitempty"`
+	Into string `json:"into,omitempty"`
+	Base string `json:"base,omitempty"`
 }
 
-const pushForm = "--push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file>]"
+const pushForm = "--push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file>][,pr=<file>,into=<owner/repo>[,base=<branch>]]"
 
 // control reports whether s has a control character other than those
 // allowed: what could move a terminal's cursor or rewrite what it shows.
@@ -74,7 +80,7 @@ func plain(s string) string {
 // at: each must be a plain name, with nothing in it that git, a path or a
 // terminal could read as more than that.
 func (p pushSpec) validate() error {
-	for name, v := range map[string]string{"clone": p.Clone, "remote": p.Remote, "branch": p.Branch, "message": p.Message} {
+	for name, v := range map[string]string{"clone": p.Clone, "remote": p.Remote, "branch": p.Branch, "message": p.Message, "pr": p.PR, "into": p.Into, "base": p.Base} {
 		if strings.ContainsAny(v, ",= ") || control(v, "") || strings.HasPrefix(v, "-") {
 			return fmt.Errorf("--push: %s %q must be a plain name (no spaces, commas, =, control characters or leading -)", name, v)
 		}
@@ -90,6 +96,9 @@ func (p pushSpec) validate() error {
 		return fmt.Errorf("--push: %q is not a branch name", p.Branch)
 	case p.Message != "" && !filepath.IsLocal(p.Message):
 		return fmt.Errorf("--push: message %q must be a file inside the workspace", p.Message)
+	}
+	if err := p.checkPR(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -111,6 +120,12 @@ func parsePush(s string) (pushSpec, error) {
 			p.Branch = v
 		case "message":
 			p.Message = v
+		case "pr":
+			p.PR = v
+		case "into":
+			p.Into = v
+		case "base":
+			p.Base = v
 		default:
 			return p, fmt.Errorf("--push %q: unknown part %q; expected %s", s, k, pushForm)
 		}
@@ -811,6 +826,17 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 	for i, spec := range specs {
 		fmt.Fprintf(out, "\n%s[%d/%d] %s%s -> %s %s\n", bold, i+1, len(specs), plain(spec.Clone), reset, plain(spec.Remote), plain(spec.Branch))
 		fmt.Fprintf(out, "%sLooking at what %s has, to show what a push would add. Nothing is pushed before your y; if your key asks for a PIN or a touch now, it is to read a private repository.%s\n", dim, plain(spec.Remote), reset)
+		// Whether its branch is on GitHub as the clone has it, after this.
+		there, sent := false, false
+		// A pull request that cannot be opened as written is said before
+		// anything is pushed for it.
+		if spec.PR != "" {
+			if _, _, err := prText(workspace, spec.PR); err != nil {
+				fmt.Fprintf(out, "%sNot pushed: its pull request cannot be opened as written: %s%s\n", red, plain(err.Error()), reset)
+				failed++
+				continue
+			}
+		}
 		w, err := spec.check(workspace)
 		if err != nil {
 			fmt.Fprintf(out, "%sNot pushed: %s%s\n", red, plain(err.Error()), reset)
@@ -821,8 +847,12 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 			defer w.cleanup()
 			commits := w.tree != ""
 			withNew := w.canNew()
+			// The remote branch has the clone's commit already, whatever
+			// else is asked about new files.
+			there = !commits && w.AheadAll == 0 && !w.NewBranch
 			if !commits && w.AheadAll == 0 && len(w.Untracked) == 0 && !w.NewBranch {
 				fmt.Fprintln(out, "Nothing to push: it has no changes, and the remote branch has every commit.")
+				there = true
 				heads = append(heads, pushHead(w.URL, spec.Branch))
 				return true
 			}
@@ -931,6 +961,7 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 						return true
 					}
 					fmt.Fprintf(out, "%sPushed.%s\n", green, reset)
+					there, sent = true, true
 					note := fmt.Sprintf("%s to %s %s, as commit %s", spec.Clone, spec.Remote, spec.Branch, short(sha, 12))
 					if !w.lineUp(sha) {
 						// The session is told how, in what it is sent.
@@ -953,6 +984,32 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 				}
 			}
 		}()
+		// The pull request it names, once its branch is there.
+		if done && there && spec.PR != "" {
+			note, how := spec.openPR(workspace, w.URL, func(id, prompt string, cs ...choice) string {
+				if sc != nil {
+					return sc.ask(out, id, cs...)
+				}
+				return ask(prompt)
+			}, out)
+			switch {
+			case how == prFailed:
+				left++
+				failed++
+			case how == prDeclined && sent:
+				// Pushed, and its pull request still to open: its session
+				// stages that again, so that it stays the user's step.
+				left++
+				pushed[len(pushed)-1] += "; its pull request is not open yet: say your status again with --do push and the same --push, so that the user can open it"
+			case how == prDeclined:
+				left++
+			case sent:
+				pushed[len(pushed)-1] += "; " + note
+			default:
+				// The branch was there already: told to its session alone.
+				pushed = append(pushed, note)
+			}
+		}
 		if !done {
 			return pushed, left + len(specs) - i, heads, nil
 		}

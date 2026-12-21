@@ -58,21 +58,21 @@ var tryKeys = func() []tryKey {
 		get, set := onOff(p)
 		return tryKey{name: name, stage: stage, values: sw, needs: needs, built: built, what: what, get: get, set: set}
 	}
-	theme := tryKey{name: "phone.theme", stage: 7, values: []string{"dark", "beige", "black"}, what: "the look of the phone's pages"}
+	theme := tryKey{name: "phone.theme", stage: 7, built: true, values: []string{"dark", "beige", "black"}, what: "the look of the phone's pages"}
 	theme.get, theme.set = oneOf(func(c *config) *string { return &c.Phone.Theme }, "dark")
-	size := tryKey{name: "phone.textSize", stage: 7, values: []string{"regular", "large"}, what: "the size of the phone's text"}
+	size := tryKey{name: "phone.textSize", stage: 7, built: true, values: []string{"regular", "large"}, what: "the size of the phone's text"}
 	size.get, size.set = oneOf(func(c *config) *string { return &c.Phone.TextSize }, "regular")
 	return []tryKey{
 		key("stuck.detect", 1, true, "", "say which rows are stuck on their screen, with the evidence; nothing moves, each is logged", func(c *config) *bool { return &c.Stuck.Detect }),
 		key("inbox.groups", 2, true, "", "the Inbox in groups, with reasons and the new header", func(c *config) *bool { return &c.Inbox.Groups }),
-		key("inbox.answerMenus", 3, false, "", "answer a menu from the list: Enter then a number, buttons on the phone", func(c *config) *bool { return &c.Inbox.AnswerMenus }),
+		key("inbox.answerMenus", 3, true, "", "answer a menu from the list: Enter then a number, buttons on the phone", func(c *config) *bool { return &c.Inbox.AnswerMenus }),
 		key("stuck.move", 4, false, "stuck.detect", "stuck rows listed first, and a notification for each", func(c *config) *bool { return &c.Stuck.Move }),
 		key("newWork.enable", 5, false, "", "new work proposed by the control session; nothing runs", func(c *config) *bool { return &c.NewWork.Enable }),
 		key("newWork.run", 6, false, "newWork.enable", "run what was proposed, on your yes", func(c *config) *bool { return &c.NewWork.Run }),
 		theme, size,
-		key("phone.bottomBar", 7, false, "", "the phone's tabs in a bar at the bottom", func(c *config) *bool { return &c.Phone.BottomBar }),
+		key("phone.bottomBar", 7, true, "", "the phone's tabs in a bar at the bottom", func(c *config) *bool { return &c.Phone.BottomBar }),
 		key("phone.allPushesNeedKey", 7, false, "", "pushes marked as needing the desk", func(c *config) *bool { return &c.Phone.AllPushesNeedKey }),
-		key("phone.animals", 7, false, "", "the animals on the phone's empty Inbox", func(c *config) *bool { return &c.Phone.Animals }),
+		key("phone.animals", 7, true, "", "the animals on the phone's empty Inbox", func(c *config) *bool { return &c.Phone.Animals }),
 		key("phone.wide", 7, false, "", "the phone's pages side by side in a wide window", func(c *config) *bool { return &c.Phone.Wide }),
 	}
 }()

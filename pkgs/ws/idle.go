@@ -404,8 +404,12 @@ func stoppedRow(root, ws string, st state, gh ghCache, now time.Time) (row, bool
 	case "working":
 		r.Eff, r.Note = "stalled", "said it was working, and its session is stopped"
 	case "waiting":
-		if over := waitOver(d, gh); over != "" {
-			r.Eff, r.Note = "review", "its wait is over: "+over
+		// Told only if ws can start it: not one that was killed.
+		_, reached := st.Idled[ws]
+		if over := waitOver(d, gh); over != "" && overQuiet(root, ws, d, gh, st, reached, now) {
+			r.Note = overNote(d, gh)
+		} else if over != "" {
+			r.Eff, r.Note = "review", overPrefix+over
 		}
 	}
 	r.Declared, r.DeclaredAt = d.State, time.UnixMilli(d.At)

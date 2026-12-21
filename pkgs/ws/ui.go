@@ -49,18 +49,26 @@ type ui struct {
 	calm      bool
 	frame     int
 	animating bool
-	groups    bool   // the Inbox in groups (the key inbox.groups)
-	seed      uint64 // which animals come, picked anew each time ws is opened
-	filtering bool   // typing the filter
-	help      bool   // the keys are shown
-	note      string // the result of the last action
-	lastDone  string // for undo
-	lines     []string
-	rowOf     []int    // per line, index into shown, or -1
-	order     []string // keys of the selectable rows, as last listed
-	shown     []row
-	noPreview bool   // the preview pane is hidden
-	inProject string // on the Projects tab: the project whose tasks are listed
+	groups    bool // the Inbox in groups (the key inbox.groups)
+	// Answering a menu from the list (the key inbox.answerMenus): whether
+	// it is on, and the row whose answer the next key is.
+	answerMenus bool
+	answering   string
+	// The menu that was shown when Enter was pressed, and when: the
+	// answer is for that menu, and not after a while.
+	answerMenu string
+	answerAt   time.Time
+	seed       uint64 // which animals come, picked anew each time ws is opened
+	filtering  bool   // typing the filter
+	help       bool   // the keys are shown
+	note       string // the result of the last action
+	lastDone   string // for undo
+	lines      []string
+	rowOf      []int    // per line, index into shown, or -1
+	order      []string // keys of the selectable rows, as last listed
+	shown      []row
+	noPreview  bool   // the preview pane is hidden
+	inProject  string // on the Projects tab: the project whose tasks are listed
 	// The Working list (w) is laid over a view: back is the view it came
 	// from, which w or esc returns to.
 	back string
@@ -639,7 +647,8 @@ func (m ui) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 	case rowsMsg:
 		// The redesign's keys, read once for each refresh (try.go).
-		m.groups = loadConfig().Inbox.Groups
+		cfg := loadConfig()
+		m.groups, m.answerMenus = cfg.Inbox.Groups, cfg.Inbox.AnswerMenus
 		if l, err := loadIntake(m.w.statePath); err == nil {
 			m.intake = len(l.Items)
 		}
@@ -667,6 +676,8 @@ func (m ui) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.Update(msg.note)
 	case noteMsg:
 		m.note = string(msg)
+		// Its line replaced the menu's: the next key answers nothing.
+		m.answering = ""
 		if m.hold > 0 {
 			m.holdUntil = time.Now().Add(holdFor)
 		}
@@ -797,6 +808,38 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 			m.sel = rowKey(m.shown[i])
 			m.render()
 		}
+		return m, nil
+	}
+	// Answering a menu (answer.go): after Enter on a row whose session
+	// shows one, the next key is its answer, a number of the menu, or
+	// drops it. Before the digits that switch views.
+	if was := m.answering; was != "" {
+		m.answering = ""
+		r, ok := m.selected()
+		opts := pickable(r.Options)
+		n := 0
+		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+			n = int(k[0] - '0')
+		}
+		switch {
+		case time.Since(m.answerAt) > answerFor:
+			m.note = "not answered: that was a while ago (Enter on the row again)"
+		case !ok || rowKey(r) != was || r.OptionsOf == "" || optionsHash(r.Options) != m.answerMenu:
+			m.note = "not answered: its menu changed"
+		case n == 0 || !slices.ContainsFunc(opts, func(o option) bool { return o.N == n }):
+			m.note = "not answered"
+		default:
+			m.note = fmt.Sprintf("answering %s with %d...", r.Name(), n)
+			m.render()
+			return m, m.quiet(fmt.Sprintf("%s: answered with %d", r.Name(), n), "__opt", r.OptionsOf, k, m.answerMenu)
+		}
+		m.render()
+		return m, nil
+	}
+	if r, ok := m.selected(); ok && k == "enter" && m.answerMenus && r.OptionsOf != "" && len(pickable(r.Options)) > 0 {
+		m.answering, m.answerMenu, m.answerAt = rowKey(r), optionsHash(r.Options), time.Now()
+		m.note = optionsHint(r.Options)[len("Enter, then "):] + "   (a number answers; any other key cancels; o opens it)"
+		m.render()
 		return m, nil
 	}
 	// Any key but the Enter that confirms it drops a pending switch.
@@ -1175,6 +1218,10 @@ func (m ui) View() string {
 		}
 	}
 	status := m.note
+	// A row whose session shows a menu says how to answer it from here.
+	if r, ok := m.selected(); status == "" && ok && m.answerMenus && r.OptionsOf != "" {
+		status = optionsHint(r.Options)
+	}
 	switch {
 	case m.filtering:
 		status = "filter: " + m.filter + "█  (arrows move, enter keeps it and frees the keys, esc clears)"

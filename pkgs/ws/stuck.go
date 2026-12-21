@@ -50,6 +50,9 @@ type stuckWatch struct {
 	seen   map[string]screenRead
 	open   map[string]stuckEvent // by session: the spell it is in, as it was logged
 	loaded bool
+	// Also read the menus on those screens, for answering them from the
+	// list (the key inbox.answerMenus).
+	menus bool
 }
 
 // screenRead is a screen as last read: for which status of its session
@@ -325,7 +328,10 @@ func (sw *stuckWatch) mark(rs []row, on bool, now time.Time) {
 		for key, began := range sw.open {
 			sw.end(key, began, "detection was switched off", now)
 		}
-		return
+		// Screens are still read for the menus to answer (answer.go).
+		if !sw.menus {
+			return
+		}
 	}
 	// Why each session that was looked at is not stuck now; "" for one
 	// that is. A session not looked at is not here.
@@ -352,11 +358,6 @@ func (sw *stuckWatch) mark(rs []row, on bool, now time.Time) {
 			}
 			continue
 		}
-		evidence, line, lines := evidenceOf(r, screen)
-		if evidence == "" {
-			why[r.Sandbox] = "answered: its screen no longer shows it"
-			continue
-		}
 		// The row the user sees: a review's session is listed under its
 		// pull request, and is itself hidden.
 		at := i
@@ -364,6 +365,21 @@ func (sw *stuckWatch) mark(rs []row, on bool, now time.Time) {
 			if j := slices.IndexFunc(rs, func(o row) bool { return o.Kind == "github" && o.Name() == r.Parent }); j >= 0 {
 				at = j
 			}
+		}
+		// The menu on its screen, to answer from the list (answer.go).
+		if sw.menus && r.State == "waiting" {
+			if opts := parseOptions(screen); len(opts) > 0 {
+				rs[i].Options, rs[i].OptionsOf = opts, r.Sandbox
+				rs[at].Options, rs[at].OptionsOf = opts, r.Sandbox
+			}
+		}
+		if !on {
+			continue
+		}
+		evidence, line, lines := evidenceOf(r, screen)
+		if evidence == "" {
+			why[r.Sandbox] = "answered: its screen no longer shows it"
+			continue
 		}
 		if paused(r) || paused(rs[at]) {
 			why[r.Sandbox] = "its screen still waits, but you set it aside"

@@ -4201,7 +4201,7 @@ func TestEffectiveStatus(t *testing.T) {
 		"CI passed":                        {wait("ci"), ghCache{Fetched: fresh, Mine: []myPR{{PR: "O/R#1", Checks: "SUCCESS"}}}, "its wait is over: CI passed"},
 		"author pushed":                    {wait("author"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "re-review", Since: after}}}, "its wait is over: the author pushed or replied"},
 		"author, old push":                 {wait("author"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "re-review", Since: now.Add(-time.Hour)}}}, ""},
-		"author, merged":                   {wait("author"), ghCache{Closed: map[string]string{"o/r#1": "MERGED"}}, "its wait is over: the pull request is merged"},
+		"author, merged":                   {wait("author"), ghCache{Closed: map[string]string{"o/r#1": "MERGED"}}, "its wait is over: it merged"},
 		"reviewer replied":                 {wait("reviewer"), ghCache{Items: []ghItem{{PR: "o/r#1", State: "reply", Reason: "@amy replied", Since: after}}}, "its wait is over: @amy replied"},
 		"approved":                         {wait("reviewer"), ghCache{Mine: []myPR{{PR: "o/r#1", Review: "APPROVED", UpdatedAt: after}}}, "its wait is over: it was approved"},
 		"another PR":                       {wait("ci"), ghCache{Mine: []myPR{{PR: "o/r#2", Checks: "FAILURE"}}}, ""},

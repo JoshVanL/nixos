@@ -333,7 +333,7 @@ func effective(observed string, since time.Time, d declared, ok bool, gh ghCache
 		}
 	case "waiting":
 		if over := waitOver(d, gh); over != "" {
-			return "review", "its wait is over: " + over
+			return "review", overPrefix + over
 		}
 	}
 	return d.State, ""
@@ -345,6 +345,16 @@ func effective(observed string, since time.Time, d declared, ok bool, gh ghCache
 func waitOver(d declared, gh ghCache) string {
 	if d.PR == "" {
 		return ""
+	}
+	// Whatever it waits on: with the pull request merged or closed, the
+	// wait is over, and there is nothing left of it for the user to do.
+	if saidAfterMerge(d, gh) {
+		// It knew, and waits all the same (on a release, say): nothing
+		// GitHub says of that pull request ends such a wait.
+		return ""
+	}
+	if how := prOver(d.PR, gh); how != "" {
+		return how
 	}
 	at := time.UnixMilli(d.At)
 	switch d.On {
@@ -395,4 +405,80 @@ func waitOver(d declared, gh ghCache) string {
 		}
 	}
 	return ""
+}
+
+// What waitOver says of a pull request that is over.
+const (
+	overMerged = "it merged"
+	overClosed = "it was closed without merging"
+)
+
+// prOver says how a pull request ended, when GitHub says it has:
+// overMerged or overClosed, and "" while it is open or not known.
+func prOver(pr string, gh ghCache) string {
+	state := ""
+	for k, s := range gh.Closed {
+		if strings.EqualFold(k, pr) {
+			state = s
+		}
+	}
+	for _, p := range gh.Mine {
+		if strings.EqualFold(p.PR, pr) && p.State != "" && p.State != "OPEN" {
+			state = p.State
+		}
+	}
+	switch strings.ToUpper(state) {
+	case "MERGED":
+		return overMerged
+	case "CLOSED":
+		return overClosed
+	}
+	return ""
+}
+
+// overTold is the news that the pull request a session waits on is over,
+// as the watcher last gave it to that session.
+type overTold struct {
+	PR  string `json:"pr"`  // lower case
+	How string `json:"how"` // overMerged or overClosed
+	At  int64  `json:"at"`  // Unix milliseconds
+}
+
+// overGrace is how long a session told that its pull request is over has
+// to say what is left, before its row is the user's turn after all.
+const overGrace = 30 * time.Minute
+
+// overQuiet reports whether a wait that ended with its pull request
+// merged or closed is kept out of the user's turn: there is nothing for
+// them to do while its session is told (events.go, oversToTell) and says
+// what is left. Not when nothing tells it, and not when it was told and
+// stayed silent.
+func overQuiet(root, ws string, d declared, gh ghCache, st state, reached bool, now time.Time) bool {
+	if d.State != "waiting" || prOver(d.PR, gh) == "" || !loadConfig().WakeSessions || st.NoWake[ws] {
+		return false
+	}
+	t, ok := loadPRWatch(root).OverTold[ws]
+	if !ok || t.PR != strings.ToLower(d.PR) {
+		return reached // told at the watcher's next look, if it can be
+	}
+	return d.At > t.At || now.Sub(time.UnixMilli(t.At)) < overGrace
+}
+
+// overNote is what such a row says.
+func overNote(d declared, gh ghCache) string {
+	return prOver(d.PR, gh) + ": its session is told, and says what is left"
+}
+
+// overPrefix starts the note of a row whose wait is over.
+const overPrefix = "its wait is over: "
+
+// saidAfterMerge reports whether a status was said once its pull request
+// had merged, as far as GitHub gave the time.
+func saidAfterMerge(d declared, gh ghCache) bool {
+	for _, p := range gh.Mine {
+		if strings.EqualFold(p.PR, d.PR) && !p.MergedAt.IsZero() && time.UnixMilli(d.At).After(p.MergedAt) {
+			return true
+		}
+	}
+	return false
 }

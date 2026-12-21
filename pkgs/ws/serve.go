@@ -85,7 +85,7 @@ var phoneViews = [][2]string{{"inbox", "Inbox"}, {"projects", "Projects"}, {"wor
 
 // phoneKeys are the keys the page may press in a session that shows a
 // question or a menu.
-var phoneKeys = []string{"1", "2", "3", "4", "Enter", "Escape", "Up", "Down"}
+var phoneKeys = []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "Enter", "Escape", "Up", "Down"}
 
 type server struct {
 	w     world
@@ -182,7 +182,11 @@ type phoneRow struct {
 	Fields                []phoneField
 	Actions               []phoneAction
 	Keys                  []string // to press, when it shows a question
-	CanSend               bool
+	// The menu its screen shows, each option a button (answer.go), and
+	// the name of that menu, sent back with the answer.
+	Options []option
+	Menu    string
+	CanSend bool
 	// The user's step for it, what the phone says to do about it, and
 	// whether that waits for the desk.
 	Step, StepNote string
@@ -225,6 +229,12 @@ type phoneData struct {
 	Project            *phoneProject
 	Intake             *phoneIntake // the intake list, in place of rows
 	Act                *phoneAct    // what there is to post or push for a row, each with its buttons
+	// The look (phonelook.go): the page's classes and the colour of the
+	// browser's bar, the pages under More, and the animals of an empty Inbox.
+	Class, ThemeColor string
+	More              []phoneTab
+	Zoo               template.JS
+	ZooStill          string
 }
 
 func (s *server) data(title, view string) phoneData {
@@ -241,6 +251,19 @@ func (s *server) data(title, view string) phoneData {
 	if d.Dev != "" {
 		d.Tabs = append(d.Tabs, phoneTab{Name: "Dev", Href: "/row?k=" + devName, On: title == devName})
 	}
+	// The look, by the keys set for it; with none, as it was.
+	look := loadConfig().Phone
+	class, css, bar := phoneLook(look)
+	d.Class, d.ThemeColor = class, bar
+	if css != "" {
+		d.CSS = template.CSS(phoneCSS + css)
+	}
+	if look.BottomBar {
+		d.Tabs, d.More = bottomTabs(d.Tabs, view == "more")
+		if view != "more" {
+			d.More = nil
+		}
+	}
 	return d
 }
 
@@ -253,6 +276,11 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	view := "inbox"
 	if req.URL.Query().Has("v") {
 		view = req.URL.Query().Get("v")
+	}
+	// The pages the bar at the foot has no room for (phonelook.go).
+	if view == "more" && loadConfig().Phone.BottomBar {
+		_ = phonePage.Execute(rw, s.data("ws", "more"))
+		return
 	}
 	if !slices.ContainsFunc(phoneViews, func(v [2]string) bool { return v[0] == view }) {
 		view = "inbox"
@@ -393,6 +421,11 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 			d.Lines = append(d.Lines, phoneLine{HTML: ansiHTML(strings.TrimSpace(l))})
 		}
 	}
+	// An empty Inbox, with the animals of the terminal's (phonelook.go).
+	if view == "inbox" && inside == nil && loadConfig().Phone.Animals && !slices.ContainsFunc(d.Lines, func(l phoneLine) bool { return l.Card }) {
+		frames, still := zooFrames(44, zooSeed())
+		d.Zoo, d.ZooStill = zooJS(frames), still
+	}
 	_ = phonePage.Execute(rw, d)
 }
 
@@ -517,14 +550,25 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 			p.ActLabel = map[string]string{"post": "See it and post", "push": "See it, commit and push"}[step]
 		}
 	}
-	if r.Sandbox != "" {
+	// Its screen and its keys: its own session's, or for a pull request
+	// whose review shows a menu, that session's (answer.go).
+	sandbox, state := r.Sandbox, r.State
+	if menus := loadConfig().Inbox.AnswerMenus; menus && sandbox == "" && r.OptionsOf != "" {
+		sandbox, state = r.OptionsOf, "waiting"
+	} else if !menus {
+		r.Options = nil
+	}
+	if sandbox != "" {
 		// With what scrolled off above it: the box scrolls.
-		if out, err := s.run("peek", "--back", strconv.Itoa(phoneBack), r.Sandbox); err == nil {
+		if out, err := s.run("peek", "--back", strconv.Itoa(phoneBack), sandbox); err == nil {
 			p.Screen = linked(strings.TrimRight(out, "\n "))
 		}
-		switch r.State {
+		switch state {
 		case "waiting": // a question or menu: keys, not a message
 			p.Keys = phoneKeys
+			if opts := pickable(r.Options); len(opts) > 0 && r.OptionsOf != "" {
+				p.Options, p.Menu = opts, optionsHash(r.Options)
+			}
 		default:
 			p.CanSend = true
 		}
@@ -632,8 +676,18 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 		// As one line: a line break would submit the message early.
 		out, err = s.run("send", r.Sandbox, strings.Join(strings.Fields(text), " "))
 		note = "Sent to " + r.Sandbox + ". Its answer shows here when it has written it."
-	case a == "key" && r.Sandbox != "" && slices.Contains(phoneKeys, req.FormValue("key")):
-		out, err = s.run("__key", r.Sandbox, req.FormValue("key"))
+	case a == "opt":
+		// An option of the menu the page showed: ws looks at the screen
+		// again, and presses nothing if it is not that menu (answer.go).
+		n, menu := req.FormValue("n"), req.FormValue("menu")
+		if !loadConfig().Inbox.AnswerMenus || r.OptionsOf == "" || len(n) != 1 || n < "1" || n > "9" || !menuName.MatchString(menu) {
+			err, out = fmt.Errorf("refused"), "There is no such menu to answer."
+			break
+		}
+		out, err = s.run("__opt", r.OptionsOf, n, menu)
+		note = "Picked " + n + "."
+	case a == "key" && keysOf(r) != "" && slices.Contains(phoneKeys, req.FormValue("key")):
+		out, err = s.run("__key", keysOf(r), req.FormValue("key"))
 		note = "Pressed " + req.FormValue("key") + "."
 	case a == "done":
 		out, err = s.run("done", parkedName(r))
@@ -782,7 +836,7 @@ func (s *server) handler() http.Handler {
 		rw.Header().Set("Content-Type", "application/manifest+json")
 		_ = json.NewEncoder(rw).Encode(map[string]string{
 			"name": "ws", "short_name": "ws", "display": "standalone",
-			"start_url": "/login?t=" + s.token, "background_color": "#1d2021", "theme_color": "#1d2021",
+			"start_url": "/login?t=" + s.token, "background_color": manifestColour(), "theme_color": manifestColour(),
 		})
 	})
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {

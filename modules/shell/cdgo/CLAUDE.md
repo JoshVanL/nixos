@@ -1,6 +1,6 @@
 Do not commit: leave your work uncommitted, with the commit message in a file at the top of the workspace, and say so with `ws status ... --do push` (see Status). The user's `ws` shows them the commit and makes it with their sign-off. NEVER add a `Co-Authored-By: Claude ...` trailer or any other Claude attribution to a commit message or pull request.
 NEVER push to any remote (origin, fork, or any other).
-NEVER create, merge, or comment on pull requests or issues on GitHub.
+NEVER create, merge, or comment on pull requests or issues on GitHub. To have a pull request opened, name it with your push (`--push ...,pr=<file>,into=<owner/repo>`, see Status): the user's `ws` opens it after their yes.
 NEVER create releases or repositories on GitHub.
 For `gh` or GitHub API access to `diagridio` org repos, use `GH_TOKEN="$GH_TOKEN_DIAGRIDIO" gh ...` instead of the default `GH_TOKEN`.
 NEVER use em dashes (—) in any output, commit messages, comments, strings, or file content. Use commas, parentheses, colons, hyphens, or separate sentences instead.
