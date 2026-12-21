@@ -1,15 +1,15 @@
 final: prev: {
   claude-code = let
-    version = "2.1.346";
+    version = "2.1.353";
 
     sources = {
       "x86_64-linux" = {
         suffix = "linux-x64";
-        hash = "sha256-P6OZxb9uEMtbNFtnzHDqdM1cA4lQNohWBB1Ir5OU6KQ=";
+        hash = "sha256-ITn1xo/Y21VPUiNp0rSnqEXyKuUuxuhQKGJqCZsCTv4=";
       };
       "aarch64-linux" = {
         suffix = "linux-arm64";
-        hash = "sha256-2G/N84rRbdXKdUIWL5lRNu1v83IehS2xfwYdTJIbVI0=";
+        hash = "sha256-YcyHKsjHwWjk0Ux/wMEywvg2EDBTLbPoHTHLLn9Q0Cc=";
       };
     };
 
