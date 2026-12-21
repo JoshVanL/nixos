@@ -52,7 +52,8 @@ func noteRunning(statePath string, hs []holder, rs []row) {
 		return !filepath.IsAbs(r.Dir) || os.IsNotExist(err)
 	})
 	for _, h := range hs {
-		if hostHolder(h.Name) || h.Dir == "" {
+		// A live trial of ws eval is not started again after a reboot.
+		if hostHolder(h.Name) || h.Dir == "" || evalTrialOf(filepath.Join(filepath.Dir(filepath.Dir(statePath)), "workspace"), h.Dir) {
 			continue
 		}
 		dir, session := filepath.Clean(h.Dir), ""

@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -13,7 +17,7 @@ import (
 
 // evalCommand is `ws eval`: the user's own, at their shell. No door
 // offers it, so no session can run a suite or read its results.
-func evalCommand(home string, out io.Writer) *cobra.Command {
+func evalCommand(home string, out io.Writer, w world, cfg config, accs accounts) *cobra.Command {
 	root := evalRoot(home)
 	asJSON := func(c *cobra.Command, v any) (bool, error) {
 		if on, _ := c.Flags().GetBool("json"); !on {
@@ -111,6 +115,11 @@ ws: a case that passed and now fails is a regression.`,
 					if !ok {
 						return fmt.Errorf("no suite %q: ws eval list", args[0])
 					}
+					if mode, _ := c.Flags().GetString("mode"); mode == "live" {
+						return liveCommandRun(c, out, root, evalTrialsRoot(home), w, cfg, accs, cases, args[0])
+					} else if mode != "offline" {
+						return fmt.Errorf("--mode is offline or live")
+					}
 					scripts, _ := c.Flags().GetString("scripts")
 					label, _ := c.Flags().GetString("label")
 					trials, _ := c.Flags().GetInt("trials")
@@ -145,6 +154,12 @@ ws: a case that passed and now fails is a regression.`,
 				},
 			})
 			c.Flags().String("scripts", "good", "which scripted sessions play: good (known to do the task) or bad (known not to)")
+			c.Flags().String("mode", "offline", "offline: scripted sessions, free. live: real Claude sessions, which use your allowance")
+			c.Flags().Int64("max-tokens", 0, "for live: how many tokens the run may use in all, cache reads included (required)")
+			c.Flags().Float64("reserve", 5, "for live: percentage points of the account's week to leave unused")
+			c.Flags().String("model", "", "for live: the model, in place of the one ws gives a task")
+			c.Flags().String("case", "", "for live: only this case")
+			c.Flags().Bool("yes", false, "for live: do not ask before starting")
 			c.Flags().Int("trials", 1, "how often each case is run")
 			c.Flags().String("label", "", "a few words to know this run by, such as what you changed")
 			return c
@@ -301,4 +316,109 @@ func usageOf(by map[string]tokenUse, sessions []string) *tokenUse {
 		return nil
 	}
 	return &sum
+}
+
+// liveCommandRun is `ws eval run <suite> --mode live`: it says what it
+// is about to spend, asks, runs and reports.
+func liveCommandRun(c *cobra.Command, out io.Writer, root, trialsRoot string, w world, cfg config, accs accounts, cases []evalCase, suite string) error {
+	o := liveOpts{}
+	o.MaxTokens, _ = c.Flags().GetInt64("max-tokens")
+	o.Reserve, _ = c.Flags().GetFloat64("reserve")
+	o.Model, _ = c.Flags().GetString("model")
+	o.Only, _ = c.Flags().GetString("case")
+	o.Trials, _ = c.Flags().GetInt("trials")
+	o.Label, _ = c.Flags().GetString("label")
+	if len(o.Label) > 80 || control(o.Label, "") {
+		return fmt.Errorf("--label is a few plain words")
+	}
+	if o.Model != "" && !modelRE.MatchString(o.Model) {
+		return fmt.Errorf("--model %q is not a model's name", o.Model)
+	}
+	if o.MaxTokens <= 0 {
+		return fmt.Errorf("a live run uses your Claude allowance: say how much it may use, with --max-tokens (for example --max-tokens 300000)")
+	}
+	if !cfg.Sandbox {
+		return fmt.Errorf("cdgo sandbox is not enabled on this machine")
+	}
+	live := liveCases(cases, o.Only)
+	if len(live) == 0 {
+		return fmt.Errorf("no case of %s can be run live", suite)
+	}
+	rig := realRig(cfg, w, accs)
+	// From here an interrupt ends the trial under way and stops its
+	// sandbox, where it would otherwise leave a session running unseen.
+	arm := func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		var hit atomic.Bool
+		rig.interrupted = hit.Load
+		rig.sleep = func(d time.Duration) {
+			select {
+			case <-ch:
+				hit.Store(true)
+			case <-time.After(d):
+			}
+		}
+	}
+	asJSON, _ := c.Flags().GetBool("json")
+	if yes, _ := c.Flags().GetBool("yes"); !yes {
+		week := "not read"
+		if p, err := rig.week(); err == nil && p != nil {
+			week = fmt.Sprintf("%.0f%%", *p)
+		}
+		var ids []string
+		for _, cs := range live {
+			ids = append(ids, cs.ID)
+		}
+		model := o.Model
+		if model == "" {
+			model = "the one ws gives a task"
+		}
+		fmt.Fprintf(out, "%sA live run%s: real Claude sessions, one at a time, each stopped when it is done.\n", bold, reset)
+		fmt.Fprintf(out, "  Cases:   %s, each run %s\n", strings.Join(ids, ", "), times(o.Trials))
+		fmt.Fprintf(out, "  Model:   %s\n", model)
+		fmt.Fprintf(out, "  Tokens:  at most %s in all, cache reads and sub-agents included; a trial under way can pass it by what one look (%s) takes\n", tokenText(o.MaxTokens), livePoll)
+		fmt.Fprintf(out, "  Week:    the live account is at %s; nothing starts above %.0f%%\n", week, 100-o.Reserve)
+		fmt.Fprintf(out, "Start it? [y]es  [n]o: ")
+		var a string
+		_, _ = fmt.Fscanln(c.InOrStdin(), &a)
+		if a = strings.ToLower(strings.TrimSpace(a)); a != "y" && a != "yes" {
+			fmt.Fprintln(out, "Not started.")
+			return nil
+		}
+	}
+	arm()
+	m, results, err := runLive(root, trialsRoot, w, cases, suite, o, rig)
+	if err != nil {
+		return err
+	}
+	r := reportOf(m, results)
+	if asJSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(r)
+	}
+	fmt.Fprint(out, r.text())
+	for _, tr := range results {
+		if tr.Outcome == evalPass {
+			continue
+		}
+		fmt.Fprintf(out, "\n%s: %s\n", tr.Case, tr.Outcome)
+		if tr.Error != "" {
+			fmt.Fprintf(out, "  %s\n", plain(tr.Error))
+		}
+		for _, ch := range tr.Checks {
+			if !ch.Pass {
+				fmt.Fprintf(out, "  %s (%s): %s\n", ch.Name, ch.Reason, plain(ch.Evidence))
+			}
+		}
+		if tr.Leftover != "" {
+			fmt.Fprintf(out, "  %sits sandbox may still run%s: %s\n", bold, reset, plain(tr.Leftover))
+		}
+		if tr.Kept != "" {
+			fmt.Fprintf(out, "  its workspace is kept: %s\n", tr.Kept)
+		}
+	}
+	fmt.Fprintf(out, "\nKept as %s (ws eval report %s).\n", m.Run, m.Run)
+	return nil
 }

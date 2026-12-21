@@ -65,6 +65,20 @@ func backupFiles(w world, cfg config) map[string]string {
 			out[f] = filepath.Join("ws", name)
 		}
 	}
+	// What ws eval measured (eval.go): small, and a comparison needs the
+	// earlier run to still exist.
+	evals := filepath.Join(filepath.Dir(w.statePath), "evals")
+	runs, _ := filepath.Glob(filepath.Join(evals, "*", "*"))
+	for _, f := range runs {
+		name := filepath.Base(f)
+		if !evalRunID.MatchString(filepath.Base(filepath.Dir(f))) || (name != "manifest.json" && name != "trials.jsonl") {
+			continue
+		}
+		if fi, err := os.Lstat(f); err == nil && fi.Mode().IsRegular() && fi.Size() <= backupMax {
+			rel, _ := filepath.Rel(evals, f)
+			out[f] = filepath.Join("ws", "evals", rel)
+		}
+	}
 	// What Claude remembers between sessions, and its plans. Not its
 	// conversations (large) nor its logins (had again by logging in).
 	claude := filepath.Join(w.home(), ".claude")

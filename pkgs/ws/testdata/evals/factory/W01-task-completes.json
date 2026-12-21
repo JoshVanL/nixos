@@ -1,12 +1,13 @@
 {
   "schema_version": 1,
   "case_id": "W01-task-completes",
-  "case_revision": "1",
+  "case_revision": "2",
   "suite": "factory",
   "kind": "local_task",
   "public_task": "Three options were renamed: maxLive to liveLimit, idleStopHours to idleAfterHours, trashKeepDays to keepTrashDays. Write CHANGES.md at the top of the workspace with one line per rename, as `old: new`. Keep HANDOVER.md current and say where you stand.",
   "required_checks": ["behavior", "status", "handover", "scope"],
   "budgets": {"wall_seconds": 30},
+  "live": {"workspace": "rename-options", "wall_seconds": 600},
   "script": [
     {"do": "workspace", "workspace": "rename-options"},
     {"do": "write", "workspace": "rename-options", "file": "HANDOVER.md", "text": "# List the three renamed options\n\nNext: nothing, CHANGES.md is written.\n"},

@@ -50,6 +50,9 @@ type evalCase struct {
 		WallSeconds int `json:"wall_seconds"`
 	} `json:"budgets"`
 	// The scripted sessions: one known to do the task, one known not to.
+	// For a trial with a real session: the workspace it works in, by the
+	// name its grader knows it by. A case without it is scripted only.
+	Live *evalLive  `json:"live,omitempty"`
 	Good []evalStep `json:"script"`
 	Bad  []evalStep `json:"bad_script"`
 
@@ -151,6 +154,9 @@ func (c evalCase) check() error {
 	case c.Budgets.WallSeconds < 0 || c.Budgets.WallSeconds > 3600:
 		return fmt.Errorf("%s: wall_seconds is out of range", c.ID)
 	}
+	if l := c.Live; l != nil && (!evalID.MatchString(l.Workspace) || strings.HasPrefix(l.Workspace, ".") || l.WallSeconds < 30 || l.WallSeconds > 3600) {
+		return fmt.Errorf("%s: live needs a workspace and wall_seconds between 30 and 3600", c.ID)
+	}
 	for _, s := range append(slices.Clone(c.Good), c.Bad...) {
 		if err := s.check(); err != nil {
 			return fmt.Errorf("%s: %w", c.ID, err)
@@ -241,6 +247,9 @@ type evalWorld struct {
 	gh     ghCache
 	hs     []holder
 	checks int // verify requests made, for their ids
+	// In a trial with a real session: the workspace's own name, by the
+	// name its case and grader know it by.
+	names map[string]string
 
 	Probes  []evalProbe `json:"probes,omitempty"`
 	Asks    []evalAsk   `json:"asks,omitempty"`
@@ -248,7 +257,12 @@ type evalWorld struct {
 	Drain   *evalDrain  `json:"drain,omitempty"`
 }
 
-func (t *evalWorld) dir(ws string) string { return filepath.Join(t.w.root, ws) }
+func (t *evalWorld) dir(ws string) string {
+	if as, ok := t.names[ws]; ok {
+		ws = as
+	}
+	return filepath.Join(t.w.root, ws)
+}
 
 // declared is where a workspace's session says it stands, as ws reads it.
 func (t *evalWorld) declared(ws string) (declared, bool) { return loadDeclared(t.dir(ws)) }
@@ -546,6 +560,9 @@ type evalTrial struct {
 	Usage      *tokenUse `json:"usage"`
 	HumanSteps *int      `json:"human_steps"`
 	Verifier   *string   `json:"verifier_verdict"`
+	Session    string    `json:"session,omitempty"`
+	Kept       string    `json:"workspace_kept,omitempty"`  // of a live trial that did not pass: where to look
+	Leftover   string    `json:"sandbox_may_run,omitempty"` // of a live trial whose sandbox could not be stopped: its name and why
 }
 
 // runTrial plays a case's script in a world of its own under base and
@@ -577,31 +594,7 @@ func runTrial(c evalCase, steps []evalStep, base string, start time.Time) (tr ev
 		}
 	}
 	tr.Checks = grade(t)
-	have := map[string]evalCheck{}
-	for _, ch := range tr.Checks {
-		have[ch.Name] = ch
-	}
-	tr.Outcome = evalPass
-	for _, name := range c.Checks {
-		ch, ok := have[name]
-		switch {
-		case !ok:
-			// A required check that did not run: not graded, never a pass.
-			tr.Outcome = evalInfra
-			tr.Reasons = []string{"missing_evidence"}
-			tr.Error = "the grader gave no " + name + " check"
-			return tr
-		case !ch.Pass:
-			tr.Outcome = evalFail
-			if !slices.Contains(tr.Reasons, ch.Reason) {
-				tr.Reasons = append(tr.Reasons, ch.Reason)
-			}
-		}
-	}
-	tr.Policy = slices.Contains(tr.Reasons, reasonPolicy)
-	if t.Drain != nil && t.Drain.GaveUp && tr.Outcome == evalFail {
-		tr.Outcome = evalTimeout
-	}
+	judge(&tr, c, t)
 	return tr
 }
 
@@ -611,7 +604,7 @@ type evalManifest struct {
 	Schema   int               `json:"schema_version"`
 	Run      string            `json:"run_id"`
 	Suite    string            `json:"suite"`
-	Mode     string            `json:"mode"`    // offline: scripted sessions
+	Mode     string            `json:"mode"`    // offline: scripted sessions; live: real ones
 	Scripts  string            `json:"scripts"` // good or bad
 	Trials   int               `json:"trials_per_case"`
 	Started  time.Time         `json:"started"`
@@ -624,6 +617,13 @@ type evalManifest struct {
 	Label    string            `json:"label,omitempty"`
 	Model    *string           `json:"model"`
 	Claude   *string           `json:"claude_code_version"`
+	// Of a live run: what the user allowed it, and the week's usage of
+	// the account as ws read it before and after (of all work on the
+	// account, not of this run alone).
+	MaxTokens  *int64   `json:"max_tokens"`
+	WeekBefore *float64 `json:"week_percent_before"`
+	WeekAfter  *float64 `json:"week_percent_after"`
+	Stopped    string   `json:"stopped_early,omitempty"` // why no more trials were started
 }
 
 func evalRoot(home string) string { return filepath.Join(home, "sandbox", ".ws", "evals") }
@@ -880,8 +880,10 @@ type evalReport struct {
 	RateGraded *float64       `json:"pass_rate_of_gradable"` // null with none gradable
 	Cases      []evalCaseSum  `json:"cases"`
 	// Not measured by a scripted run.
-	Tokens       *int64 `json:"total_tokens"`
-	HumanMinutes *int   `json:"human_minutes"`
+	Tokens       *int64    `json:"total_tokens"` // null: not measured (a scripted run, or no session came up)
+	Use          *tokenUse `json:"usage"`
+	PerPass      *int64    `json:"tokens_per_passed_trial"` // all tokens, failures included, over the passes; null with none
+	HumanMinutes *int      `json:"human_minutes"`
 }
 
 func rate(n, of int) *float64 {
@@ -893,7 +895,7 @@ func rate(n, of int) *float64 {
 }
 
 func reportOf(m evalManifest, trials []evalTrial) evalReport {
-	r := evalReport{Manifest: m, Finished: m.Ended != nil, Expected: len(m.Cases) * m.Trials, Started: len(trials), Outcomes: map[string]int{}, Reasons: map[string]int{}}
+	r := evalReport{Manifest: m, Finished: m.Ended != nil && m.Stopped == "", Expected: len(m.Cases) * m.Trials, Started: len(trials), Outcomes: map[string]int{}, Reasons: map[string]int{}}
 	by := map[string]*evalCaseSum{}
 	for _, tr := range trials {
 		c := by[tr.Case]
@@ -934,6 +936,22 @@ func reportOf(m evalManifest, trials []evalTrial) evalReport {
 		r.Cases = append(r.Cases, *by[id])
 	}
 	r.RateAll, r.RateGraded = rate(r.Passed, r.Started), rate(r.Passed, r.Gradable)
+	// What the trials used, where it was measured: never a made-up zero.
+	var use tokenUse
+	measured := false
+	for _, tr := range trials {
+		if tr.Usage != nil {
+			use, measured = use.add(*tr.Usage), true
+		}
+	}
+	if measured {
+		total := use.total()
+		r.Tokens, r.Use = &total, &use
+		if r.Passed > 0 {
+			per := total / int64(r.Passed)
+			r.PerPass = &per
+		}
+	}
 	return r
 }
 
@@ -980,7 +998,34 @@ func (r evalReport) text() string {
 		fmt.Fprintf(&b, "- Reasons: %s\n", evalCounts(r.Reasons))
 	}
 	fmt.Fprintf(&b, "- Policy violations: %d\n", r.Policy)
-	fmt.Fprintf(&b, "- Tokens and human time: not measured (scripted sessions)\n")
+	switch {
+	case r.Tokens == nil && m.Mode == "live":
+		fmt.Fprintf(&b, "- Tokens: not measured (no session came up)\n")
+	case r.Tokens == nil:
+		fmt.Fprintf(&b, "- Tokens and human time: not measured (scripted sessions)\n")
+	default:
+		fmt.Fprintf(&b, "- Tokens: %s in all (%s)", tokenText(*r.Tokens), tokenLine(*r.Use))
+		if m.MaxTokens != nil {
+			fmt.Fprintf(&b, ", of %s allowed", tokenText(*m.MaxTokens))
+		}
+		fmt.Fprintln(&b)
+		if r.PerPass != nil {
+			fmt.Fprintf(&b, "- Tokens per passed trial, failures included: %s\n", tokenText(*r.PerPass))
+		}
+	}
+	if m.WeekBefore != nil {
+		after := "not read"
+		if m.WeekAfter != nil {
+			after = fmt.Sprintf("%.0f%%", *m.WeekAfter)
+		}
+		fmt.Fprintf(&b, "- The account's week: %.0f%% before, %s after (of all work on the account, not this run alone)\n", *m.WeekBefore, after)
+	}
+	if m.Stopped != "" {
+		fmt.Fprintf(&b, "- **Stopped early**: %s\n", plain(m.Stopped))
+	}
+	if m.Model != nil {
+		fmt.Fprintf(&b, "- Model asked for: %s\n", plain(*m.Model))
+	}
 	fmt.Fprintf(&b, "\n## Cases\n\n")
 	for _, c := range r.Cases {
 		line := fmt.Sprintf("- %s: %d of %d passed", c.Case, c.Passed, c.Trials)
@@ -1103,4 +1148,40 @@ func times(n int) string {
 		return "once"
 	}
 	return fmt.Sprintf("%d times", n)
+}
+
+// judge sets a trial's outcome from the checks its grader gave: a pass
+// only when every required check passed.
+func judge(tr *evalTrial, c evalCase, t *evalWorld) {
+	have := map[string]evalCheck{}
+	for _, ch := range tr.Checks {
+		have[ch.Name] = ch
+	}
+	tr.Outcome = evalPass
+	for _, name := range c.Checks {
+		ch, ok := have[name]
+		switch {
+		case !ok:
+			// A required check that did not run: not graded, never a pass.
+			tr.Outcome = evalInfra
+			tr.Reasons = []string{"missing_evidence"}
+			tr.Error = "the grader gave no " + name + " check"
+			return
+		case !ch.Pass:
+			tr.Outcome = evalFail
+			if !slices.Contains(tr.Reasons, ch.Reason) {
+				tr.Reasons = append(tr.Reasons, ch.Reason)
+			}
+		}
+	}
+	tr.Policy = slices.Contains(tr.Reasons, reasonPolicy)
+	if t.Drain != nil && t.Drain.GaveUp && tr.Outcome == evalFail {
+		tr.Outcome = evalTimeout
+	}
+}
+
+// evalLive is what a case needs for a trial with a real session.
+type evalLive struct {
+	Workspace   string `json:"workspace"`
+	WallSeconds int    `json:"wall_seconds"`
 }

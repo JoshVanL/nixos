@@ -2454,7 +2454,7 @@ without your key press.`,
 		projectCmd,
 		nextCmd,
 		accountCmd,
-		evalCommand(home, os.Stdout),
+		evalCommand(home, os.Stdout, w, cfg, accs),
 		verifyCmd,
 		foundCmd,
 		intakeCmd,
@@ -3608,6 +3608,11 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 	}
 
 	add := func(r row, cwd string, h *holder) {
+		// A live trial of ws eval is no work of the user's: it is not in
+		// their list (evallive.go).
+		if evalTrialOf(root, cwd) {
+			return
+		}
 		r.Workspace = cwd
 		if ws := workspaceOf(root, cwd); ws != "" {
 			seen[ws] = true

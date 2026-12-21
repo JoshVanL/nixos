@@ -405,7 +405,7 @@ func TestEvalReportJSON(t *testing.T) {
 	_ = os.MkdirAll(broken, 0o700)
 	_ = os.WriteFile(filepath.Join(broken, "manifest.json"), []byte("{"), 0o600)
 	var out, errOut strings.Builder
-	c := evalCommand(home, &out)
+	c := evalCommand(home, &out, world{}, config{}, accounts{home: home})
 	c.SetArgs([]string{"report", "--json"})
 	c.SetErr(&errOut)
 	if err := c.Execute(); err != nil {
@@ -414,5 +414,43 @@ func TestEvalReportJSON(t *testing.T) {
 	var got []evalReport
 	if err := json.Unmarshal([]byte(out.String()), &got); err != nil || len(got) != 1 || !strings.Contains(errOut.String(), "cannot be read") {
 		t.Errorf("%v, %d runs, said %q\n%s", err, len(got), errOut.String(), out.String())
+	}
+}
+
+// What a run kept is backed up with the rest of ws's state, and is
+// nothing ws gc could list: gc looks at workspaces only.
+func TestEvalKept(t *testing.T) {
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: statePathOf(root)}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := runSuite(evalRoot(home), evalCases(t)[:2], "factory", "good", "", 1, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Beside the runs: not a run, and not taken.
+	_ = os.MkdirAll(filepath.Join(evalRoot(home), "notes"), 0o700)
+	_ = os.WriteFile(filepath.Join(evalRoot(home), "notes", "manifest.json"), []byte("{}"), 0o600)
+	files := backupFiles(w, config{})
+	var got []string
+	for _, to := range files {
+		if strings.HasPrefix(to, filepath.Join("ws", "evals")) {
+			got = append(got, to)
+		}
+	}
+	slices.Sort(got)
+	want := []string{filepath.Join("ws", "evals", m.Run, "manifest.json"), filepath.Join("ws", "evals", m.Run, "trials.jsonl")}
+	if !slices.Equal(got, want) {
+		t.Errorf("backed up: %v, want %v", got, want)
+	}
+	g, err := newGC(w, config{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items := g.list(false, nil); len(items) != 0 {
+		t.Errorf("ws gc lists: %+v", items)
 	}
 }

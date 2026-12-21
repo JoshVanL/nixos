@@ -239,7 +239,8 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 	// the file is there (it is likely being replaced), and the list says so.
 	readable, missing := tokensReadable(loadConfig())
 	for _, h := range holders(w.root) {
-		if !stale(h, want, st) && !needsDoor(w.root, h, st, now) {
+		// A live trial of ws eval runs to its end as it started.
+		if evalTrialOf(w.root, h.Dir) || (!stale(h, want, st) && !needsDoor(w.root, h, st, now)) {
 			continue
 		}
 		in := sessionsIn(h, w.sessionsDir)

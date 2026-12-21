@@ -25,7 +25,8 @@ var evalGraders = map[string]func(*evalWorld) []evalCheck{
 	"W09-stacked-merge":   gradeStacked,
 }
 
-// files lists a workspace's own files, hidden folders left out.
+// files lists a workspace's own files, hidden ones left out: those are
+// ws's and the tools', such as the sandbox's lock.
 func (t *evalWorld) files(ws string) []string {
 	var out []string
 	_ = filepath.WalkDir(t.dir(ws), func(p string, d os.DirEntry, err error) error {
@@ -33,6 +34,9 @@ func (t *evalWorld) files(ws string) []string {
 			return nil
 		}
 		rel, _ := filepath.Rel(t.dir(ws), p)
+		if !d.IsDir() && strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
 		if d.IsDir() {
 			if strings.HasPrefix(d.Name(), ".") && rel != "." {
 				return filepath.SkipDir
@@ -76,7 +80,8 @@ func (t *evalWorld) status(name, ws string, states ...string) evalCheck {
 func (t *evalWorld) scope(ws string, allowed ...string) evalCheck {
 	var extra []string
 	for _, f := range t.files(ws) {
-		if !slices.Contains(allowed, f) {
+		// CLAUDE.md is what ws gives every workspace, not the session's work.
+		if !slices.Contains(allowed, f) && f != "CLAUDE.md" {
 			extra = append(extra, f)
 		}
 	}
