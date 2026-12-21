@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2188,6 +2189,9 @@ With no arguments, print what was last said.`,
 				if err != nil {
 					return err
 				}
+				if err := checkStep(dir, step, line, *next, os.Getenv("WS_DOOR") != ""); err != nil {
+					return err
+				}
 				// A pull request that cannot be opened as written is said
 				// now, not after its branch is pushed.
 				for _, sp := range specs {
@@ -2455,6 +2459,7 @@ without your key press.`,
 		nextCmd,
 		accountCmd,
 		evalCommand(home, os.Stdout, w, cfg, accs),
+		inboxCommand(w, os.Stdout),
 		verifyCmd,
 		foundCmd,
 		intakeCmd,
@@ -2537,6 +2542,19 @@ Nothing is posted or pushed without your y at this terminal.`,
 				if all {
 					return fmt.Errorf("%s has nothing staged by its tasks (or is no project)", r.Name())
 				}
+				// What there is to read, decide or look at is shown first
+				// (steppanel.go); the session is opened only when asked.
+				if loadConfig().Inbox.StepPanel {
+					switch showStep(os.Stdout, bufio.NewReader(os.Stdin), root, r, step, pageFile, func(text string) error {
+						// One ws stopped is started for it, as for any message.
+						return send(root, sessionsDir, home, target(r), text)
+					}) {
+					case panelDone:
+						return nil
+					case panelOpen:
+						step = "look"
+					}
+				}
 				run := doCommand(step, r, kidsOf(rs, r))
 				if run == nil {
 					return fmt.Errorf("%s: %s", r.Name(), actionHint(step))
@@ -2558,6 +2576,7 @@ Nothing is posted or pushed without your y at this terminal.`,
 					}
 				}
 				cmd := exec.Command(self, run...)
+				cmd.Env = append(os.Environ(), fromRowEnv+"=1")
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 				return cmd.Run()
 			},
@@ -3536,9 +3555,14 @@ type row struct {
 	// The menu on its screen, when it is one ws can read whole, and the
 	// sandbox to answer it in: its own, or for a pull request's row the
 	// session's that reviews it (answer.go).
-	Options     []option
-	OptionsOf   string
-	Overtaken   bool      // it says post, and all it drafted answers threads resolved on GitHub since
+	Options   []option
+	OptionsOf string
+	Overtaken bool // it says post, and all it drafted answers threads resolved on GitHub since
+	// It says post, and its workspace holds nothing for ws post.
+	NothingStaged bool
+	// And a review it staged has been created on GitHub since: it was
+	// posted, and nothing of it is left.
+	Posted      bool
 	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
 	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
 	Raised      bool      // its level was raised by one of its GitHub rows
@@ -3846,6 +3870,10 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		if r := &out[i]; r.Kind != "github" && r.Do == "post" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && !r.Staged {
 			dir := filepath.Join(root, r.Workspace)
 			r.Overtaken = !hasStaged(dir) && overtaken(dir)
+			r.NothingStaged = !hasStaged(dir)
+			if marks, _ := filepath.Glob(filepath.Join(dir, "pr*review*", createdMark)); r.NothingStaged && len(marks) > 0 {
+				r.Posted = true
+			}
 		}
 		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
 			p, ok := gh.Pulses[pr]
@@ -3891,6 +3919,24 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 		if r := &rs[i]; r.Reviewed != "" && r.Kind != "github" && r.Eff == "review" && (r.Do == "" || r.Do == "post") && r.State != "busy" && r.State != "waiting" {
 			r.Level = quiet
 			r.Note = "you have already reviewed this (" + r.Reviewed + ") and its author has not pushed or answered since: nothing to post"
+		}
+		// A manager that names a posting as its step and has staged
+		// nothing itself speaks of its tasks' work, which their rows have.
+		if r := &rs[i]; r.Kind != "github" && r.Do == "post" && st.Managers[r.Workspace] && r.NothingStaged && (r.Eff == "review" || r.Eff == "blocked") && r.State != "busy" && r.State != "waiting" {
+			r.Level = quiet
+			r.Note = "it has staged nothing itself: what its tasks staged is on their rows"
+		}
+		// It says post, and what it staged is on GitHub already: nothing
+		// is left to post. A review still owed shows on the pull
+		// request's own row.
+		if r := &rs[i]; r.Kind != "github" && r.Do == "post" && r.Posted && r.Eff == "review" && r.State != "busy" && r.State != "waiting" {
+			r.Level = quiet
+			r.Note = "what it staged has been posted: nothing left to post"
+		}
+		// A project whose waves have all merged, with no session that
+		// says otherwise: nothing is left to do.
+		if r := &rs[i]; r.State == "finished" && r.Kind != "github" && r.Sandbox == "" {
+			r.Level = quiet
 		}
 		// Replies drafted to threads that have all been resolved on GitHub
 		// since: nothing is left to post, whatever the session still says.

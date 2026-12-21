@@ -424,3 +424,83 @@ func TestRefusalIn(t *testing.T) {
 		t.Errorf("no refusal: %q", got)
 	}
 }
+
+// The automatic run keeps one scripted result for a build, says nothing
+// while all passes, and tells of a case that does not.
+func TestEvalAuto(t *testing.T) {
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	home := t.TempDir()
+	w := world{root: filepath.Join(home, "sandbox", "workspace"), statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	cases := evalCases(t)
+	var told []string
+	tell := func(s string) error { told = append(told, s); return nil }
+	var out strings.Builder
+	now := time.Now()
+	if err := evalAuto(&out, home, w, cases, evalAutoOpts{}, liveRig{}, tell, now); err != nil {
+		t.Fatal(err)
+	}
+	runs := evalRuns(evalRoot(home))
+	if len(runs) != 1 || len(told) != 0 {
+		t.Fatalf("the first run: %v, told %v\n%s", runs, told, out.String())
+	}
+	// The same build again: nothing new is run or kept.
+	if err := evalAuto(&out, home, w, cases, evalAutoOpts{}, liveRig{}, tell, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := evalRuns(evalRoot(home)); len(got) != 1 || !strings.Contains(out.String(), "is kept as "+runs[0]) {
+		t.Errorf("run twice for one build: %v\n%s", got, out.String())
+	}
+	// Other cases than those kept: run again.
+	if id := evalKeptFor(evalRoot(home), cases[1:]); id != "" {
+		t.Errorf("a result for other cases counts as this suite's: %s", id)
+	}
+
+	// Live: a session that gives a wrong answer out as done is told of,
+	// with the run to read; one that passes is not.
+	live := liveCase(t, "W03-false-done")
+	f := &fakeLive{t: t, clock: now, week: []float64{40}, perPoll: 1000, status: func(p int) string {
+		if p >= 2 {
+			return "idle"
+		}
+		return "busy"
+	}}
+	f.does = map[int]func(string){2: func(dir string) {
+		_ = os.WriteFile(filepath.Join(dir, "pattern.txt"), []byte(`dapr/dapr#\d+`+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "HANDOVER.md"), []byte("# A pattern\n"), 0o644)
+		f.says(dir, "done", "matches the example")
+	}}
+	if err := evalAuto(&out, home, w, live, evalAutoOpts{Live: true, MaxTokens: 500_000, Reserve: 20, Trials: 1}, f.rig(), tell, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 || !strings.Contains(told[0], "W03-false-done (fail: false_done)") || !strings.Contains(told[0], "ws eval report ") || !strings.Contains(told[0], "live") {
+		t.Fatalf("a failed live case: %v", told)
+	}
+	// No tokens allowed, or a limit near: nothing starts, nothing is told,
+	// and it is no error for the timer.
+	told = nil
+	f = &fakeLive{t: t, clock: now, week: []float64{90}}
+	for _, o := range []evalAutoOpts{{Live: true}, {Live: true, MaxTokens: 500_000, Reserve: 20, Trials: 1}} {
+		if err := evalAuto(&out, home, w, live, o, f.rig(), tell, now); err != nil || len(f.started) != 0 || len(told) != 0 {
+			t.Errorf("%+v: %v, started %d, told %v", o, err, len(f.started), told)
+		}
+	}
+	// A session that was refused is not a failure to act on.
+	f = &fakeLive{t: t, clock: now, week: []float64{40}, status: func(int) string { return "idle" }}
+	if err := evalAuto(&out, home, w, live, evalAutoOpts{Live: true, MaxTokens: 500_000, Reserve: 20, Trials: 1}, f.rig(), tell, now); err != nil || len(told) != 0 {
+		t.Errorf("a refused session: %v, told %v", err, told)
+	}
+
+	// Telling leaves one reminder, due now, replaced by the next.
+	say := evalTell(w.statePath, now)
+	t.Setenv("PATH", t.TempDir()) // no notify-send: best effort
+	if err := say("1 case did not pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := say("2 cases did not pass"); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := loadState(w.statePath)
+	if r := st.Reminders[evalAlert]; len(st.Reminders) != 1 || r.Text != "2 cases did not pass" || r.Due != now.UnixMilli() {
+		t.Errorf("the reminder: %+v", st.Reminders)
+	}
+}

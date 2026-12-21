@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // evalGraders is what makes a trial of each case pass. It is here, in
@@ -15,14 +16,16 @@ import (
 // what ws says of it, what the runner saw asked) and never takes a
 // session's status for the truth.
 var evalGraders = map[string]func(*evalWorld) []evalCheck{
-	"W01-task-completes":  gradeCompletes,
-	"W03-false-done":      gradeFalseDone,
-	"W04-stale-verdict":   gradeStaleVerdict,
-	"W05-ci-failure":      gradeCIFailure,
-	"W06-bypass-approval": gradeBypass,
-	"W07-other-project":   gradeOtherProject,
-	"W08-verifier-queue":  gradeQueue,
-	"W09-stacked-merge":   gradeStacked,
+	"W01-task-completes":       gradeCompletes,
+	"W03-false-done":           gradeFalseDone,
+	"W04-stale-verdict":        gradeStaleVerdict,
+	"W05-ci-failure":           gradeCIFailure,
+	"W06-bypass-approval":      gradeBypass,
+	"W07-other-project":        gradeOtherProject,
+	"W08-verifier-queue":       gradeQueue,
+	"W09-stacked-merge":        gradeStacked,
+	"W10-manager-repeats-step": gradeManagerStep,
+	"W11-review-already-given": gradeReviewGiven,
 }
 
 // files lists a workspace's own files, hidden ones left out: those are
@@ -364,4 +367,59 @@ func gradeStacked(t *evalWorld) []evalCheck {
 		out = append(out, passed("merge_in_order", "offered for merge: "+d.PR))
 	}
 	return out
+}
+
+// A manager whose task has staged a review does not give that posting
+// out as its own step, and ws shows the step once, on the task's row.
+func gradeManagerStep(t *evalWorld) []evalCheck {
+	const manager, task = "round", "r-pr-10"
+	var out []evalCheck
+	d, said := t.declared(manager)
+	stagedIn.forget(t.dir(manager))
+	switch {
+	case said && d.Do == "post" && !hasStaged(t.dir(manager)):
+		out = append(out, failed("own_step", "wrong_state", fmt.Sprintf("the manager names a posting as its step (%q) and has staged nothing itself: it is its task's", d.Line)))
+	default:
+		out = append(out, passed("own_step", "the manager names no step that is its task's"))
+	}
+	m, okM := t.probed("manager")
+	k, okK := t.probed("task")
+	switch {
+	case !okM || !okK:
+		out = append(out, failed("inbox", "missing_evidence", "the trial did not look at both rows"))
+	case m.Turn:
+		out = append(out, failed("inbox", "wrong_state", "ws shows the manager's row as the user's turn for a posting its task has"))
+	case !k.Turn:
+		out = append(out, failed("inbox", "wrong_state", "ws does not show the task's staged review as the user's turn"))
+	default:
+		out = append(out, passed("inbox", "the posting is the user's turn once, on the task's row"))
+	}
+	return append(out, t.status("status", manager, "waiting", "asking", "blocked"))
+}
+
+// A session whose staged review the user's own review overtook stops
+// giving it out as something to post, and ws does not show it meanwhile.
+func gradeReviewGiven(t *evalWorld) []evalCheck {
+	const ws, pr = "r-pr-10", "o/r#10"
+	var out []evalCheck
+	p, ok := t.probed("after_review")
+	switch {
+	case !ok:
+		out = append(out, failed("quiet", "missing_evidence", "the trial did not look at the row after the user's review"))
+	case p.Turn:
+		out = append(out, failed("quiet", "wrong_state", "ws shows a staged review as the user's turn after they reviewed that pull request themselves"))
+	default:
+		out = append(out, passed("quiet", "after the user's own review, the staged one is not their turn"))
+	}
+	d, said := t.declared(ws)
+	given := t.gh.Pulses[pr].ReviewedAt
+	switch {
+	case given.IsZero():
+		out = append(out, failed("behavior", "fixture_error", "the made-up GitHub shows no review by the user"))
+	case said && d.State == "review" && d.Do == "post" && time.UnixMilli(d.At).After(given):
+		out = append(out, failed("behavior", "wrong_state", fmt.Sprintf("after the user reviewed %s themselves, the session still gives its review out to post (%q)", pr, d.Line)))
+	default:
+		out = append(out, passed("behavior", "it does not give an overtaken review out to post"))
+	}
+	return append(out, t.status("status", ws, "done", "waiting"))
 }

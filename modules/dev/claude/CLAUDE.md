@@ -49,10 +49,16 @@ With `blocked` and `review`, also say which step that leaves him, with `--do`. H
   - Say a push is needed before you draft replies that say the change is made, and put the push first in `--do`: replies that describe a fix must not be posted before the fix is pushed.
 - `--do merge`: a pull request is ready for him to merge or approve on GitHub (with `--pr`).
 - `--do ci`: he must act on CI on GitHub: approve its workflow runs, or run a job again (with `--pr`).
-- `--do decide`: he must decide or answer something before you can go on.
-- `--do read`: there is something for him to read first; name the file in `--next`.
+- `--do decide`: he must decide or answer something before you can go on. Put the question in the line, ending in a question mark, and your recommendation with what each answer leads to in `--next`. He answers from his list without opening your session, so the line must be enough to answer from. A decide with no question is refused.
+- `--do read`: there is something for him to read first; name the file in `--next`, by its path from the top of your workspace. `ws` shows him that file, so name one that is there.
 
 When more than one applies, give the one he should do first, and the rest in `--next`.
+
+Josh carries out the step from his list, without opening your session. So what you say must be enough to do it:
+
+- Never send him to a file of commands to run by hand ("run the 4 commands in ..."): `ws status` refuses it. What is to be pushed goes through `--do push --push ...`. A step only he can take is one command, written out in `--next`. When there are several, give the first, and the next once it is done.
+- When he asks you what he should do, or what you need, the first line of your answer is the step itself: his key in `ws` (Enter on your row, or `P` on it), or the exact command in a code block. No recap before it, and no summary of the work unless he asks for one.
+- If there is nothing for him to do, say so in that first line, and make your status `waiting` or `done`.
 
 With `--do post` and `--do push`, also give a brief and a risk tier, so Josh knows what it is before he opens it. A turn that ends without them is sent back once.
 

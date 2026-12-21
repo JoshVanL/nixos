@@ -833,10 +833,11 @@ func TestProject(t *testing.T) {
 		t.Errorf("busy: %+v", rs)
 	}
 
-	// Every wave ticked and nothing open: finished.
+	// Every wave ticked and nothing open: finished, and with no session
+	// left there is nothing for the user to do about it.
 	mine[0].State = "MERGED"
 	setProject("# Retention\n\n## Waves\n- [x] 1. Core: dapr/dapr#11\n- [x] 2. More\n")
-	if rs := at(time.Hour, nil, nil); rs[0].State != "finished" || rs[0].Level != turn {
+	if rs := at(time.Hour, nil, nil); rs[0].State != "finished" || rs[0].Level != quiet {
 		t.Errorf("finished: %+v", rs)
 	}
 

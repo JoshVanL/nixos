@@ -66,6 +66,7 @@ var tryKeys = func() []tryKey {
 		key("stuck.detect", 1, true, "", "say which rows are stuck on their screen, with the evidence; nothing moves, each is logged", func(c *config) *bool { return &c.Stuck.Detect }),
 		key("inbox.groups", 2, true, "", "the Inbox in groups, with reasons and the new header", func(c *config) *bool { return &c.Inbox.Groups }),
 		key("inbox.answerMenus", 3, true, "", "answer a menu from the list: Enter then a number, buttons on the phone", func(c *config) *bool { return &c.Inbox.AnswerMenus }),
+		key("inbox.stepPanel", 3, true, "", "Enter shows the file to read, the question to answer or what a silent session last said, before any session is opened", func(c *config) *bool { return &c.Inbox.StepPanel }),
 		key("stuck.move", 4, false, "stuck.detect", "stuck rows listed first, and a notification for each", func(c *config) *bool { return &c.Stuck.Move }),
 		key("newWork.enable", 5, false, "", "new work proposed by the control session; nothing runs", func(c *config) *bool { return &c.NewWork.Enable }),
 		key("newWork.run", 6, false, "newWork.enable", "run what was proposed, on your yes", func(c *config) *bool { return &c.NewWork.Run }),

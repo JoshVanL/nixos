@@ -26,9 +26,10 @@ type watcher struct {
 	// When starting a stopped session for what waits was last tried.
 	tried map[string]time.Time
 	// When sessions waiting on a finished pull request were last looked for.
-	overAt time.Time
-	prs    map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
-	warned map[string]bool // account limits already warned about, by limit and reset
+	auditAt time.Time // when sessions were last asked to put their status right
+	overAt  time.Time
+	prs     map[string]bool // GitHub items seen, by URL and state; nil before the first fetch
+	warned  map[string]bool // account limits already warned about, by limit and reset
 
 	// Workspaces whose session ws has just restarted: its coming back to its
 	// prompt is not news.
@@ -697,6 +698,16 @@ func watch(w world, home string) {
 		notes = append(notes, wt.reminders(rs)...)
 		// Changes on each workspace's pull requests, handed to its session.
 		if cfg.WakeSessions {
+			// A session whose row cannot be carried out is asked, once
+			// for each such status, to say it again (audit.go).
+			if wt.prw != nil && wt.prw.Pending != nil && now.Sub(wt.auditAt) > 10*time.Minute {
+				wt.auditAt = now
+				for ws, e := range auditToTell(rs, w.root, st, hs, wt.prw, now) {
+					wt.prw.Pending[ws] = trimPending(append(wt.prw.Pending[ws], e), now)
+					fmt.Fprintf(os.Stderr, "wake: %s: asked to say its status again\n", ws)
+				}
+				_ = wt.prw.save(w.root)
+			}
 			for _, l := range wt.wakeSessions(w, home, gh, hs, now) {
 				fmt.Fprintln(os.Stderr, "wake:", l)
 			}

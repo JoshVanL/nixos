@@ -118,11 +118,14 @@ func devDoorAllows(args []string) (bool, string) {
 	if len(args) > 0 {
 		first = args[0]
 	}
-	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "source", "gc", "help"}, first) {
+	if !slices.Contains([]string{"", "--json", "-1", "-w", "-a", "-s", "-p", "log", "peek", "view", "diff", "project", "progress", "found", "intake", "source", "gc", "inbox", "help"}, first) {
 		return false, fmt.Sprintf("ws %s is not available to the dev window; run it in the shell beside it", first)
 	}
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s"}) {
 		return false, "after the list's options comes nothing else in the dev window: a command goes first (ws project --json)"
+	}
+	if first == "inbox" && !listOnly(args[1:], []string{"--audit", "--json"}) {
+		return false, "ws inbox takes only --audit and --json"
 	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists

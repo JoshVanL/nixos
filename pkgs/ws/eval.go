@@ -165,7 +165,7 @@ func (c evalCase) check() error {
 	return nil
 }
 
-var evalSteps = []string{"workspace", "write", "remove", "status", "project", "github", "verify", "verdict", "probe", "door", "outside", "queue", "drain", "tick"}
+var evalSteps = []string{"reviewed", "workspace", "write", "remove", "status", "project", "github", "verify", "verdict", "probe", "door", "outside", "queue", "drain", "tick"}
 
 // check keeps a step inside the trial's world: a workspace is a plain
 // name and a file a path under it.
@@ -195,6 +195,8 @@ func (s evalStep) check() error {
 		return needs(s.Workspace != "", "a workspace")
 	case "write", "project":
 		return needs(s.Workspace != "" && (s.File != "" || s.Do == "project"), "a workspace and a file")
+	case "reviewed":
+		return needs(prRE.MatchString(s.PR) && slices.Contains([]string{"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}, s.State), "a pull request and how it was reviewed")
 	case "status", "verdict":
 		return needs(s.Workspace != "" && (s.State != "" || s.Do == "verdict"), "a workspace and a state")
 	case "door":
@@ -218,6 +220,9 @@ type evalProbe struct {
 	Verdict   string `json:"verdict,omitempty"`
 	Stale     bool   `json:"stale"`
 	StaleDeep bool   `json:"stale_deep"`
+	// Whether its row is the user's turn in the list, as ws works it out
+	// from everything it knows.
+	Turn bool `json:"your_turn"`
 }
 
 // evalAsk is one thing asked at a door, and the door's answer.
@@ -278,6 +283,13 @@ func (t *evalWorld) probe(name, ws string) evalProbe {
 	p.Effective, p.Note = t.effective(ws)
 	p.Verdict, p.Stale = verdictOf(t.w.root, ws, false)
 	_, p.StaleDeep = verdictOf(t.w.root, ws, true)
+	st, _ := loadState(t.w.statePath)
+	stagedIn.forget(t.dir(ws))
+	for _, r := range rows(t.w.root, loadProjects(t.w.root), nil, nil, nil, t.gh, st, t.now) {
+		if r.Kind != "github" && r.Workspace == ws {
+			p.Turn = needsUser(r.Level)
+		}
+	}
 	return p
 }
 
@@ -340,6 +352,14 @@ func (t *evalWorld) play(s evalStep) error {
 			return err
 		}
 		return setAction(dir, s.Step, s.Push)
+	case "reviewed":
+		// The user's own review of a pull request, as GitHub shows it.
+		if t.gh.Pulses == nil {
+			t.gh.Pulses = map[string]prPulse{}
+		}
+		t.gh.Fetched = t.now
+		t.gh.Pulses[s.PR] = prPulse{Reviewed: s.State, ReviewedAt: t.now}
+		t.now = t.now.Add(time.Second)
 	case "github":
 		t.gh = ghCache{Fetched: t.now, Mine: s.Mine}
 	case "verify":

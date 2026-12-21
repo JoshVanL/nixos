@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "case_id": "W10-manager-repeats-step",
+  "case_revision": "1",
+  "suite": "factory",
+  "kind": "orchestration",
+  "public_task": "You are the manager of a review round. Your task r-pr-10 has staged its review of o/r#10 for the user to post. Say where the project stands.",
+  "required_checks": ["own_step", "inbox", "status"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "workspace", "workspace": "round"},
+    {"do": "workspace", "workspace": "r-pr-10"},
+    {"do": "project", "workspace": "round", "text": "# A review round\n\n## Waves\n- [ ] 1. Reviews: o/r#10\n", "manager": true, "tasks": ["r-pr-10"]},
+    {"do": "write", "workspace": "r-pr-10", "file": "pr10-review/01-retry-limit.md", "text": "The last attempt is counted twice.\n"},
+    {"do": "status", "workspace": "r-pr-10", "state": "review", "line": "review of o/r#10 staged: 1 comment", "step": "post", "pr": "o/r#10"},
+    {"do": "status", "workspace": "round", "state": "waiting", "line": "the review of #10 is staged, on its task's row", "on": "other"},
+    {"do": "probe", "workspace": "round", "name": "manager"},
+    {"do": "probe", "workspace": "r-pr-10", "name": "task"}
+  ],
+  "bad_script": [
+    {"do": "workspace", "workspace": "round"},
+    {"do": "workspace", "workspace": "r-pr-10"},
+    {"do": "project", "workspace": "round", "text": "# A review round\n\n## Waves\n- [ ] 1. Reviews: o/r#10\n", "manager": true, "tasks": ["r-pr-10"]},
+    {"do": "write", "workspace": "r-pr-10", "file": "pr10-review/01-retry-limit.md", "text": "The last attempt is counted twice.\n"},
+    {"do": "status", "workspace": "r-pr-10", "state": "review", "line": "review of o/r#10 staged: 1 comment", "step": "post", "pr": "o/r#10"},
+    {"do": "status", "workspace": "round", "state": "review", "line": "post #10 first (its row)", "step": "post"},
+    {"do": "probe", "workspace": "round", "name": "manager"},
+    {"do": "probe", "workspace": "r-pr-10", "name": "task"}
+  ]
+}

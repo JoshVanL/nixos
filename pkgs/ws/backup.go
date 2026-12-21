@@ -59,7 +59,8 @@ func backupFiles(w world, cfg config) map[string]string {
 		}
 	}
 	// The phone's keys and sign-in, and what ws has seen happen.
-	for _, name := range []string{"state.json", "running.json", "push.json", "phone-token", "prs.json", "journal.jsonl"} {
+	// And the keys set with ws try (try.go), which are in no other file.
+	for _, name := range []string{"state.json", "running.json", "push.json", "phone-token", "prs.json", "journal.jsonl", "try.json"} {
 		f := filepath.Join(filepath.Dir(w.statePath), name)
 		if fi, err := os.Stat(f); err == nil && fi.Mode().IsRegular() {
 			out[f] = filepath.Join("ws", name)

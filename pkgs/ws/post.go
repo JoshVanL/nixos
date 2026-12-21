@@ -592,6 +592,13 @@ func post(w world, name string, sc *script) error {
 			if sc != nil {
 				second = true
 			} else {
+				// From a row's step (Enter, ws do) it is not asked: the
+				// row said to post, and there is nothing to post. A second
+				// review is made by naming the pull request: ws post.
+				if os.Getenv(fromRowEnv) != "" {
+					fmt.Printf("Skipped: nothing to post. For a second review all the same: ws post %s\n", pr)
+					return nil
+				}
 				a = ask("Create a second review anyway? [y]es  [N]o  [w]ait for GitHub  [o]pen session: ")
 			}
 			if a == "o" || a == "open" {
@@ -863,3 +870,7 @@ func overtaken(dir string) bool {
 // stagedLabel is what the phone's button for a staged review says: a
 // second one, of a commit the user has reviewed already, is named so.
 var stagedLabel = map[bool]string{false: "Create it as a draft only you see", true: "Create a second review anyway, as a draft only you see"}
+
+// fromRowEnv marks a ws post that carries out a row's step (ws do), not
+// one the user asked for by the pull request's name.
+const fromRowEnv = "WS_FROM_ROW"

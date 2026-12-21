@@ -4,12 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
 	"strings"
-	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -58,6 +54,47 @@ ws: a case that passed and now fails is a regression.`,
 		RunE: func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	cmd.AddCommand(
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Bool("live", false, "run the cases a real session can be given, within what evals.live allows in the machine's configuration")
+		}, &cobra.Command{
+			Use:   "auto",
+			Short: "Run what is due, for a timer: it speaks up only when a case does not pass",
+			Long: `Run the suite without being asked, as the timers do.
+
+Without --live: the scripted suite, once for each build of ws. It is free,
+and is skipped when the build that runs now has its result kept.
+
+With --live: the cases a real session can be given, once, within the tokens
+the machine's configuration allows (evals.live). Nothing starts while a
+limit of the account is near.
+
+A case that does not pass becomes a reminder in your Inbox and a
+notification. While all passes it says nothing.`,
+			Args:              cobra.NoArgs,
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE: func(c *cobra.Command, _ []string) error {
+				suites, err := loadSuites(evalFiles)
+				if err != nil {
+					return err
+				}
+				live, _ := c.Flags().GetBool("live")
+				o := evalAutoOpts{Live: live, MaxTokens: cfg.Evals.Live.MaxTokens, Reserve: cfg.Evals.Live.Reserve, Trials: cfg.Evals.Live.Trials}
+				var rig liveRig
+				if live {
+					if !cfg.Evals.Live.Enable {
+						fmt.Fprintln(out, "automatic live runs are off (evals.live.enable)")
+						return nil
+					}
+					if !cfg.Sandbox {
+						return fmt.Errorf("cdgo sandbox is not enabled on this machine")
+					}
+					rig = realRig(cfg, w, accs)
+					armRig(&rig)
+					rig.say = func(s string) { fmt.Fprintln(out, s) }
+				}
+				return evalAuto(out, home, w, suites["factory"], o, rig, evalTell(w.statePath, time.Now()), time.Now())
+			},
+		}),
 		withJSON(&cobra.Command{
 			Use:   "list",
 			Short: "List the suites and their cases",
@@ -353,19 +390,7 @@ func liveCommandRun(c *cobra.Command, out io.Writer, root, trialsRoot string, w 
 	rig := realRig(cfg, w, accs)
 	// From here an interrupt ends the trial under way and stops its
 	// sandbox, where it would otherwise leave a session running unseen.
-	arm := func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		var hit atomic.Bool
-		rig.interrupted = hit.Load
-		rig.sleep = func(d time.Duration) {
-			select {
-			case <-ch:
-				hit.Store(true)
-			case <-time.After(d):
-			}
-		}
-	}
+	arm := func() { armRig(&rig) }
 	asJSON, _ := c.Flags().GetBool("json")
 	if yes, _ := c.Flags().GetBool("yes"); !yes {
 		week := "not read"

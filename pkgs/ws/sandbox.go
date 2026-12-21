@@ -56,11 +56,21 @@ type config struct {
 	Inbox struct {
 		Groups      bool `json:"groups"`      // the Inbox in groups, with reasons
 		AnswerMenus bool `json:"answerMenus"` // answer a menu from the list
+		StepPanel   bool `json:"stepPanel"`   // Enter shows what to read or decide before a session is opened (steppanel.go)
 	} `json:"inbox"`
 	NewWork struct {
 		Enable bool `json:"enable"` // new work proposed by the control session
 		Run    bool `json:"run"`    // and run on the user's yes; needs Enable
 	} `json:"newWork"`
+	// The evals run from timers (evalauto.go).
+	Evals struct {
+		Live struct {
+			Enable    bool    `json:"enable"`    // run the live cases from the weekly timer
+			MaxTokens int64   `json:"maxTokens"` // what one such run may use, a cache read as a tenth
+			Trials    int     `json:"trials"`    // how often each case is run
+			Reserve   float64 `json:"reserve"`   // percentage points of the week left alone
+		} `json:"live"`
+	} `json:"evals"`
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
 	} `json:"progress"`

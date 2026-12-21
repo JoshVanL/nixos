@@ -10,10 +10,11 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
+    evals.live = { inherit (cfg.evals.live) enable maxTokens trials reserve; };
     # The redesign's keys (pkgs/ws try.go), all off: with none set ws is
     # what it was. `ws try` flips one at once; one that is kept is set here.
     stuck = { inherit (cfg.stuck) detect move; };
-    inbox = { inherit (cfg.inbox) groups answerMenus; };
+    inbox = { inherit (cfg.inbox) groups answerMenus stepPanel; };
     newWork = { inherit (cfg.newWork) enable run; };
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
@@ -280,8 +281,54 @@ in {
     '';
     inbox.groups = mkEnableOption "the Inbox of `ws` in groups, with the reason each row is there";
     inbox.answerMenus = mkEnableOption "answering a session's menu from the `ws` list and the phone";
+    inbox.stepPanel = mkEnableOption "showing what a row asks you to read or decide when Enter is pressed in `ws`, before its session is opened";
     newWork.enable = mkEnableOption "new work proposed by the control session from the `ws` list and the phone; nothing runs";
     newWork.run = mkEnableOption "running what the control session proposed, on your yes. Needs `newWork.enable`";
+
+    evals.live = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether the cases of `ws eval` that a real Claude session can be
+          given are run once a week, from a timer. It uses the live
+          account's allowance, within `maxTokens`, and starts nothing while
+          a limit of the account is near. The scripted cases, which are
+          free, run for every new build of `ws` whatever this says.
+        '';
+      };
+      maxTokens = mkOption {
+        type = types.ints.positive;
+        default = 400000;
+        description = ''
+          How many tokens one weekly live run may use in all, sub-agents
+          included, a token read from the cache counting as a tenth. A
+          trial took about 80000 so counted when this was written.
+        '';
+      };
+      trials = mkOption {
+        type = types.ints.between 1 20;
+        default = 1;
+        description = "How often each live case is run in the weekly run.";
+      };
+      reserve = mkOption {
+        type = types.ints.between 0 99;
+        default = 20;
+        description = ''
+          Percentage points of the account's week the weekly live run
+          leaves alone: with 20, nothing starts once the week is at 80%.
+        '';
+      };
+      cron = mkOption {
+        type = types.str;
+        default = "0 13 * * 3";
+        description = ''
+          When the weekly live run starts where Catalyst schedules this
+          machine's jobs, as a 5 field cron spec in local time. Elsewhere
+          a timer starts it on Wednesdays at 13:00.
+        '';
+      };
+    };
 
     progress.summaryAt = mkOption {
       type = types.str;
@@ -419,6 +466,21 @@ in {
       user = config.me.username;
     };
 
+    # The evals of ws itself (`ws eval auto`): the scripted suite hourly,
+    # which does nothing unless the build of ws is new, and the live cases
+    # once a week. By Catalyst where the machine schedules its jobs with
+    # it, else by timers.
+    me.data.catalyst.jobs.ws-eval = mkIf catalyst {
+      cron = "17 * * * *";
+      unit = "ws-eval.service";
+      user = config.me.username;
+    };
+    me.data.catalyst.jobs.ws-eval-live = mkIf (cfg.evals.live.enable && cfg.sandbox.enable && catalyst) {
+      cron = cfg.evals.live.cron;
+      unit = "ws-eval-live.service";
+      user = config.me.username;
+    };
+
     home-manager.users.${config.me.username} = {
       home.packages = [ pkgs.cdpr pkgs.ws ] ++ (optionals cfg.sandbox.enable [ claudeDSH ]);
 
@@ -454,6 +516,56 @@ in {
         Unit.Description = "ws: weekly look at what can be removed";
         Timer = {
           OnCalendar = "Mon 09:00";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+      # The evals of ws itself, run without anyone asking (pkgs/ws
+      # evalauto.go). The scripted suite is free and is skipped unless the
+      # build of ws is new; a case that does not pass is put in the Inbox.
+      systemd.user.services.ws-eval = {
+        Unit = {
+          Description = "ws: the scripted evals, for a new build";
+          X-SwitchMethod = "keep-old";
+        };
+        Service = {
+          Type = "oneshot";
+          Nice = 15;
+          IOSchedulingClass = "idle";
+          ExecStart = "${pkgs.ws}/bin/ws eval auto";
+        };
+      };
+      systemd.user.timers.ws-eval = mkIf (!catalyst) {
+        Unit.Description = "ws: hourly look for a build whose evals have not run";
+        Timer = {
+          OnCalendar = "*:17";
+          Persistent = true;
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+      # The live cases: real sessions, one at a time, within the tokens
+      # allowed above.
+      systemd.user.services.ws-eval-live = {
+        Unit = {
+          Description = "ws: the live evals, once a week";
+          X-SwitchMethod = "keep-old";
+        };
+        Service = {
+          Type = "oneshot";
+          ExecStart = "${pkgs.ws}/bin/ws eval auto --live";
+          # A trial is given up to ten minutes; told to stop, the run
+          # stops its sandbox first.
+          TimeoutStartSec = "2h";
+          TimeoutStopSec = "2min";
+          # Only the run itself is ended with the unit: the tmux server
+          # that holds every sandbox must never be this unit's to kill.
+          KillMode = "process";
+        };
+      };
+      systemd.user.timers.ws-eval-live = mkIf (cfg.evals.live.enable && cfg.sandbox.enable && !catalyst) {
+        Unit.Description = "ws: weekly live evals";
+        Timer = {
+          OnCalendar = "Wed 13:00";
           Persistent = true;
         };
         Install.WantedBy = [ "timers.target" ];

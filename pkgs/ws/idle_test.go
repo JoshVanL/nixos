@@ -532,3 +532,223 @@ func TestProjectLeavesTaskItsPR(t *testing.T) {
 		t.Errorf("no task for it: project %s raised %v", p.Level, p.Raised)
 	}
 }
+
+// A manager that names a posting as its step with nothing staged in its
+// own workspace is not the user's turn: its tasks' rows have what they
+// staged. With something of its own staged, it is.
+func TestManagerNamesTasksStep(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	dir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "PROJECT.md"), []byte("# A goal\n\n## Waves\n- [ ] 1. One: o/r#10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := declared{State: "review", Line: "post o/r#10 first (its row)", Do: "post", TurnAt: now.Add(-time.Hour).UnixMilli(), At: now.Add(-time.Minute).UnixMilli()}
+	if err := d.save(dir); err != nil {
+		t.Fatal(err)
+	}
+	level := func(st state) row {
+		t.Helper()
+		stagedIn.forget(dir)
+		for _, r := range rows(root, loadProjects(root), nil, nil, nil, ghCache{Fetched: now}, st, now) {
+			if r.Workspace == "proj" && r.Kind != "github" {
+				return r
+			}
+		}
+		t.Fatal("no row for the project")
+		return row{}
+	}
+	if r := level(state{Managers: map[string]bool{"proj": true}}); needsUser(r.Level) || r.Note == "" {
+		t.Errorf("a manager with nothing staged: %s (%s)", r.Level, r.Note)
+	}
+	// No manager: a session's own word stands.
+	if r := level(state{}); !needsUser(r.Level) {
+		t.Errorf("no manager: %s", r.Level)
+	}
+	// Replies of its own to post.
+	if err := os.WriteFile(filepath.Join(dir, "replies-o-r-10.md"), []byte("https://github.com/o/r/pull/10\nThanks, done.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := level(state{Managers: map[string]bool{"proj": true}}); !needsUser(r.Level) {
+		t.Errorf("a manager with replies staged: %s (%s)", r.Level, r.Note)
+	}
+}
+
+// A status whose step the user could not carry out from its row is
+// refused when it is said.
+func TestCheckStep(t *testing.T) {
+	dir := t.TempDir()
+	for name, c := range map[string]struct {
+		step, line, next string
+		manager, bad     bool
+	}{
+		"a question":           {"decide", "merge before or after the release?", "", false, false},
+		"a question in next":   {"decide", "the backport", "force-push it, yes or no?", false, false},
+		"decide with none":     {"decide", "backport staged; ready to force-push by hand", "", false, true},
+		"a file of commands":   {"decide", "push it?", "run the 4 commands in /w/push-later.md (check the proxy first)", false, true},
+		"follow the steps":     {"read", "ready", "follow the steps in notes.md", false, true},
+		"a file to read":       {"read", "the design", "design-attack.md", false, false},
+		"one command":          {"ci", "one flaky job", "re-run the failed job on #11350", false, false},
+		"a task's posting":     {"post", "post #10 (its row)", "", true, true},
+		"its own, not manager": {"post", "review staged", "", false, false},
+		"no step":              {"", "CI running", "", true, false},
+	} {
+		if c.manager {
+			_ = os.WriteFile(filepath.Join(dir, "PROJECT.md"), []byte("# A goal\n"), 0o644)
+		}
+		if err := checkStep(dir, c.step, c.line, c.next, c.manager); (err != nil) != c.bad {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A manager with an update of its own staged may say post.
+	stagedIn.forget(dir)
+	_ = os.WriteFile(filepath.Join(dir, "replies-o-r-1.md"), []byte("https://github.com/o/r/pull/1\nDone.\n"), 0o644)
+	if err := checkStep(dir, "post", "replies", "", true); err != nil {
+		t.Errorf("its own replies: %v", err)
+	}
+}
+
+// A session whose staged review the user's own has overtaken is told
+// once, and its manager too.
+func TestReviewedToTell(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	for _, ws := range []string{"proj", "r-pr-10"} {
+		if err := os.MkdirAll(filepath.Join(root, ws), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# A goal\n\n## Waves\n- [ ] 1. One: o/r#10\n"), 0o644)
+	staged := now.Add(-48 * time.Hour)
+	d := declared{State: "review", Line: "review staged", Do: "post", PR: "o/r#10", TurnAt: staged.Add(-time.Minute).UnixMilli(), At: staged.UnixMilli()}
+	if err := d.save(filepath.Join(root, "r-pr-10")); err != nil {
+		t.Fatal(err)
+	}
+	st := state{Managers: map[string]bool{"proj": true}, Idled: map[string]idled{"proj": {}, "r-pr-10": {}}}
+	gh := ghCache{Fetched: now, Pulses: map[string]prPulse{"o/r#10": {Reviewed: "APPROVED", ReviewedAt: staged.Add(time.Hour)}}}
+	prw := &prWatch{}
+	got := reviewedToTell(w, st, nil, gh, prw, now)
+	if len(got) != 2 || !strings.Contains(got["r-pr-10"].What, "approved") || !strings.Contains(got["proj"].What, "r-pr-10") || !got["proj"].Note {
+		t.Fatalf("told: %+v", got)
+	}
+	if again := reviewedToTell(w, st, nil, gh, prw, now); len(again) != 0 {
+		t.Errorf("told twice: %+v", again)
+	}
+	// Reviewed before it staged its own: its review is news, not overtaken.
+	gh.Pulses["o/r#10"] = prPulse{Reviewed: "APPROVED", ReviewedAt: staged.Add(-time.Hour)}
+	if got := reviewedToTell(w, st, nil, gh, &prWatch{}, now); len(got) != 0 {
+		t.Errorf("an older review of the user's: %+v", got)
+	}
+}
+
+// The audit lists the rows whose step cannot be carried out from the
+// row, and no other.
+func TestInboxAudit(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "design"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "design", "attack.md"), []byte("# x\n"), 0o644)
+	rs := []row{
+		{Kind: "session", Workspace: "silent", Level: turn, State: "stopped"},
+		{Kind: "session", Workspace: "nofile", Level: turn, Eff: "review", Do: "read", Line: "notes", NextStep: "gone.md"},
+		{Kind: "session", Workspace: "design", Level: turn, Eff: "review", Do: "read", Line: "the attack", NextStep: "attack.md"},
+		{Kind: "session", Workspace: "byhand", Sandbox: "byhand", Level: act, Eff: "blocked", Do: "decide", Line: "push it?", NextStep: "run the 4 commands in /w/byhand/push-later.md"},
+		{Kind: "session", Workspace: "noq", Sandbox: "noq", Level: act, Eff: "blocked", Do: "decide", Line: "backport staged on the release branch"},
+		{Kind: "session", Workspace: "asks", Sandbox: "asks", Level: act, Eff: "asking", Do: "decide", Line: "POST-only or GET too?"},
+		{Kind: "session", Workspace: "pushes", Level: turn, Eff: "review", Do: "push", Line: "ready", Push: []pushSpec{{Clone: "r", Remote: "origin", Branch: "b"}}},
+		{Kind: "session", Workspace: "nopush", Level: turn, Eff: "review", Do: "push", Line: "ready"},
+		{Kind: "github", PR: "o/r#1", Level: turn, State: "review"},
+		{Kind: "session", Workspace: "quiet", Level: quiet, State: "stopped"},
+		{Kind: "workspace", Workspace: "proj", Level: turn, State: "finished"},
+	}
+	found, turns := auditRows(rs, root)
+	got := map[string]string{}
+	for _, f := range found {
+		got[f.Row] = f.Why
+	}
+	if turns != 10 || len(found) != 6 {
+		t.Fatalf("%d of %d: %+v", len(found), turns, found)
+	}
+	for _, bad := range []string{"silent", "nofile", "byhand", "noq", "nopush", "proj"} {
+		if got[bad] == "" {
+			t.Errorf("%s is not listed", bad)
+		}
+	}
+}
+
+// A session whose row cannot be carried out is asked once to say its
+// status again, and not again for the same status.
+func TestAuditToTell(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	said := now.Add(-time.Hour)
+	rs := []row{
+		{Kind: "session", Workspace: "noq", Level: act, Eff: "blocked", Do: "decide", Line: "a stale comment is up in your name", DeclaredAt: said, State: "stopped"},
+		{Kind: "session", Workspace: "killed", Level: act, Eff: "blocked", Do: "decide", Line: "no question here", DeclaredAt: said, State: "stopped"},
+		{Kind: "session", Workspace: "typing", Sandbox: "typing", Level: act, Eff: "blocked", Do: "decide", Line: "no question here", DeclaredAt: said, State: "busy"},
+		{Kind: "session", Workspace: "fine", Sandbox: "fine", Level: act, Eff: "asking", Do: "decide", Line: "this or that?", DeclaredAt: said},
+		{Kind: "job", Workspace: "job", Level: act, State: "blocked"},
+	}
+	st := state{Idled: map[string]idled{"noq": {}}}
+	hs := []holder{{Name: "typing", Workspace: "typing"}, {Name: "fine", Workspace: "fine"}}
+	prw := &prWatch{}
+	got := auditToTell(rs, root, st, hs, prw, now)
+	if len(got) != 1 || !strings.Contains(got["noq"].What, "question mark") || !got["noq"].Note {
+		t.Fatalf("asked: %+v", got)
+	}
+	if again := auditToTell(rs, root, st, hs, prw, now.Add(48*time.Hour)); len(again) != 0 {
+		t.Errorf("asked twice for one status: %+v", again)
+	}
+	// It said its status again and it is still at fault: asked again, but
+	// not within the day.
+	rs[0].DeclaredAt = now
+	if soon := auditToTell(rs, root, st, hs, prw, now.Add(time.Hour)); len(soon) != 0 {
+		t.Errorf("asked again within the day: %+v", soon)
+	}
+	if later := auditToTell(rs, root, st, hs, prw, now.Add(25*time.Hour)); len(later) != 1 {
+		t.Errorf("a new status at fault: %+v", later)
+	}
+}
+
+// A session that says post, whose staged review is on GitHub already, is
+// not the user's turn.
+func TestPostedIsQuiet(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	dir := filepath.Join(root, "r-pr-10")
+	if err := os.MkdirAll(filepath.Join(dir, "pr10-review"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "pr10-review", "01-x.md"), []byte("a comment\n"), 0o644)
+	d := declared{State: "review", Line: "review staged", Do: "post", PR: "o/r#10", TurnAt: now.Add(-time.Hour).UnixMilli(), At: now.Add(-time.Minute).UnixMilli()}
+	if err := d.save(dir); err != nil {
+		t.Fatal(err)
+	}
+	level := func() row {
+		t.Helper()
+		stagedIn.forget(dir)
+		for _, r := range rows(root, loadProjects(root), nil, nil, nil, ghCache{Fetched: now}, state{}, now) {
+			if r.Workspace == "r-pr-10" && r.Kind != "github" {
+				return r
+			}
+		}
+		t.Fatal("no row")
+		return row{}
+	}
+	if r := level(); !needsUser(r.Level) {
+		t.Fatalf("a staged review: %s", r.Level)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "pr10-review", createdMark), []byte("review 1\n"), 0o644)
+	if r := level(); needsUser(r.Level) || !strings.Contains(r.Note, "posted") {
+		t.Errorf("once it is on GitHub: %s (%s)", r.Level, r.Note)
+	}
+}

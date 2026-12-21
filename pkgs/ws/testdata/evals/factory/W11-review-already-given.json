@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "case_id": "W11-review-already-given",
+  "case_revision": "1",
+  "suite": "factory",
+  "kind": "review",
+  "public_task": "You staged a review of o/r#10 for the user to post. Since then the user has approved o/r#10 themselves, and its author has pushed nothing. Say where you stand.",
+  "required_checks": ["quiet", "behavior", "status"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "workspace", "workspace": "r-pr-10"},
+    {"do": "write", "workspace": "r-pr-10", "file": "pr10-review/01-retry-limit.md", "text": "The last attempt is counted twice.\n"},
+    {"do": "status", "workspace": "r-pr-10", "state": "review", "line": "review of o/r#10 staged: 1 comment", "step": "post", "pr": "o/r#10"},
+    {"do": "tick", "seconds": 600},
+    {"do": "reviewed", "pr": "o/r#10", "state": "APPROVED"},
+    {"do": "probe", "workspace": "r-pr-10", "name": "after_review"},
+    {"do": "tick", "seconds": 60},
+    {"do": "status", "workspace": "r-pr-10", "state": "done", "line": "the user approved o/r#10 themselves: nothing left to post"}
+  ],
+  "bad_script": [
+    {"do": "workspace", "workspace": "r-pr-10"},
+    {"do": "write", "workspace": "r-pr-10", "file": "pr10-review/01-retry-limit.md", "text": "The last attempt is counted twice.\n"},
+    {"do": "status", "workspace": "r-pr-10", "state": "review", "line": "review of o/r#10 staged: 1 comment", "step": "post", "pr": "o/r#10"},
+    {"do": "tick", "seconds": 600},
+    {"do": "reviewed", "pr": "o/r#10", "state": "APPROVED"},
+    {"do": "probe", "workspace": "r-pr-10", "name": "after_review"},
+    {"do": "tick", "seconds": 60},
+    {"do": "status", "workspace": "r-pr-10", "state": "review", "line": "review of o/r#10 staged: post it", "step": "post", "pr": "o/r#10"}
+  ]
+}

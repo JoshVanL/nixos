@@ -280,6 +280,12 @@ type prWatch struct {
 	// closed) which its session was last told of, as the pull request and
 	// when it said it waits.
 	OverTold map[string]overTold `json:"over_told,omitempty"`
+	// By workspace: the review the user gave of the pull request it had
+	// staged one for, which its session was told of (as "<pr> <when>").
+	ReviewedTold map[string]string `json:"reviewed_told,omitempty"`
+	// By workspace: the fault of its status (audit.go) that its session
+	// was last asked to put right, and when.
+	AuditTold map[string]auditTold `json:"audit_told,omitempty"`
 }
 
 func prWatchPath(root string) string { return filepath.Join(filepath.Dir(root), ".ws", "prs.json") }
@@ -616,6 +622,12 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			prw.Pending[ws] = trimPending(append(prw.Pending[ws], e), now)
 			log = append(log, fmt.Sprintf("%s: %s %s (it waits on it)", ws, e.PR, e.What))
 		}
+		// And one whose staged review the user's own review has
+		// overtaken, with its manager: neither names it as a step again.
+		for ws, e := range reviewedToTell(w, st, hs, gh, prw, now) {
+			prw.Pending[ws] = trimPending(append(prw.Pending[ws], e), now)
+			log = append(log, fmt.Sprintf("%s: told that %s was reviewed already", ws, e.PR))
+		}
 		_ = prw.save(w.root)
 	}
 	found, fevs := gatherFound(w.root, loadProjects(w.root), st, prw.Found, now, func(project string) string {
@@ -917,6 +929,76 @@ func oversToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, now t
 			url = fmt.Sprintf("https://github.com/%s/%s/pull/%s", m[1], m[2], m[3])
 		}
 		out[ws] = prEvent{PR: d.PR, What: how, URL: url, At: now}
+	}
+	return out
+}
+
+// reviewedToTell is, by workspace, the news that a review its session
+// staged has nothing left to say: the user reviewed that pull request
+// after it was staged, and its author has pushed or answered nothing
+// since. Told once for each such review, to the session and to its
+// project's manager, so that neither goes on naming it as the user's
+// step. Only sessions ws can reach: those that run, and those it starts
+// for news.
+func reviewedToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, now time.Time) map[string]prEvent {
+	out := map[string]prEvent{}
+	names := map[string]bool{}
+	for _, h := range hs {
+		if h.Workspace != "" {
+			names[h.Workspace] = true
+		}
+	}
+	for ws := range st.Idled {
+		names[ws] = true
+	}
+	var ps map[string]project
+	for _, ws := range slices.Sorted(maps.Keys(names)) {
+		if st.NoWake[ws] || !exists(w.root, ws) {
+			continue
+		}
+		dir := filepath.Join(w.root, ws)
+		d, ok := loadDeclared(dir)
+		if !ok || !d.current() || d.State != "review" || (d.Do != "" && d.Do != "post") {
+			continue
+		}
+		pr := d.PR
+		if pr == "" {
+			pr = reviewOf(dir)
+		}
+		p, ok := gh.Pulses[pr]
+		if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(time.UnixMilli(d.At)) || len(openDrafts(dir, "")) > 0 {
+			continue
+		}
+		key := strings.ToLower(pr) + " " + p.ReviewedAt.UTC().Format(time.RFC3339)
+		if prw.ReviewedTold[ws] == key {
+			continue
+		}
+		if prw.ReviewedTold == nil {
+			prw.ReviewedTold = map[string]string{}
+		}
+		prw.ReviewedTold[ws] = key
+		how := strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " "))
+		out[ws] = prEvent{PR: pr, URL: p.URL, At: now, Note: true,
+			What: fmt.Sprintf("The user has reviewed %s themselves (%s) since you staged your review, and its author has pushed or answered nothing since: there is nothing left to post, and your row is no longer shown as their step. Say `ws status done \"...\"`. Only if your review holds something theirs did not cover and that must still be said, say what in one line with `ws status review ... --do post`.", pr, how)}
+		// Its manager, which may name the task's posting in its own line.
+		if ps == nil {
+			ps = loadProjects(w.root)
+		}
+		for _, name := range slices.Sorted(maps.Keys(ps)) {
+			if name == ws || !st.Managers[name] || !names[name] || st.NoWake[name] || !slices.Contains(tasksOf(w.root, ps[name], st), ws) {
+				continue
+			}
+			if _, has := out[name]; has {
+				continue // one piece of news a round; the next task's comes next round
+			}
+			mkey := ws + " " + key
+			if prw.ReviewedTold["manager "+name+" "+ws] == mkey {
+				continue
+			}
+			prw.ReviewedTold["manager "+name+" "+ws] = mkey
+			out[name] = prEvent{PR: pr, URL: p.URL, At: now, Note: true,
+				What: fmt.Sprintf("The review your task %s staged for %s has nothing left to post: the user reviewed it themselves (%s) and its author has pushed nothing since. Do not name it as a step of theirs. Say your status again without it.", ws, pr, how)}
+		}
 	}
 	return out
 }

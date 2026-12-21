@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -498,4 +499,23 @@ func ciKnown(root string, d declared) bool {
 		}
 	}
 	return false
+}
+
+// commandsFile matches a next step that sends the user to a file of
+// commands to run by hand.
+var commandsFile = regexp.MustCompile(`(?i)\b(run|execute|follow|do|type|paste)\b[^.;]{0,60}\b(commands?|steps|instructions|script)\b[^.;]{0,40}\b(in|from|of)\b\s+\S+\.(md|sh|txt)\b`)
+
+// checkStep refuses a status whose step the user could not carry out
+// from its row: each is something they then had to open the session and
+// ask about.
+func checkStep(dir, step, line, next string, manager bool) error {
+	switch {
+	case step == "post" && manager && exists(dir, "PROJECT.md") && !hasStaged(dir):
+		return fmt.Errorf("--do post is for what your own workspace has staged, and it has nothing: a review or replies a task staged are on that task's row already, with its own step. Say where the project stands instead:\n  ws status waiting \"<what it waits on, and who has it>\" --on other")
+	case step == "decide" && !strings.Contains(line+" "+next, "?"):
+		return fmt.Errorf("--do decide needs the question: put it in the line, ending in a question mark, with your recommendation and what each answer leads to in --next. The user answers from their list, without opening your session")
+	case commandsFile.MatchString(next) || commandsFile.MatchString(line):
+		return fmt.Errorf("do not send the user to a file of commands to run by hand. What is to be pushed goes through ws (--do push --push ...). A step only they can take is one command, written out in --next; when there are several, the first, and the rest once it is done")
+	}
+	return nil
 }
