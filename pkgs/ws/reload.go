@@ -24,7 +24,8 @@ import (
 var storePath = regexp.MustCompile(`/nix/store/[0-9a-z]{32}-`)
 
 // instructions is a fingerprint of what a session is told at its start: the
-// global CLAUDE.md, the CLAUDE.md new workspaces get, and every skill.
+// global CLAUDE.md, the CLAUDE.md new workspaces get, every skill, and the
+// tokens its sandbox is given.
 func instructions(cfg config, home string) string {
 	h := sha256.New()
 	add := func(name string, b []byte) { fmt.Fprintf(h, "%s %d\n%s\n", name, len(b), b) }
@@ -44,6 +45,15 @@ func instructions(cfg config, home string) string {
 			// with every build of it, which is no change to what a session
 			// is told, and would have every session restarted for it.
 			add("hooks", storePath.ReplaceAll(settings.Hooks, []byte("/nix/store/")))
+		}
+	}
+	// The tokens a sandbox is given are read at its start as well: one
+	// that was rotated reaches a running session only by a restart. As a
+	// digest: the token itself goes nowhere.
+	names := tokenNames(cfg)
+	for _, n := range names {
+		if tok := readToken(cfg.Tokens[n]); tok != "" {
+			add("token "+n, []byte(tokenDigest(tok)))
 		}
 	}
 	skills := filepath.Join(home, ".claude", "skills")
@@ -224,6 +234,10 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 	if err != nil {
 		return nil, of, blocked, want // without the record of restarts, restart nothing
 	}
+	// With a token's file missing or empty, a sandbox cannot start: one
+	// that is stopped now would not come back. Nothing is restarted until
+	// the file is there (it is likely being replaced), and the list says so.
+	readable, missing := tokensReadable(loadConfig())
 	for _, h := range holders(w.root) {
 		if !stale(h, want, st) && !needsDoor(w.root, h, st, now) {
 			continue
@@ -234,6 +248,10 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 		}
 		if ok, why := canReload(h, in, containersIn(h), now); !ok {
 			blocked[h.Name] = why
+			continue
+		}
+		if !readable {
+			blocked[h.Name] = "the token " + missing + " cannot be read, so it could not start again"
 			continue
 		}
 		ready = append(ready, h)

@@ -204,7 +204,7 @@ func popup(note string) (urgency, title, body string) {
 		return "critical", strings.TrimSuffix(note, " needs input"), "has a question for you"
 	case strings.HasSuffix(note, " finished"):
 		return "normal", strings.TrimSuffix(note, " finished"), "finished: your turn"
-	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped"):
+	case strings.HasPrefix(note, "Claude ") || strings.Contains(note, "have stopped") || strings.HasPrefix(note, "GitHub token rejected"):
 		what, cmd, _ := strings.Cut(note, "; ")
 		if cmd == "" {
 			what, cmd, _ = strings.Cut(note, ": ")
@@ -321,6 +321,11 @@ func watch(w world, home string) {
 	stuckW := newStuckWatch(w.root, w.statePath)
 	var idleAt time.Time
 	var idling atomic.Bool
+	var tokenAt time.Time
+	var tokenChecking atomic.Bool
+	var tokenStates, tokenUnsure atomic.Value
+	tokenSeen := ""
+	tokenTold := map[string]bool{}
 	var switchAt2, switched time.Time
 	var switching atomic.Bool
 	switchNote := make(chan string, 2)
@@ -517,7 +522,7 @@ func watch(w world, home string) {
 				ready, of, blocked, want := outdated(w, home)
 				note := ""
 				if n := len(ready) + len(blocked); n > 0 {
-					note = fmt.Sprintf("↻ %d sessions run on an older CLAUDE.md or skills: each is restarted, conversation carried on, once it is idle with nothing else running (ws reload says why one is not)", n)
+					note = fmt.Sprintf("↻ %d sessions run on an older CLAUDE.md, skills or tokens: each is restarted, conversation carried on, once it is idle with nothing else running (ws reload says why one is not)", n)
 				}
 				reloadNote.Store(note)
 				if len(ready) == 0 {
@@ -577,6 +582,34 @@ func watch(w world, home string) {
 			}(slices.Clone(rs), st)
 		}
 		warn := warnings(w.statePath, hs)
+		// The tokens the sandboxes are given, asked of GitHub once an
+		// hour, beside the loop (tokencheck.go).
+		// Again at once when a token's file changed, and soon when
+		// GitHub could not be asked about one.
+		every := tokenAskEvery
+		if u, _ := tokenUnsure.Load().(bool); u {
+			every = tokenAskRetry
+		}
+		digests := tokenDigests(cfg)
+		if (now.Sub(tokenAt) > every || digests != tokenSeen) && tokenChecking.CompareAndSwap(false, true) {
+			tokenAt, tokenSeen = now, digests
+			prev, _ := tokenStates.Load().([]tokenState)
+			go func() {
+				defer tokenChecking.Store(false)
+				states, unsure := checkTokens(loadConfig(), prev)
+				if states == nil {
+					states = []tokenState{}
+				}
+				tokenStates.Store(states)
+				tokenUnsure.Store(unsure)
+			}()
+		}
+		if states, _ := tokenStates.Load().([]tokenState); len(states) > 0 {
+			warn = append(warn, tokenWarnings(states, now)...)
+			if note := tokenNote(states, tokenTold); note != "" {
+				notes = append(notes, note)
+			}
+		}
 		if note, _ := reloadNote.Load().(string); note != "" {
 			warn = append(warn, note)
 		}
