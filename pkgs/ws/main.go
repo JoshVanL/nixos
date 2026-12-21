@@ -3675,6 +3675,9 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
+			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix+"CI ") && ciKnown(root, d) {
+				r.Eff, r.Note = "waiting", ""
+			}
 			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix) && overQuiet(root, ws, d, gh, st, true, now) {
 				r.Eff, r.Note = "waiting", overNote(d, gh)
 			}
@@ -3924,6 +3927,15 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 		}
 		p := &rs[j]
 		rs[i].Parent = p.Name()
+		// A pull request that a task of the project has in a workspace
+		// of its own is that task's: its row says what the user is to do,
+		// or that it is being worked on. Under the project it would be
+		// the same step a second time, on a manager with nothing to ask.
+		if slices.ContainsFunc(rs, func(t row) bool {
+			return t.Kind != "github" && t.TaskOf == rs[i].Project && reviewWorkspace(t.Workspace, rs[i].PR) && (t.Level != quiet || t.State == "busy")
+		}) {
+			rs[i].Level = quiet
+		}
 		k, pk := levelRank(rs[i].Level), levelRank(p.Level)
 		switch {
 		case !p.SnoozedUntil.IsZero():

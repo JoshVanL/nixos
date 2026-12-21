@@ -155,7 +155,7 @@ ws: a case that passed and now fails is a regression.`,
 			})
 			c.Flags().String("scripts", "good", "which scripted sessions play: good (known to do the task) or bad (known not to)")
 			c.Flags().String("mode", "offline", "offline: scripted sessions, free. live: real Claude sessions, which use your allowance")
-			c.Flags().Int64("max-tokens", 0, "for live: how many tokens the run may use in all, cache reads included (required)")
+			c.Flags().Int64("max-tokens", 0, "for live: how many tokens the run may use in all, a token read from the cache counting as a tenth (required)")
 			c.Flags().Float64("reserve", 5, "for live: percentage points of the account's week to leave unused")
 			c.Flags().String("model", "", "for live: the model, in place of the one ws gives a task")
 			c.Flags().String("case", "", "for live: only this case")
@@ -263,6 +263,12 @@ func (c evalCalibration) points(tokens int64, now time.Time) *float64 {
 
 // total is every token of a use, whatever its kind.
 func (t tokenUse) total() int64 { return t.In + t.Out + t.Write + t.Read }
+
+// counted is what a use counts against a live run's cap: every token,
+// with one read from the cache as a tenth of one. A session reads its
+// whole conversation from the cache at each step, at about a tenth of
+// the price of text sent fresh, so a plain count would be mostly that.
+func (t tokenUse) counted() int64 { return t.In + t.Out + t.Write + t.Read/10 }
 
 // evalBudget is what the user allowed evals of the week.
 type evalBudget struct {
@@ -377,7 +383,7 @@ func liveCommandRun(c *cobra.Command, out io.Writer, root, trialsRoot string, w 
 		fmt.Fprintf(out, "%sA live run%s: real Claude sessions, one at a time, each stopped when it is done.\n", bold, reset)
 		fmt.Fprintf(out, "  Cases:   %s, each run %s\n", strings.Join(ids, ", "), times(o.Trials))
 		fmt.Fprintf(out, "  Model:   %s\n", model)
-		fmt.Fprintf(out, "  Tokens:  at most %s in all, cache reads and sub-agents included; a trial under way can pass it by what one look (%s) takes\n", tokenText(o.MaxTokens), livePoll)
+		fmt.Fprintf(out, "  Tokens:  at most %s in all, sub-agents included, a token read from the cache counting as a tenth; a trial under way can pass it by what one look (%s) takes\n", tokenText(o.MaxTokens), livePoll)
 		fmt.Fprintf(out, "  Week:    the live account is at %s; nothing starts above %.0f%%\n", week, 100-o.Reserve)
 		fmt.Fprintf(out, "Start it? [y]es  [n]o: ")
 		var a string
@@ -388,6 +394,9 @@ func liveCommandRun(c *cobra.Command, out io.Writer, root, trialsRoot string, w 
 		}
 	}
 	arm()
+	if !asJSON {
+		rig.say = func(s string) { fmt.Fprintln(out, s) }
+	}
 	m, results, err := runLive(root, trialsRoot, w, cases, suite, o, rig)
 	if err != nil {
 		return err

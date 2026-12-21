@@ -31,10 +31,14 @@ type prPulse struct {
 	// Its newest commit that is work on it: not a merge of the base
 	// branch into it (github.go, work). And the one of those at which
 	// its checks were last seen to pass, kept from read to read.
-	Work     string `json:"work,omitempty"`
-	Green    string `json:"green,omitempty"`
-	Checks   string `json:"checks,omitempty"` // that commit's check rollup
-	Conflict bool   `json:"conflict,omitempty"`
+	Work   string `json:"work,omitempty"`
+	Green  string `json:"green,omitempty"`
+	Checks string `json:"checks,omitempty"` // that commit's check rollup
+	// When its checks were first seen as they are now, for this newest
+	// commit (Unix milliseconds): a session that says it waits on CI
+	// after that knew of them (status.go, ciKnown).
+	ChecksAt int64 `json:"checks_at,omitempty"`
+	Conflict bool  `json:"conflict,omitempty"`
 	// GitHub had not worked out whether it conflicts (it does that again
 	// after every push to the base branch): Conflict is not to be trusted.
 	MergeUnknown bool      `json:"merge_unknown,omitempty"`
@@ -507,7 +511,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		// is raised once instead.
 		evs := standing(stillOpen(fresh), gh.Fetched)
 		if prw.Pulses != nil {
-			carryGreen(prw.Pulses, fresh)
+			carryGreen(prw.Pulses, fresh, gh.Fetched)
 			evs = diffPulses(prw.Pulses, stillOpen(fresh), gh, gh.Fetched)
 		}
 		// A pull request that was on one that has merged is told so at
@@ -840,11 +844,15 @@ func maps2(a, b map[string]prPulse) map[string]prPulse {
 // carryGreen notes, on what was just read, the work at which each pull
 // request's checks were last seen to pass: now, or as the read before had
 // it. In the read before it stays as it was, for comparing.
-func carryGreen(old, fresh map[string]prPulse) {
+func carryGreen(old, fresh map[string]prPulse, now time.Time) {
 	for pr, n := range fresh {
 		n.Green = old[pr].Green
 		if n.Checks == "SUCCESS" && n.Work != "" {
 			n.Green = n.Work
+		}
+		n.ChecksAt = now.UnixMilli()
+		if o, ok := old[pr]; ok && o.Checks == n.Checks && o.Head == n.Head && o.ChecksAt != 0 {
+			n.ChecksAt = o.ChecksAt
 		}
 		fresh[pr] = n
 	}

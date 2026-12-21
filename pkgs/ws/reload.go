@@ -163,6 +163,14 @@ func reload(w world, h holder, s session, want string) error {
 	if cmd == "" {
 		return fmt.Errorf("%s has no conversation on disk to carry on; left running", h.Name)
 	}
+	// Looked at again, right before it is stopped: what was seen of it
+	// may be from many restarts ago, and it may have started on
+	// something since.
+	if cur, err := findHolder(w.root, h.Name); err != nil {
+		return fmt.Errorf("%s is no longer running; nothing restarted", h.Name)
+	} else if ok, why := canReload(cur, sessionsIn(cur, w.sessionsDir), containersIn(cur), time.Now()); !ok {
+		return fmt.Errorf("%s was left running: %s", h.Name, why)
+	}
 	err := verifyLocked(w.statePath, func() error {
 		st, err := loadState(w.statePath)
 		if err != nil {
@@ -249,6 +257,12 @@ func outdated(w world, home string) (ready []holder, of map[string]session, bloc
 		}
 		if ok, why := canReload(h, in, containersIn(h), now); !ok {
 			blocked[h.Name] = why
+			continue
+		}
+		// Nothing to carry on: a restart would refuse it every time, and
+		// keep the watcher from those listed after it.
+		if !hasConversation(w.projectsDir, h.Dir, in[0].SessionID) {
+			blocked[h.Name] = "its session has no conversation on disk yet"
 			continue
 		}
 		if !readable {

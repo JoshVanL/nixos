@@ -482,3 +482,20 @@ func saidAfterMerge(d declared, gh ghCache) bool {
 	}
 	return false
 }
+
+// ciKnown reports whether a session that waits on CI said so when the
+// checks of its pull request already stood as they do now: it knew of the
+// failure (a flaky job, a check that is not its own) and waits all the
+// same, so the result is no news and no turn of the user's. A new commit
+// or a change of the checks since ends that.
+func ciKnown(root string, d declared) bool {
+	if d.State != "waiting" || d.On != "ci" || d.PR == "" {
+		return false
+	}
+	for pr, p := range loadPRWatch(root).Pulses {
+		if strings.EqualFold(pr, d.PR) {
+			return p.ChecksAt != 0 && p.ChecksAt < d.At
+		}
+	}
+	return false
+}

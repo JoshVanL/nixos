@@ -426,3 +426,109 @@ func TestWaitOverMergedEdges(t *testing.T) {
 		t.Errorf("it answered its news, and is shown: %q (%s)", r.Eff, r.Note)
 	}
 }
+
+// A session that says it waits on CI while its checks already stand as
+// they do now (a job that is not its own is red) keeps waiting: that
+// result is no news. A new result since is.
+func TestWaitOnKnownCI(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	said := now.Add(-time.Hour)
+	d := declared{State: "waiting", Line: "the red check is not ours", On: "ci", PR: "o/r#1", TurnAt: said.Add(-time.Minute).UnixMilli(), At: said.UnixMilli()}
+	if err := os.MkdirAll(filepath.Join(root, "fix"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.save(filepath.Join(root, "fix")); err != nil {
+		t.Fatal(err)
+	}
+	gh := ghCache{Fetched: now, Mine: []myPR{{PR: "o/r#1", State: "OPEN", Checks: "FAILURE"}}}
+	st := state{Idled: map[string]idled{"fix": {At: now.UnixMilli()}}}
+	pulse := func(at time.Time) {
+		t.Helper()
+		if err := (prWatch{Pulses: map[string]prPulse{"O/r#1": {Checks: "FAILURE", Head: "abc", ChecksAt: at.UnixMilli()}}}).save(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Nothing known of when the checks failed: its wait is over, as before.
+	if r, _ := stoppedRow(root, "fix", st, gh, now); r.Eff != "review" || !strings.Contains(r.Note, "CI failed") {
+		t.Fatalf("no record of the checks: %q (%s)", r.Eff, r.Note)
+	}
+	pulse(said.Add(-10 * time.Minute))
+	if r, _ := stoppedRow(root, "fix", st, gh, now); r.Eff != "waiting" {
+		t.Errorf("it knew of the failure and waits: %q (%s)", r.Eff, r.Note)
+	}
+	pulse(said.Add(10 * time.Minute))
+	if r, _ := stoppedRow(root, "fix", st, gh, now); r.Eff != "review" {
+		t.Errorf("the checks failed after it spoke: %q (%s)", r.Eff, r.Note)
+	}
+	// The time is kept while checks and commit stay, and starts anew with either.
+	old := map[string]prPulse{"o/r#1": {Checks: "FAILURE", Head: "abc", ChecksAt: 5}}
+	for name, c := range map[string]struct {
+		p    prPulse
+		kept bool
+	}{"the same": {prPulse{Checks: "FAILURE", Head: "abc"}, true}, "a new commit": {prPulse{Checks: "FAILURE", Head: "def"}, false}, "passed": {prPulse{Checks: "SUCCESS", Head: "abc"}, false}} {
+		fresh := map[string]prPulse{"o/r#1": c.p}
+		carryGreen(old, fresh, now)
+		if got := fresh["o/r#1"].ChecksAt; (got == 5) != c.kept || got == 0 {
+			t.Errorf("%s: checks seen at %d", name, got)
+		}
+	}
+}
+
+// A pull request that a task of the project has in its own workspace does
+// not raise the project's row too: the task's row has the step.
+func TestProjectLeavesTaskItsPR(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	for _, ws := range []string{"proj", "r-pr-10"} {
+		if err := os.MkdirAll(filepath.Join(root, ws), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# A review\n\n## Waves\n- [ ] 1. Reviews: o/r#10, o/r#11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	say := func(ws string, d declared) {
+		t.Helper()
+		d.TurnAt, d.At = now.Add(-time.Hour).UnixMilli(), now.Add(-time.Hour+time.Minute).UnixMilli()
+		if err := d.save(filepath.Join(root, ws)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("proj", declared{State: "waiting", Line: "the reviews are with their tasks", On: "other"})
+	gh := ghCache{Fetched: now, Items: []ghItem{{PR: "o/r#10", State: "review", Since: now.Add(-48 * time.Hour)}}}
+	st := state{Managers: map[string]bool{"proj": true}}
+	find := func(rs []row, name string) row {
+		for _, r := range rs {
+			if r.Name() == name {
+				return r
+			}
+		}
+		t.Fatalf("no row %s in %+v", name, rs)
+		return row{}
+	}
+	// Its task has the review staged: the step is on the task's row only.
+	say("r-pr-10", declared{State: "review", Line: "review staged", Do: "post"})
+	rs := rows(root, loadProjects(root), nil, nil, nil, gh, st, now)
+	if p, task, g := find(rs, "proj"), find(rs, "r-pr-10"), find(rs, "o/r#10"); needsUser(p.Level) || p.Raised || !needsUser(task.Level) || task.TaskOf != "proj" || needsUser(g.Level) {
+		t.Errorf("a task has it: project %s raised %v, task %s of %q, pull request %s", p.Level, p.Raised, task.Level, task.TaskOf, g.Level)
+	}
+	// Its task is finished with it, and it needs a review again: the
+	// project's row says so, since no other row does.
+	say("r-pr-10", declared{State: "done", Line: "review posted"})
+	rs = rows(root, loadProjects(root), nil, nil, nil, gh, st, now)
+	if p := find(rs, "proj"); !needsUser(p.Level) || !p.Raised {
+		t.Errorf("a finished task: project %s raised %v", p.Level, p.Raised)
+	}
+	// A pull request with no task of its own raises the project as before.
+	gh.Items[0].PR = "o/r#11"
+	say("r-pr-10", declared{State: "review", Line: "review staged", Do: "post"})
+	rs = rows(root, loadProjects(root), nil, nil, nil, gh, st, now)
+	if p := find(rs, "proj"); !needsUser(p.Level) || !p.Raised {
+		t.Errorf("no task for it: project %s raised %v", p.Level, p.Raised)
+	}
+}

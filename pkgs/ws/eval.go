@@ -620,7 +620,11 @@ type evalManifest struct {
 	// Of a live run: what the user allowed it, and the week's usage of
 	// the account as ws read it before and after (of all work on the
 	// account, not of this run alone).
-	MaxTokens  *int64   `json:"max_tokens"`
+	MaxTokens *int64 `json:"max_tokens"`
+	// How MaxTokens counts: a token read from the cache as a tenth
+	// (tokenUse.counted). False in runs kept from before, which counted
+	// every token alike.
+	CacheTenth bool     `json:"max_tokens_cache_reads_at_tenth,omitempty"`
 	WeekBefore *float64 `json:"week_percent_before"`
 	WeekAfter  *float64 `json:"week_percent_after"`
 	Stopped    string   `json:"stopped_early,omitempty"` // why no more trials were started
@@ -981,7 +985,11 @@ func (r evalReport) text() string {
 	var b strings.Builder
 	m := r.Manifest
 	fmt.Fprintf(&b, "# ws eval %s\n\n", m.Run)
-	fmt.Fprintf(&b, "- Suite: %s (%d cases, each run %s), %s, the %s scripts\n", m.Suite, len(m.Cases), times(m.Trials), m.Mode, m.Scripts)
+	how := "the " + m.Scripts + " scripts"
+	if m.Mode == "live" {
+		how = "real sessions"
+	}
+	fmt.Fprintf(&b, "- Suite: %s (%s, each run %s), %s, %s\n", m.Suite, plural(len(m.Cases), "case"), times(m.Trials), m.Mode, how)
 	if m.Label != "" {
 		fmt.Fprintf(&b, "- Label: %s\n", plain(m.Label))
 	}
@@ -1005,7 +1013,10 @@ func (r evalReport) text() string {
 		fmt.Fprintf(&b, "- Tokens and human time: not measured (scripted sessions)\n")
 	default:
 		fmt.Fprintf(&b, "- Tokens: %s in all (%s)", tokenText(*r.Tokens), tokenLine(*r.Use))
-		if m.MaxTokens != nil {
+		switch {
+		case m.MaxTokens != nil && m.CacheTenth:
+			fmt.Fprintf(&b, "; counted against what was allowed, cache reads as a tenth: %s of %s", tokenText(r.Use.counted()), tokenText(*m.MaxTokens))
+		case m.MaxTokens != nil:
 			fmt.Fprintf(&b, ", of %s allowed", tokenText(*m.MaxTokens))
 		}
 		fmt.Fprintln(&b)

@@ -667,7 +667,7 @@ func TestBaseMergeIsNoNews(t *testing.T) {
 	}
 
 	what := func(old, now map[string]prPulse) string {
-		carryGreen(old, now)
+		carryGreen(old, now, time.Now())
 		var out []string
 		for _, e := range diffPulses(old, now, ghCache{}, t0) {
 			out = append(out, e.What)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -408,7 +409,7 @@ func stoppedRow(root, ws string, st state, gh ghCache, now time.Time) (row, bool
 		_, reached := st.Idled[ws]
 		if over := waitOver(d, gh); over != "" && overQuiet(root, ws, d, gh, st, reached, now) {
 			r.Note = overNote(d, gh)
-		} else if over != "" {
+		} else if over != "" && !(strings.HasPrefix(over, "CI ") && ciKnown(root, d)) {
 			r.Eff, r.Note = "review", overPrefix+over
 		}
 	}

@@ -23,6 +23,7 @@ type fakeLive struct {
 	status   func(poll int) string    // "" for no session yet
 	does     map[int]func(dir string) // what the session does at a look
 	perPoll  int64                    // tokens used by each look
+	readPoll int64                    // tokens read from the cache by each look
 	week     []float64                // the week's readings, in turn; the last repeats
 	weekErr  error
 	startErr error
@@ -59,7 +60,7 @@ func (f *fakeLive) rig() liveRig {
 			return session{SessionID: "sess", Status: st}, true
 		},
 		tokens: func(string, time.Time) (tokenUse, string) {
-			return tokenUse{Out: f.perPoll * int64(f.poll)}, "opus"
+			return tokenUse{Out: f.perPoll * int64(f.poll), Read: f.readPoll * int64(f.poll)}, "opus"
 		},
 		week: func() (*float64, error) {
 			if f.weekErr != nil || len(f.week) == 0 {
@@ -178,7 +179,7 @@ func TestLiveTrial(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := reportOf(rm, rt)
-	if r.Tokens == nil || *r.Tokens != tr.Usage.total() || r.PerPass == nil || !strings.Contains(r.text(), "of 1.0M allowed") || !strings.Contains(r.text(), "40% before") {
+	if r.Tokens == nil || *r.Tokens != tr.Usage.total() || r.PerPass == nil || !strings.Contains(r.text(), "of 1.0M") || !strings.Contains(r.text(), "40% before") {
 		t.Errorf("the report: %+v\n%s", r, r.text())
 	}
 
@@ -260,12 +261,14 @@ func TestLiveBudget(t *testing.T) {
 	}
 	// A session that goes on using tokens is stopped at the cap, and the
 	// two trials left are not started.
-	f := &fakeLive{week: []float64{10}, perPoll: 30_000}
+	// What is read from the cache counts as a tenth: 20000 written and
+	// 100000 read a look are 30000 against the cap.
+	f := &fakeLive{week: []float64{10}, perPoll: 20_000, readPoll: 100_000}
 	m, trs, err := run(f, liveOpts{MaxTokens: 100_000, Trials: 3})
 	if err != nil || len(trs) != 1 || trs[0].Outcome != "cancelled" || !slices.Contains(trs[0].Reasons, "budget_exhausted") || f.stopped != 1 || len(f.started) != 1 {
 		t.Fatalf("at the cap: %v, %+v, started %d", err, trs, len(f.started))
 	}
-	if got := trs[0].Usage.total(); got < 100_000 || got > 130_000 {
+	if got := trs[0].Usage.counted(); got < 100_000 || got > 130_000 || trs[0].Usage.total() < 400_000 {
 		t.Errorf("stopped at %d tokens, with 100000 allowed and 30000 a look", got)
 	}
 	if m.Stopped == "" || reportOf(m, trs).Finished || !strings.Contains(reportOf(m, trs).text(), "Stopped early") {
@@ -407,3 +410,17 @@ func TestSessionUse(t *testing.T) {
 }
 
 func tokenDigits(n int64) string { return strconv.FormatInt(n, 10) }
+
+// A session Claude refused for a limit says so in its conversation.
+func TestRefusalIn(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	_ = os.WriteFile(p, []byte(`{"type":"user","message":{"content":"a task"}}`+"\n"+
+		`{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit"}]},"apiError":"usage_limit_reached"}`+"\n"), 0o644)
+	if got := refusalIn(p); got != "You've hit your 5-hour limit" {
+		t.Errorf("a refusal: %q", got)
+	}
+	_ = os.WriteFile(p, []byte(`{"type":"user","message":{"content":"the words usage_limit_reached in a task"}}`+"\n"), 0o644)
+	if got := refusalIn(p) + refusalIn("") + refusalIn(p+".none"); got != "" {
+		t.Errorf("no refusal: %q", got)
+	}
+}

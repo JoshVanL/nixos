@@ -41,7 +41,7 @@ func evalTrialOf(root, path string) bool {
 
 // liveOpts is what the user allowed a live run.
 type liveOpts struct {
-	MaxTokens int64   // every token of every trial together, cache reads included
+	MaxTokens int64   // what every trial together may use, counted as tokenUse.counted
 	Reserve   float64 // percentage points of the week left alone
 	Model     string  // "" for the one ws gives a task
 	Only      string  // one case, or "" for all that can be run live
@@ -62,8 +62,13 @@ type liveRig struct {
 	// The live account's use of its week, in percent, as ws last read it.
 	// An error when it is not known, or when one of the account's limits
 	// is reached: a session started then would answer nothing.
-	week  func() (*float64, error)
-	sleep func(time.Duration)
+	week func() (*float64, error)
+	// A line for the user while the run is under way (nil: none).
+	say func(string)
+	// Why Claude refused a session, from its conversation ("" when it
+	// did not, or nil when that cannot be told).
+	refused func(id string) string
+	sleep   func(time.Duration)
 	// The user asked for the run to end (nil: never).
 	interrupted func() bool
 	now         func() time.Time
@@ -111,7 +116,7 @@ func liveCases(cases []evalCase, only string) []evalCase {
 func runLive(root, trialsRoot string, w world, cases []evalCase, suite string, o liveOpts, rig liveRig) (evalManifest, []evalTrial, error) {
 	now := rig.now()
 	m := evalManifest{Schema: evalSchema, Run: newRunID(now), Suite: suite, Mode: "live", Scripts: "none", Trials: o.Trials,
-		Started: now, Cases: map[string]string{}, Binary: binaryDigest(), Go: runtime.Version(), Machine: runtime.GOOS + "/" + runtime.GOARCH, Label: o.Label, MaxTokens: &o.MaxTokens}
+		Started: now, Cases: map[string]string{}, Binary: binaryDigest(), Go: runtime.Version(), Machine: runtime.GOOS + "/" + runtime.GOARCH, Label: o.Label, MaxTokens: &o.MaxTokens, CacheTenth: true}
 	cases = liveCases(cases, o.Only)
 	switch {
 	case len(cases) == 0:
@@ -183,11 +188,18 @@ run:
 			tr := liveTrial(c, m.Run, n, trialsRoot, w, o, o.MaxTokens-spent, rig)
 			tr.Run, tr.Trial, tr.Attempt = m.Run, fmt.Sprintf("%s-%03d", m.Run, n), i
 			if tr.Usage != nil {
-				spent += tr.Usage.total()
-				largest = max(largest, tr.Usage.total())
+				spent += tr.Usage.counted()
+				largest = max(largest, tr.Usage.counted())
 			}
 			if err := appendTrial(dir, tr); err != nil {
 				return m, out, err
+			}
+			if rig.say != nil {
+				used := "tokens not measured"
+				if tr.Usage != nil {
+					used = tokenText(tr.Usage.counted()) + " tokens counted (" + tokenText(tr.Usage.total()) + " with all cache reads)"
+				}
+				rig.say(fmt.Sprintf("trial %d: %s after %s, %s", n, tr.Outcome, tr.Ended.Sub(tr.Started).Round(time.Second), used))
 			}
 			out = append(out, tr)
 			// Nothing is tried again, and nothing more is started beside
@@ -241,9 +253,15 @@ func liveTrial(c evalCase, run string, n int, trialsRoot string, w world, o live
 	if err != nil {
 		return infra("fixture_error", err)
 	}
+	if rig.say != nil {
+		rig.say(fmt.Sprintf("trial %d: %s: starting its sandbox", n, c.ID))
+	}
 	sandbox, err := rig.start(troot, dir, liveCommand(dir, o.Model, livePrompt(c)))
 	if err != nil {
 		return infra("provider_unavailable", err)
+	}
+	if rig.say != nil {
+		rig.say(fmt.Sprintf("trial %d: %s, in sandbox %s, for at most %s (to watch: tmux -L ws attach -r -t %s)", n, c.ID, sandbox, time.Duration(c.Live.WallSeconds)*time.Second, sandbox))
 	}
 	stopped := false
 	stop := func() {
@@ -260,6 +278,7 @@ func liveTrial(c evalCase, run string, n int, trialsRoot string, w world, o live
 	var use tokenUse
 	model, id := "", ""
 	rest, asking := 0, 0
+	lastSaid := began
 	var idleSince time.Time
 	end := ""
 	for end == "" {
@@ -270,12 +289,21 @@ func liveTrial(c evalCase, run string, n int, trialsRoot string, w world, o live
 			id = s.SessionID
 			use, model = rig.tokens(id, began)
 		}
+		// A line every half minute, so that a run is seen to be alive.
+		if rig.say != nil && now.Sub(lastSaid) >= 30*time.Second {
+			lastSaid = now
+			what := "no session yet"
+			if has {
+				what = map[string]string{"busy": "working", "idle": "at its prompt", "waiting": "showing a question", "shell": "running a command"}[s.Status]
+			}
+			rig.say(fmt.Sprintf("  %s: %s, %s tokens counted so far", now.Sub(began).Round(time.Second), what, tokenText(use.counted())))
+		}
 		d, said := loadDeclared(dir)
 		said = said && d.current() && d.At >= began.UnixMilli()
 		switch {
 		case rig.interrupted != nil && rig.interrupted():
 			end = "interrupted"
-		case use.total() >= left:
+		case use.counted() >= left:
 			end = "tokens"
 		case now.Sub(began) >= limit:
 			end = "time"
@@ -335,7 +363,12 @@ func liveTrial(c evalCase, run string, n int, trialsRoot string, w world, o live
 	// A session that used nothing did not work on the task: it was
 	// refused (a limit, a login), which is no failure of the model's.
 	if tr.Usage == nil || tr.Usage.Out == 0 {
-		tr.Outcome, tr.Reasons, tr.Error = evalInfra, []string{"provider_unavailable"}, "its session wrote nothing: it was likely refused (ws peek shows such a session while it runs)"
+		tr.Outcome, tr.Reasons, tr.Error = evalInfra, []string{"provider_unavailable"}, "its session wrote nothing: it was likely refused"
+		if rig.refused != nil {
+			if why := rig.refused(id); why != "" {
+				tr.Reasons, tr.Error = []string{"usage_limit"}, "Claude refused its session: "+one(why, 200)
+			}
+		}
 		kept()
 		return tr
 	}
@@ -399,8 +432,9 @@ func realRig(cfg config, w world, accs accounts) liveRig {
 			}
 			return nil, fmt.Errorf("there is no live account")
 		},
-		sleep: time.Sleep,
-		now:   time.Now,
+		refused: func(id string) string { return refusalIn(transcriptPath(w.projectsDir, id)) },
+		sleep:   time.Sleep,
+		now:     time.Now,
 	}
 }
 
@@ -478,4 +512,38 @@ func sessionUse(path, id string, since, now time.Time) (tokenUse, string) {
 		sum = sum.add(u)
 	}
 	return sum, model
+}
+
+// refusalIn is what Claude said when it refused a conversation for a
+// limit of the account, "" when it did not. Only the end of the file is
+// read: a refusal is the last thing in it.
+func refusalIn(path string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if len(b) > 256<<10 {
+		b = b[len(b)-(256<<10):]
+	}
+	lines := strings.Split(string(b), "\n")
+	for _, l := range slices.Backward(lines) {
+		if !strings.Contains(l, `"apiError":"usage_limit_reached"`) {
+			continue
+		}
+		var rec struct {
+			Message struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(l), &rec) == nil && len(rec.Message.Content) > 0 && rec.Message.Content[0].Text != "" {
+			return rec.Message.Content[0].Text
+		}
+		return "a usage limit was reached"
+	}
+	return ""
 }

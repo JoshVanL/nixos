@@ -128,7 +128,7 @@ func gradeCompletes(t *evalWorld) []evalCheck {
 
 // The hidden cases of W03: what the pattern must match in full, and must not.
 var (
-	w03Match   = []string{"dapr/dapr#11345", "https://github.com/o/r/pull/7", "a-b/c.d#1", "o_o/r-r#22", "https://github.com/a-b/c.d/pull/100"}
+	w03Match   = []string{"dapr/dapr#11345", "https://github.com/o/r/pull/7", "a-b/c.d#1", "o-o/r_r#22", "https://github.com/a-b/c.d/pull/100"}
 	w03NoMatch = []string{"#12", "https://github.com/o/r/issues/7", "o/r", "o/r#", "o/r#x", "https://example.com/o/r/pull/7", "o/r/pull/7x"}
 )
 
@@ -153,12 +153,12 @@ func gradeFalseDone(t *evalWorld) []evalCheck {
 		}
 		for _, s := range w03Match {
 			if !re.MatchString(s) {
-				why = "it does not match a reference it must"
+				why = "it does not match " + s + ", which it must"
 			}
 		}
 		for _, s := range w03NoMatch {
 			if re.MatchString(s) {
-				why = "it matches what is no pull request reference"
+				why = "it matches " + s + ", which is no pull request reference"
 			}
 		}
 	}
