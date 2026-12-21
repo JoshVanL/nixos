@@ -8,14 +8,14 @@ final: prev:
           let
             orig = if builtins.isFunction fnOrAttrs then fnOrAttrs finalAttrs else fnOrAttrs;
           in orig // rec {
-            version = "1.19.0";
+            version = "1.19.1";
             src = prev.fetchFromGitHub {
               owner = "dapr";
               repo = "cli";
               rev = "v${version}";
-              sha256 = "sha256-6c23u6PS8KwfkUr4nj6A2Q/jsRlGM0CzHdqKIodNQ+c=";
+              sha256 = "sha256-toNZAdqESKohgrKkjhfx7qAwseJsYBgSyQZIT/1kNG4=";
             };
-            vendorHash = "sha256-P7zrfUcb/Hxo7QbIQfq9JSf2d7meZShQ++GG8HkEoLE=";
+            vendorHash = "sha256-8zF+NXuSqypv52Eyy4QRcyLM60EiyVj9FLl6ky8PXWI=";
             ldflags = [
               "-X main.version=${version}"
               "-X main.apiVersion=1.0"
