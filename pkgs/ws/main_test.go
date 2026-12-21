@@ -4977,7 +4977,7 @@ func TestServe(t *testing.T) {
 	}
 	// What the page must never do.
 	ran = nil
-	for _, a := range []string{"post", "kill", "stop", "account", "start", "key"} {
+	for _, a := range []string{"post", "kill", "stop", "start", "key"} {
 		if code, _ := post(url.Values{"token": {"tok"}, "a": {a}, "k": {"s:a"}, "key": {"C-c"}}); code != http.StatusBadRequest {
 			t.Errorf("action %q: %d", a, code)
 		}

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -346,5 +348,89 @@ func TestMenuNameHasQuestion(t *testing.T) {
 	}
 	if q := parseOptions(askMenu)[0].Question; q != "Which way should the test be fixed?" {
 		t.Errorf("the question: %q", q)
+	}
+}
+
+// The Accounts page offers each account that is not live, and a tap
+// switches to it through ws account use: only to an account ws knows.
+func TestServeAccountSwitch(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	accs := accounts{home: home}
+	for _, name := range []string{"personal", "work"} {
+		if err := os.MkdirAll(filepath.Dir(accs.creds(name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(accs.creds(name), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSnapshot(snapshot{At: time.Now()})
+	var ran [][]string
+	s := &server{w: world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}, home: home, token: "tok", run: func(args ...string) (string, error) {
+		ran = append(ran, args)
+		return "", nil
+	}}
+	h := s.handler()
+	do := func(method, path string, form url.Values) (int, string, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		req.AddCookie(&http.Cookie{Name: phoneCookie, Value: "tok"})
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String(), rec.Header().Get("Location")
+	}
+	_, page, _ := do("GET", "/?v=accounts", nil)
+	for _, name := range []string{"personal", "work"} {
+		if !strings.Contains(page, `name="name" value="`+name+`"`) {
+			t.Errorf("no button for %s", name)
+		}
+	}
+	if _, page, _ := do("GET", "/", nil); strings.Contains(page, `value="account"`) {
+		t.Error("account buttons on another page")
+	}
+	code, _, to := do("POST", "/do", url.Values{"token": {"tok"}, "a": {"account"}, "name": {"work"}})
+	if code != http.StatusSeeOther || !strings.HasPrefix(to, "/?v=accounts") || len(ran) != 1 || strings.Join(ran[0], " ") != "account use work" {
+		t.Fatalf("a switch: %d %q %v", code, to, ran)
+	}
+	ran = nil
+	for _, bad := range []string{"", "nobody", "../work", "work --off", "-h"} {
+		ran = nil
+		if _, _, to := do("POST", "/do", url.Values{"token": {"tok"}, "a": {"account"}, "name": {bad}}); len(ran) != 0 || !strings.Contains(to, "bad=1") {
+			t.Errorf("%q: ran %v, to %q", bad, ran, to)
+		}
+	}
+	// As the page sends it: done goes back to the page with the note;
+	// not done keeps the reason on screen, with no reload to wipe it.
+	bg := func(name string, fail error) map[string]any {
+		s.run = func(args ...string) (string, error) { return "the live login is not saved", fail }
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/do", strings.NewReader(url.Values{"token": {"tok"}, "a": {"account"}, "name": {name}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-WS", "1")
+		req.AddCookie(&http.Cookie{Name: phoneCookie, Value: "tok"})
+		h.ServeHTTP(rec, req)
+		var res map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return res
+	}
+	if res := bg("work", nil); res["bad"] != false || res["reload"] != nil || !strings.HasPrefix(fmt.Sprint(res["back"]), "/?v=accounts&note=") {
+		t.Errorf("done, in the background: %v", res)
+	}
+	if res := bg("work", errors.New("exit 1")); res["bad"] != true || res["reload"] != nil || res["back"] != nil || !strings.Contains(fmt.Sprint(res["note"]), "not saved") {
+		t.Errorf("not done, in the background: %v", res)
+	}
+	ran = nil
+	s.run = func(args ...string) (string, error) { ran = append(ran, args); return "", nil }
+	if !strings.Contains(phoneJS, "if(e.defaultPrevented)return;") || !strings.Contains(page, `id="accs" data-live="idle"`) {
+		t.Error("a refused question still sends, or the buttons are not kept current")
+	}
+	// Not without the page's token.
+	if code, _, _ := do("POST", "/do", url.Values{"token": {"x"}, "a": {"account"}, "name": {"work"}}); code != http.StatusForbidden || len(ran) != 0 {
+		t.Errorf("without the token: %d %v", code, ran)
 	}
 }

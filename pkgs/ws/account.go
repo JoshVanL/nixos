@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -447,6 +448,15 @@ func (a accounts) save(name string) error {
 func (a accounts) use(name string) error {
 	accountMu.Lock()
 	defer accountMu.Unlock()
+	// One switch at a time on this machine, whoever asks (a shell, the
+	// watcher, the phone's page): two at once would each save the live
+	// login as the account they thought was live.
+	if lock, err := os.OpenFile(filepath.Join(a.dir(), ".switch.lock"), os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		defer func() { _ = lock.Close() }()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+			return fmt.Errorf("another switch of the account is under way: %w", err)
+		}
+	}
 	if _, err := os.Stat(a.creds(name)); err != nil {
 		return fmt.Errorf("no account %q (see `ws account`)", name)
 	}

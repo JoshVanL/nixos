@@ -168,6 +168,8 @@ function wsToast(text,bad){
 // parts are brought up to date straight away.
 document.addEventListener('submit',function(e){
   var f=e.target;if(f.getAttribute('action')!=='/do')return;
+  // Asked first and refused (a form with its own question): nothing is sent.
+  if(e.defaultPrevented)return;
   e.preventDefault();
   var bs=[].slice.call(f.querySelectorAll('button')),was=bs.map(function(b){return b.textContent;});
   bs.forEach(function(b){b.disabled=true;b.textContent='Sending…';});
@@ -325,6 +327,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html{{
 {{else if .Mono}}<div class="mono">{{.HTML}}</div>
 {{else}}<div class="info">{{.HTML}}</div>{{end}}{{end}}
 </div>{{end}}
+{{if .Accounts}}<main id="accs" data-live="idle"><div class="hint">Every session shares the live login. Switch it to:</div><div class="chips">{{range .Accounts}}<form method="post" action="/do" onsubmit="return confirm(this.dataset.q)" data-q="Make {{.}} the live login for every session?"><input type="hidden" name="token" value="{{$.Token}}"><input type="hidden" name="a" value="account"><input type="hidden" name="name" value="{{.}}"><button class="go">Use {{.}}</button></form>{{end}}</div></main>{{end}}
 {{if .Zoo}}<pre id="zoo" class="mono" aria-hidden="true" style="white-space:pre;overflow:hidden;color:var(--dim);margin:0 .6em">{{.ZooStill}}</pre>
 <script>(function(){var f={{.Zoo}},i=0,z=document.getElementById('zoo');if(!z||!f.length||matchMedia('(prefers-reduced-motion: reduce)').matches)return;setInterval(function(){i=(i+1)%f.length;z.textContent=f[i];},70);})();</script>{{end}}
 {{if .More}}<main>{{range .More}}<a class="card" href="{{.Href}}"><div class="top"><span class="name">{{.Name}}</span></div></a>{{end}}</main>{{end}}

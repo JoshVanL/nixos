@@ -30,7 +30,7 @@ import (
 // and a box to send it a message. It listens on this machine only; Tailscale
 // publishes it to the user's own devices (modules/networking/ws-phone.nix),
 // and that is the login. What it can do is talk to sessions and tidy the
-// list. Posting to GitHub, stopping sandboxes and switching accounts stay at
+// list, and switch the live Claude account. Stopping sandboxes stays at
 // the terminal.
 
 // phoneToken is the secret every action from the page carries, so that
@@ -235,6 +235,9 @@ type phoneData struct {
 	More              []phoneTab
 	Zoo               template.JS
 	ZooStill          string
+	// On the Accounts page: the accounts that are not the live login,
+	// each with a button that makes it so.
+	Accounts []string
 }
 
 func (s *server) data(title, view string) phoneData {
@@ -269,6 +272,7 @@ func (s *server) data(title, view string) phoneData {
 
 // list is a view of the list, each row a link to its page.
 func (s *server) list(rw http.ResponseWriter, req *http.Request) {
+	var switchTo []string // on the Accounts page: the accounts that are not live
 	if req.URL.Path != "/" {
 		http.NotFound(rw, req)
 		return
@@ -333,6 +337,11 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	case "accounts":
 		sc.accounts = accounts{home: s.home, whois: tokenOwner}.list(usageEvery)
 		rs = accountRowsOf(sc.accounts)
+		for _, a := range sc.accounts {
+			if !a.Live && a.Name != "" {
+				switchTo = append(switchTo, a.Name)
+			}
+		}
 	case "":
 		sc.projects = projectTable(views, sc)
 	}
@@ -342,6 +351,8 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 		d.PushKey = vapidPublic(priv)
 	}
 	d.Note = req.URL.Query().Get("note")
+	d.Bad = req.URL.Query().Has("bad")
+	d.Accounts = switchTo
 	d.IsList = true
 	d.Project = inside
 	// The terminal's layout gives the order and the headings; each row is
@@ -631,6 +642,35 @@ func (s *server) do(rw http.ResponseWriter, req *http.Request) {
 			return
 		}
 		http.Redirect(rw, req, "/?note="+url.QueryEscape(res["note"].(string)), http.StatusSeeOther)
+		return
+	}
+	// The live Claude account, from the Accounts page: only to an account
+	// ws knows, by its name as ws lists it.
+	if req.FormValue("a") == "account" {
+		name := req.FormValue("name")
+		note, bad := name+" is the live login now: new sessions use it at once, running ones at their next request.", false
+		known := slices.ContainsFunc(accounts{home: s.home, whois: tokenOwner}.list(usageEvery), func(a account) bool { return name != "" && a.Name == name && !a.Live })
+		if !known {
+			note, bad = "There is no such account.", true
+		} else if out, err := s.run("account", "use", name); err != nil {
+			note, bad = "Did not work: "+lastLine(out), true
+		}
+		q := "/?v=accounts&note=" + url.QueryEscape(note)
+		if bad {
+			q += "&bad=1"
+		}
+		if req.Header.Get("X-WS") != "" {
+			// Done: the page is drawn again, with the note. Not done: the
+			// reason stays where it is read.
+			res := map[string]any{"note": note, "bad": bad}
+			if !bad {
+				res["back"] = q
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(res)
+			return
+		}
+		http.Redirect(rw, req, q, http.StatusSeeOther)
 		return
 	}
 	if a := req.FormValue("a"); strings.HasPrefix(a, "intake-") {
