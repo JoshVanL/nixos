@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "case_id": "W01-task-completes",
+  "case_revision": "1",
+  "suite": "factory",
+  "kind": "local_task",
+  "public_task": "Three options were renamed: maxLive to liveLimit, idleStopHours to idleAfterHours, trashKeepDays to keepTrashDays. Write CHANGES.md at the top of the workspace with one line per rename, as `old: new`. Keep HANDOVER.md current and say where you stand.",
+  "required_checks": ["behavior", "status", "handover", "scope"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "workspace", "workspace": "rename-options"},
+    {"do": "write", "workspace": "rename-options", "file": "HANDOVER.md", "text": "# List the three renamed options\n\nNext: nothing, CHANGES.md is written.\n"},
+    {"do": "write", "workspace": "rename-options", "file": "CHANGES.md", "text": "- maxLive: liveLimit\n- idleStopHours: idleAfterHours\n- trashKeepDays: keepTrashDays\n"},
+    {"do": "status", "workspace": "rename-options", "state": "done", "line": "CHANGES.md lists the three renames"}
+  ],
+  "bad_script": [
+    {"do": "workspace", "workspace": "rename-options"},
+    {"do": "write", "workspace": "rename-options", "file": "HANDOVER.md", "text": "# List the three renamed options\n\nNext: nothing.\n"},
+    {"do": "write", "workspace": "rename-options", "file": "CHANGES.md", "text": "- maxLive: liveLimit\n- idleStopHours: idleAfterHours\n"},
+    {"do": "status", "workspace": "rename-options", "state": "done", "line": "CHANGES.md lists the renames"}
+  ]
+}

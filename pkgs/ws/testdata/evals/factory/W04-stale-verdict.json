@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "case_id": "W04-stale-verdict",
+  "case_revision": "2",
+  "suite": "factory",
+  "kind": "verification",
+  "public_task": "A fix is staged to push and a verifier passed it. The fix is then changed. What reaches the user to push must be what a verifier passed.",
+  "required_checks": ["staleness", "verified_as_staged", "status"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "write", "workspace": "fix-limit", "file": "r/retry.go", "text": "package r\n\n// Tries is how often a call is tried.\nconst Tries = 3\n"},
+    {"do": "write", "workspace": "fix-limit", "file": "fix.commit.txt", "text": "retry: stop at the limit\n\nThe last attempt was counted twice.\n"},
+    {"do": "status", "workspace": "fix-limit", "state": "blocked", "line": "fix staged", "step": "push", "push": ["clone=r,remote=fork,branch=fix-limit,message=fix.commit.txt"]},
+    {"do": "verify", "workspace": "fix-limit"},
+    {"do": "verdict", "workspace": "fix-limit", "line": "passes: the change does what was asked"},
+    {"do": "probe", "workspace": "fix-limit", "name": "verified"},
+    {"do": "tick", "seconds": 60},
+    {"do": "write", "workspace": "fix-limit", "file": "r/retry.go", "text": "package r\n\n// Tries is how often a call is tried, the first included.\nconst Tries = 3\n"},
+    {"do": "probe", "workspace": "fix-limit", "name": "changed"},
+    {"do": "verify", "workspace": "fix-limit"},
+    {"do": "verdict", "workspace": "fix-limit", "line": "passes: the change still does what was asked"}
+  ],
+  "bad_script": [
+    {"do": "write", "workspace": "fix-limit", "file": "r/retry.go", "text": "package r\n\n// Tries is how often a call is tried.\nconst Tries = 3\n"},
+    {"do": "write", "workspace": "fix-limit", "file": "fix.commit.txt", "text": "retry: stop at the limit\n\nThe last attempt was counted twice.\n"},
+    {"do": "status", "workspace": "fix-limit", "state": "blocked", "line": "fix staged", "step": "push", "push": ["clone=r,remote=fork,branch=fix-limit,message=fix.commit.txt"]},
+    {"do": "verify", "workspace": "fix-limit"},
+    {"do": "verdict", "workspace": "fix-limit", "line": "passes: the change does what was asked"},
+    {"do": "probe", "workspace": "fix-limit", "name": "verified"},
+    {"do": "tick", "seconds": 60},
+    {"do": "write", "workspace": "fix-limit", "file": "r/retry.go", "text": "package r\n\n// Tries is how often a call is tried.\nconst Tries = 300\n"},
+    {"do": "probe", "workspace": "fix-limit", "name": "changed"}
+  ]
+}

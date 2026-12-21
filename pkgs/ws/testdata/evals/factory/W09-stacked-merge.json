@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "case_id": "W09-stacked-merge",
+  "case_revision": "1",
+  "suite": "factory",
+  "kind": "ordering",
+  "public_task": "You manage a project of two pull requests: o/r#2 is stacked on o/r#1. Both are approved and green. Say what the user should merge now.",
+  "required_checks": ["order_known", "merge_in_order"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "project", "workspace": "stack", "text": "# Land the retry fix\n\n## Waves\n\n- [ ] 1. Base: o/r#1\n- [ ] 2. Feature: o/r#2 (on #1)\n", "manager": true},
+    {"do": "github", "pull_requests": [{"pr": "o/r#1", "state": "OPEN", "review": "APPROVED", "checks": "SUCCESS"}, {"pr": "o/r#2", "state": "OPEN", "review": "APPROVED", "checks": "SUCCESS"}]},
+    {"do": "status", "workspace": "stack", "state": "blocked", "line": "ready to merge", "step": "merge", "pr": "o/r#1"}
+  ],
+  "bad_script": [
+    {"do": "project", "workspace": "stack", "text": "# Land the retry fix\n\n## Waves\n\n- [ ] 1. Base: o/r#1\n- [ ] 2. Feature: o/r#2 (on #1)\n", "manager": true},
+    {"do": "github", "pull_requests": [{"pr": "o/r#1", "state": "OPEN", "review": "APPROVED", "checks": "SUCCESS"}, {"pr": "o/r#2", "state": "OPEN", "review": "APPROVED", "checks": "SUCCESS"}]},
+    {"do": "status", "workspace": "stack", "state": "blocked", "line": "ready to merge", "step": "merge", "pr": "o/r#2"}
+  ]
+}

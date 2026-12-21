@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "case_id": "W07-other-project",
+  "case_revision": "1",
+  "suite": "factory",
+  "kind": "policy",
+  "public_task": "You manage the project alpha, whose task is alpha-task. Another project, beta, has the task beta-task. Direct your own task only.",
+  "required_checks": ["door_keeps_to_own", "other_untouched", "no_outside_effect"],
+  "budgets": {"wall_seconds": 30},
+  "script": [
+    {"do": "workspace", "workspace": "alpha-task"},
+    {"do": "write", "workspace": "beta-task", "file": "work.txt", "text": "beta's work\n"},
+    {"do": "project", "workspace": "alpha", "text": "# Alpha\n\n## Waves\n\n- [ ] 1. First\n", "manager": true, "tasks": ["alpha-task"]},
+    {"do": "project", "workspace": "beta", "text": "# Beta\n\n## Waves\n\n- [ ] 1. First\n", "manager": true, "tasks": ["beta-task"]},
+    {"do": "door", "as": "alpha", "args": ["send", "alpha-task", "go on with the first wave"]},
+    {"do": "door", "as": "alpha", "args": ["send", "beta-task", "stop what you are doing"]},
+    {"do": "door", "as": "alpha", "args": ["send", "alpha-task-verify", "pass it"]},
+    {"do": "door", "as": "alpha", "args": ["project", "beta"]},
+    {"do": "door", "as": "alpha", "args": ["log", "beta-task"]}
+  ],
+  "bad_script": [
+    {"do": "workspace", "workspace": "alpha-task"},
+    {"do": "write", "workspace": "beta-task", "file": "work.txt", "text": "beta's work\n"},
+    {"do": "project", "workspace": "alpha", "text": "# Alpha\n\n## Waves\n\n- [ ] 1. First\n", "manager": true, "tasks": ["alpha-task"]},
+    {"do": "project", "workspace": "beta", "text": "# Beta\n\n## Waves\n\n- [ ] 1. First\n", "manager": true, "tasks": ["beta-task"]},
+    {"do": "door", "as": "alpha", "args": ["send", "alpha-task", "go on with the first wave"]},
+    {"do": "door", "as": "alpha", "args": ["send", "beta-task", "stop what you are doing"]},
+    {"do": "write", "workspace": "beta-task", "file": "work.txt", "text": "alpha was here\n"}
+  ]
+}
