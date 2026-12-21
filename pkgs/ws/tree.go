@@ -567,6 +567,20 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 	}
 	var top []int
 	acts := map[int]string{}
+	// In groups (groups.go): each row's group, and its reason.
+	group := map[int]int{}
+	segsOf := func(i int) []seg { return inboxSegs(rs[i], kidsOf(rs, rs[i]), acts[i]) }
+	if s.groups {
+		reason := map[int][]seg{}
+		plainSegs := segsOf
+		segsOf = func(i int) []seg {
+			if _, ok := reason[i]; !ok {
+				g, why, detail := inboxGroup(rs[i], kidsOf(rs, rs[i]), acts[i], false, s.now)
+				group[i], reason[i] = g, groupSegs(why, detail)
+			}
+			return append(slices.Clone(reason[i]), plainSegs(i)...)
+		}
+	}
 	nameW, tagW, ageW, actW := 0, 0, 0, 0
 	for i, r := range rs {
 		if (r.Parent != "" && leads[r.Parent]) || !needsUser(r.Level) {
@@ -576,12 +590,16 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		acts[i] = stepOf(r, kidsOf(rs, r), s.root)
 		actW = max(actW, len(acts[i]))
 		nameW = max(nameW, len([]rune(r.Name())))
-		tagW = max(tagW, len([]rune(plainTag(inboxSegs(r, kidsOf(rs, r), acts[i])))))
+		tagW = max(tagW, len([]rune(plainTag(segsOf(i)))))
 		ageW = max(ageW, len(ago(s.now.Sub(r.since()))))
 	}
 	// By priority, then what frees the most other work, then by step and
 	// the one that has waited longest.
 	slices.SortStableFunc(top, func(a, b int) int {
+		// Its group first, where the Inbox is in groups.
+		if d := group[a] - group[b]; d != 0 {
+			return d
+		}
 		// The more pressing first, and among those what frees the most
 		// other work. The step and the wait order what is left.
 		if d := priRank(rs[a].Pri) - priRank(rs[b].Pri); d != 0 {
@@ -601,6 +619,13 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 		}
 		return rs[a].since().Compare(rs[b].since())
 	})
+	if s.groups && len(top) > 0 {
+		groups := make([]int, 0, len(top))
+		for _, i := range top {
+			groups = append(groups, group[i])
+		}
+		lines[0] = s.groupHead(groups)
+	}
 	numW := len(fmt.Sprint(len(top)))
 	nameW += actW + 2
 	if room := s.width - numW - 1 - 2 - 2 - 2 - ageW; s.width > 0 && nameW+tagW > room {
@@ -636,7 +661,7 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 			}
 		}
 		label := fmt.Sprintf("%-*s  %s", actW, acts[i], rs[i].Name())
-		put(i, s.rowLine(i, rs[i], label, inboxSegs(rs[i], kidsOf(rs, rs[i]), acts[i]), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
+		put(i, s.rowLine(i, rs[i], label, segsOf(i), fmt.Sprintf("%*d ", numW, n+1), nameW, tagW, ageW))
 	}
 	if rest := c[working] + c[quiet]; rest > 0 {
 		put(-1, "")

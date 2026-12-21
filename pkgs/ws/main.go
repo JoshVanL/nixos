@@ -129,9 +129,9 @@ once.`,
 				})
 			}
 			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
-				return writeJSON(os.Stdout, rs, now)
+				return writeJSON(os.Stdout, rs, now, root)
 			}
-			s := screen{now: now, root: root}
+			s := screen{now: now, root: root, groups: loadConfig().Inbox.Groups}
 			s.wide, _ = c.Flags().GetBool("wide")
 			s.all, _ = c.Flags().GetBool("all")
 			cols, _ := termSize()

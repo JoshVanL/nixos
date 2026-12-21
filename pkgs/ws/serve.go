@@ -265,6 +265,7 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 	rs, views, warn := s.rows(now)
 	// As wide as a phone held upright shows in the list's type.
 	sc := screen{now: now, colour: true, width: 52, view: view, views: views, all: req.URL.Query().Has("all"), progress: progressOf(s.w.statePath, now), root: s.w.root, phone: true}
+	sc.groups = loadConfig().Inbox.Groups
 	// One project from the inside (?p=): its manager, tasks and pull
 	// requests, as the terminal's Projects tab shows on Enter.
 	var inside *phoneProject
@@ -353,6 +354,11 @@ func (s *server) list(rw http.ResponseWriter, req *http.Request) {
 					segs = append([]seg{{project, magenta}}, segs...)
 				}
 				reason = gist(r, kids)
+				// In groups: why it is there, before what it says.
+				if sc.groups {
+					_, gw, detail := inboxGroup(r, kids, step, false, now)
+					reason = groupWhy(groupWhy(gw, detail), reason)
+				}
 			case view == "projects":
 				// Into the project: its manager's own page is in there.
 				segs = projectTag(r, views)

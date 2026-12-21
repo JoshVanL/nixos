@@ -62,7 +62,7 @@ func TestTryKeys(t *testing.T) {
 		switch {
 		case strings.Contains(l, "stuck.detect") && (!strings.Contains(l, " on ") || !strings.Contains(l, "a trial")):
 			t.Errorf("the list: %q", l)
-		case strings.Contains(l, "inbox.groups") && (!strings.Contains(l, " off ") || !strings.Contains(l, "NixOS") || !strings.Contains(l, "not built yet")):
+		case strings.Contains(l, "inbox.answerMenus") && (!strings.Contains(l, " off ") || !strings.Contains(l, "NixOS") || !strings.Contains(l, "not built yet")):
 			t.Errorf("the list: %q", l)
 		}
 	}

@@ -49,6 +49,7 @@ type ui struct {
 	calm      bool
 	frame     int
 	animating bool
+	groups    bool   // the Inbox in groups (the key inbox.groups)
 	seed      uint64 // which animals come, picked anew each time ws is opened
 	filtering bool   // typing the filter
 	help      bool   // the keys are shown
@@ -531,6 +532,7 @@ func (m *ui) render() {
 	// Nothing in the Inbox: an animal crosses it, moved by its own timer.
 	m.calm = m.loaded && m.view == "inbox" && m.filter == "" && !slices.ContainsFunc(m.shown, listed)
 	s.animate, s.frame, s.seed = m.calm, m.frame, m.seed
+	s.groups = m.groups
 	s.project = m.inProject
 	s.progress = progressOf(m.w.statePath, m.now)
 	if m.view == "tree" {
@@ -636,6 +638,8 @@ func (m ui) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 	case rowsMsg:
+		// The redesign's keys, read once for each refresh (try.go).
+		m.groups = loadConfig().Inbox.Groups
 		if l, err := loadIntake(m.w.statePath); err == nil {
 			m.intake = len(l.Items)
 		}

@@ -157,6 +157,10 @@ type screen struct {
 	// The phone's pages: its Inbox lists apart what cannot be done from it.
 	phone bool
 
+	// The Inbox in groups, each row with its reason (groups.go): the key
+	// inbox.groups, read once for each refresh.
+	groups bool
+
 	selected bool // the interactive list: the row at sel is highlighted
 	// An empty Inbox of the interactive list has an animal cross it
 	// (animals.go): frame is how far it has come.
@@ -447,9 +451,26 @@ type jsonRow struct {
 	// Stuck on its screen, with something waiting behind it (stuck.go):
 	// only on such rows, and only with the key stuck.detect on.
 	Stuck *stuck `json:"stuck,omitempty"`
+	// In the grouped Inbox (groups.go), with the key inbox.groups on:
+	// which group, 0 stuck, 1 waiting on you, 2 more; and for group 1 why.
+	Group    *int   `json:"group,omitempty"`
+	GroupWhy string `json:"group_why,omitempty"`
 }
 
-func writeJSON(out io.Writer, rs []row, now time.Time) error {
+func writeJSON(out io.Writer, rs []row, now time.Time, root ...string) error {
+	// The group is of the Inbox's own rows, by the step the Inbox works
+	// out for each, which looks into the workspace (root) as its list does.
+	grouped := loadConfig().Inbox.Groups
+	where := ""
+	if len(root) > 0 {
+		where = root[0]
+	}
+	leads := map[string]bool{}
+	for _, r := range rs {
+		if r.Lead {
+			leads[r.Name()] = true
+		}
+	}
 	js := make([]jsonRow, 0, len(rs))
 	for _, r := range rs {
 		j := jsonRow{
@@ -467,6 +488,10 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 		}
 		if needsUser(r.Level) && r.Kind != "reminder" {
 			j.Do = stepOf(r, kidsOf(rs, r), "")
+		}
+		if listed := needsUser(r.Level) && !(r.Parent != "" && leads[r.Parent]); grouped && listed {
+			g, why, detail := inboxGroup(r, kidsOf(rs, r), stepOf(r, kidsOf(rs, r), where), false, now)
+			j.Group, j.GroupWhy = &g, groupWhy(why, detail)
 		}
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)
