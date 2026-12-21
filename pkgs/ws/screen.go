@@ -444,6 +444,9 @@ type jsonRow struct {
 	On           string `json:"waiting_on,omitempty"`     // ci, author, reviewer or other
 	SaidAt       string `json:"declared_at,omitempty"`
 	Note         string `json:"status_note,omitempty"` // when what ws sees differs from what it declared
+	// Stuck on its screen, with something waiting behind it (stuck.go):
+	// only on such rows, and only with the key stuck.detect on.
+	Stuck *stuck `json:"stuck,omitempty"`
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time) error {
@@ -458,6 +461,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time) error {
 			Status: r.Eff, Declared: r.Declared, Line: r.Line, NextStep: r.NextStep, On: r.On, Note: r.Note,
 			Project: r.Project, Parent: r.Parent, TaskOf: r.TaskOf, Goal: r.Goal, Wave: r.Wave, WavesDone: r.WavesDone, WavesTotal: r.WavesTotal, Stage: r.Stage,
 			Risk: r.Risk, Brief: r.Brief,
+			Stuck:    r.Stuck,
 			Priority: r.Pri, PrioritySet: r.PriSet, PriorityWhy: r.PriWhy, PriorityHint: r.PriHint, Unblocks: r.Unblocks,
 			Context: r.Context,
 		}

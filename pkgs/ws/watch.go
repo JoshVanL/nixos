@@ -318,6 +318,7 @@ func watch(w world, home string) {
 	var tokening atomic.Bool
 	var gcAt time.Time
 	var gcBusy atomic.Bool
+	stuckW := newStuckWatch(w.root, w.statePath)
 	var idleAt time.Time
 	var idling atomic.Bool
 	var switchAt2, switched time.Time
@@ -547,6 +548,9 @@ func watch(w world, home string) {
 		rs := rows(w.root, ps, sessions, jobs, hs, gh, st, now)
 		// For every command that shows the list (see snapshot.go).
 		w.fill(rs)
+		// Which rows are stuck on their screen (stuck.go): here only, as
+		// it reads screens, and only with its key on.
+		stuckW.mark(rs, loadConfig().Stuck.Detect, now)
 		noteRunning(w.statePath, hs, rs)
 		// The transcripts, for how full each session is and what was
 		// used (stall.go). Reading them is slow at first: beside the loop.

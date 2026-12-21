@@ -21,6 +21,14 @@ type phoneConfig struct {
 	// Minutes without keyboard or mouse input before notifications other
 	// than the urgent ones go to the phone too; 0 for always.
 	IdleMinutes int `json:"idleMinutes"`
+	// The redesign's keys for the phone's pages (try.go), all as today
+	// when unset.
+	Theme            string `json:"theme"`    // dark (today), beige or black
+	TextSize         string `json:"textSize"` // regular (today) or large
+	BottomBar        bool   `json:"bottomBar"`
+	AllPushesNeedKey bool   `json:"allPushesNeedKey"`
+	Animals          bool   `json:"animals"`
+	Wide             bool   `json:"wide"`
 }
 
 // desktopIdle is how long the desktop has had no keyboard or mouse input,

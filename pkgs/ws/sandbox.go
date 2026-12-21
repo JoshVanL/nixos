@@ -47,6 +47,20 @@ type config struct {
 	Verify struct {
 		AtOnce int `json:"atOnce"` // verifiers at work at a time; 0 for the usual few, below 0 for no limit (verify.go)
 	} `json:"verify"`
+	// The redesign's keys (try.go): each new behaviour is behind one, off
+	// by default, so that with all of them off ws is what it was.
+	Stuck struct {
+		Detect bool `json:"detect"` // say which rows are stuck on their screen, and log it (stuck.go)
+		Move   bool `json:"move"`   // list stuck rows first and notify; needs Detect
+	} `json:"stuck"`
+	Inbox struct {
+		Groups      bool `json:"groups"`      // the Inbox in groups, with reasons
+		AnswerMenus bool `json:"answerMenus"` // answer a menu from the list
+	} `json:"inbox"`
+	NewWork struct {
+		Enable bool `json:"enable"` // new work proposed by the control session
+		Run    bool `json:"run"`    // and run on the user's yes; needs Enable
+	} `json:"newWork"`
 	Progress struct {
 		SummaryAt string `json:"summaryAt"` // when the day's summary is sent, as 18:00; "" for never
 	} `json:"progress"`
@@ -61,6 +75,8 @@ func loadConfig() config {
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
+	// What the user is trying out, over the new keys only (try.go).
+	applyTrials(&c, loadTrials(trialsPath()))
 	return c
 }
 

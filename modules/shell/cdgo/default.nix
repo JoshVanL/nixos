@@ -10,6 +10,11 @@ let
     inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
+    # The redesign's keys (pkgs/ws try.go), all off: with none set ws is
+    # what it was. `ws try` flips one at once; one that is kept is set here.
+    stuck = { inherit (cfg.stuck) detect move; };
+    inbox = { inherit (cfg.inbox) groups answerMenus; };
+    newWork = { inherit (cfg.newWork) enable run; };
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
@@ -28,7 +33,7 @@ let
     # The list on the user's phone (pkgs/ws serve.go and notify.go). The
     # ports are those modules/networking/ws-phone.nix publishes.
     phone = {
-      inherit (cfg.phone) enable idleMinutes;
+      inherit (cfg.phone) enable idleMinutes theme textSize bottomBar allPushesNeedKey animals wide;
       url =optionalString (cfg.phone.host != "") "https://${cfg.phone.host}";
     } // (if cfg.phone.acme.credentialsFile != "" then {
       # With a name and certificate of its own, ws serves HTTPS itself.
@@ -264,6 +269,20 @@ in {
       };
     };
 
+    stuck.detect = mkEnableOption ''
+      saying which rows of the `ws` list are stuck on their screen (a menu
+      nobody asked for, an error) with work waiting behind them. Nothing
+      moves: the row and its preview say so, and each is logged
+    '';
+    stuck.move = mkEnableOption ''
+      listing stuck rows first, with a notification for each. Needs
+      `stuck.detect`
+    '';
+    inbox.groups = mkEnableOption "the Inbox of `ws` in groups, with the reason each row is there";
+    inbox.answerMenus = mkEnableOption "answering a session's menu from the `ws` list and the phone";
+    newWork.enable = mkEnableOption "new work proposed by the control session from the `ws` list and the phone; nothing runs";
+    newWork.run = mkEnableOption "running what the control session proposed, on your yes. Needs `newWork.enable`";
+
     progress.summaryAt = mkOption {
       type = types.str;
       default = "18:00";
@@ -312,6 +331,20 @@ in {
           '';
         };
       };
+      theme = mkOption {
+        type = types.enum [ "dark" "beige" "black" ];
+        default = "dark";
+        description = "The look of the phone's pages. `dark` is what they have always been.";
+      };
+      textSize = mkOption {
+        type = types.enum [ "regular" "large" ];
+        default = "regular";
+        description = "The size of the text on the phone's pages.";
+      };
+      bottomBar = mkEnableOption "the phone's tabs in a bar at the bottom of the page";
+      allPushesNeedKey = mkEnableOption "marking every push on the phone as needing the desk";
+      animals = mkEnableOption "the animals on the phone's empty Inbox";
+      wide = mkEnableOption "the phone's pages side by side in a wide window";
       idleMinutes = mkOption {
         type = types.int;
         default = 2;

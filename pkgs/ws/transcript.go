@@ -129,7 +129,7 @@ func moveText(msgs []message, state string) string {
 		if last != nil && last.Question != "" && !last.Answered {
 			return "Answer: " + oneLine(last.Question)
 		}
-		return "Waiting on a prompt or menu on its screen"
+		return menuText
 	}
 	if last == nil {
 		return ""

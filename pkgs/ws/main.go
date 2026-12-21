@@ -1178,6 +1178,41 @@ handed something in the last ten minutes. Nor control or the dev window.
 	}
 	idleCmd.Flags().Bool("now", false, "stop every session that can be stopped now")
 
+	tryCmd := &cobra.Command{
+		Use:   "try [<key> <value>|<key> reset|reset]",
+		Short: "Switch one of the redesign's new behaviours on or off at once, to try it",
+		Long: `The redesign of ws lands in stages, each behind a key that is off by
+default. The keys are in the configuration NixOS generates, so changing one
+there takes a rebuild. ws try sets a trial that every ws process takes up
+within a few seconds, with no rebuild: switch a stage on, look, switch it off.
+
+  ws try                     every key: its value, and whether from NixOS or a trial
+  ws try stuck.detect on     set a trial
+  ws try stuck.detect reset  drop it: the key is as NixOS has it again
+  ws try reset               drop every trial
+
+A trial does something only once the build with that stage is on the machine.
+Two keys need another: stuck.move needs stuck.detect, and newWork.run needs
+newWork.enable. A key you want to keep goes into your NixOS configuration
+(me.shell.cdgo.<key>). Trials touch these keys only, never the rest of the
+configuration, and only you can set them: no session can.`,
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			var out []string
+			if len(args) == 0 {
+				out = append(out, "reset")
+				for _, k := range tryKeys {
+					out = append(out, k.name)
+				}
+			} else if k, ok := tryKeyNamed(args[0]); ok && len(args) == 1 {
+				out = append(slices.Clone(k.values), "reset")
+			}
+			return out, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(_ *cobra.Command, args []string) error {
+			return tryCommand(os.Stdout, trialsPath(), configWithoutTrials(), args)
+		},
+	}
+
 	gcCmd := &cobra.Command{
 		Use:   "gc [<workspace>...]",
 		Short: "List the finished workspaces that are safe to remove, and remove them on your yes",
@@ -2681,6 +2716,7 @@ rows that each waited an hour are ten hours.`,
 		snoozeCmd,
 		waitCmd,
 		gcCmd,
+		tryCmd,
 		idleCmd,
 		priorityCmd,
 		&cobra.Command{
@@ -3442,12 +3478,20 @@ type row struct {
 	// its author has not pushed or answered since: how ("approved",
 	// "changes requested", "commented") and when. A review a session has
 	// staged for it meanwhile has nothing left to say.
-	Reviewed    string
-	ReviewedAt  time.Time
-	LastText    string    // a session: what Claude last said, for the preview
-	Stage       string    // a pull request reviewed in its own workspace: how far that is
-	Drafted     bool      // its review workspace holds a conversation, running or not
-	Staged      bool      // its review workspace holds a staged review or replies for `ws post`
+	Reviewed   string
+	ReviewedAt time.Time
+	LastText   string // a session: what Claude last said, for the preview
+	Stage      string // a pull request reviewed in its own workspace: how far that is
+	Drafted    bool   // its review workspace holds a conversation, running or not
+	Staged     bool   // its review workspace holds a staged review or replies for `ws post`
+	// For a session: the line and the push it declared, whatever the row
+	// shows; and when it is stuck on its screen, the evidence (stuck.go).
+	SaidLine string
+	// For a waiting session: "question" when its transcript holds one it
+	// asked on purpose, "menu" when it waits with none asked.
+	Asks        string
+	SaidPush    []pushSpec
+	Stuck       *stuck
 	Overtaken   bool      // it says post, and all it drafted answers threads resolved on GitHub since
 	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
 	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
@@ -3602,6 +3646,11 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			}
 			if ok && d.current() {
 				r.Declared, r.DeclaredAt = d.State, time.UnixMilli(d.At)
+				// What it said, kept apart from what the row shows: on a
+				// row shown as something else (a menu on its screen) the
+				// line and the step are dropped below, and stuck.go needs
+				// them to say what the screen contradicts.
+				r.SaidLine, r.SaidPush = d.Line, d.Push
 				// Its line goes with the state it gave it for. Shown as
 				// something else (a question on screen, a turn running),
 				// the line would say the wrong thing.
@@ -4002,6 +4051,16 @@ func (w world) fillMove(r *row) {
 	switch r.Kind {
 	case "session":
 		r.Move, r.LastText = w.sessionMove(r.SessionID, r.State)
+		// What its transcript says it waits on, kept as such: the text
+		// shown is given a prefix and other words later (stuck.go).
+		switch {
+		case strings.HasPrefix(r.Move, "Answer: "):
+			r.Asks = "question"
+		case r.Move == menuText:
+			r.Asks = "menu"
+		default:
+			r.Asks = ""
+		}
 		// Its own words for what the user is to do come first.
 		switch {
 		case r.NextStep != "":

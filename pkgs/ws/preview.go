@@ -188,6 +188,9 @@ func preview(r row, all []row, views []projectView, mine []myPR, root string, no
 		if r.Note != "" {
 			field("ws sees", r.Note)
 		}
+		for _, l := range stuckLines(r.Stuck) {
+			field(l[0], l[1])
+		}
 		switch {
 		case r.PriSet && r.PriHint != "":
 			field("Priority", r.Pri+", set by you; "+r.PriHint)
