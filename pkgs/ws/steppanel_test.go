@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,30 @@ func TestStepPanel(t *testing.T) {
 		return got, out.String(), paged, told
 	}
 
+	// One showing a question of Claude's own is answered on its screen,
+	// and an answer that cannot be sent opens the session with it kept.
+	asks := row{Kind: "session", Workspace: "design", Sandbox: "design", Eff: "asking", Do: "decide", Line: "rename the field?"}
+	menu := asks
+	menu.State = "waiting"
+	if got, _, _, told := run(menu, "decide", "yes\ny\n"); got != panelNone || len(told) != 0 {
+		t.Errorf("a question on its screen: %v, told %v", got, told)
+	}
+	var kept strings.Builder
+	if got := showStep(&kept, bufio.NewReader(strings.NewReader("rename it\ny\n\n")), root, asks, "decide", nil, func(string) error { return errors.New("no running sandbox") }); got != panelOpen || !strings.Contains(kept.String(), "rename it") || !strings.Contains(kept.String(), "no running sandbox") {
+		t.Errorf("an answer that cannot be sent: %v\n%s", got, kept.String())
+	}
+
 	// To read: the file its next step names, by any of the ways it is written.
+	_ = os.MkdirAll(filepath.Join(dir, "pkg", "design"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "pkg", "design", "retry.go"), []byte("package design\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "Makefile"), []byte("all:\n"), 0o644)
+	// A file of any kind, and one in a folder named like the workspace.
+	for next, want := range map[string]string{"pkg/design/retry.go": "pkg/design/retry.go", "the Makefile.": "Makefile"} {
+		r := row{Kind: "session", Workspace: "design", Eff: "review", Do: "read", Line: "the retry loop", NextStep: next}
+		if got, out, paged, _ := run(r, "read", "\n"); got != panelDone || len(paged) != 1 || paged[0] != filepath.Join(dir, want) {
+			t.Errorf("read %q: %v, paged %v\n%s", next, got, paged, out)
+		}
+	}
 	for _, next := range []string{"design-attack.md", "/home/josh/sandbox/workspace/design/design-attack.md", "read ~/sandbox/workspace/design/design-attack.md, then say so", "read " + filepath.Join(dir, "design-attack.md") + " first"} {
 		r := row{Kind: "session", Workspace: "design", Eff: "review", Do: "read", Line: "the design attack", NextStep: next}
 		got, out, paged, told := run(r, "read", "\n")

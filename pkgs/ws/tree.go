@@ -445,7 +445,7 @@ func stagedForGitHub(dir string) bool {
 		}
 		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
 		for _, d := range reviews {
-			if fi, err := os.Stat(d); err == nil && fi.IsDir() && !exists(d, createdMark) {
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() && !reviewSettled(d) {
 				return true
 			}
 		}

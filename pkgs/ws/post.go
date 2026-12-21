@@ -586,19 +586,23 @@ func post(w world, name string, sc *script) error {
 		if r, ok := reviewedAt(reviews, me.Login, head.Head.SHA); ok {
 			fmt.Printf("\n%sYou have already reviewed %s at its newest commit: %s, %s ago.%s\nA review is staged in %s all the same (%s). Its author has pushed nothing since yours.\n",
 				yellow, pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " ")), ago(time.Since(r.SubmittedAt)), reset, filepath.Base(staged.Dir), reviewSize(staged))
+			// Staged before the user's own review: theirs has overtaken
+			// it. It is put aside where it lies, so that no row offers it
+			// again, and nothing is asked.
+			if at := stagedAt(staged.Dir); sc == nil && !at.IsZero() && r.SubmittedAt.After(at) {
+				if err := os.WriteFile(filepath.Join(staged.Dir, overtakenMark), []byte(fmt.Sprintf("you reviewed %s (%s) on %s, after this was staged\n", pr, strings.ToLower(r.State), r.SubmittedAt.Local().Format("02/01/2006 15:04"))), 0o644); err != nil {
+					return err
+				}
+				stagedIn.forget(filepath.Dir(staged.Dir))
+				fmt.Printf("It was staged before your review, so it is put aside: no row offers it again. It is kept in %s.\nFor a second review all the same, remove %s there and run: ws post %s\n", staged.Dir, overtakenMark, pr)
+				return nil
+			}
 			// From the phone it is one question, the next: asked there as
 			// a second review.
 			a := "y"
 			if sc != nil {
 				second = true
 			} else {
-				// From a row's step (Enter, ws do) it is not asked: the
-				// row said to post, and there is nothing to post. A second
-				// review is made by naming the pull request: ws post.
-				if os.Getenv(fromRowEnv) != "" {
-					fmt.Printf("Skipped: nothing to post. For a second review all the same: ws post %s\n", pr)
-					return nil
-				}
 				a = ask("Create a second review anyway? [y]es  [N]o  [w]ait for GitHub  [o]pen session: ")
 			}
 			if a == "o" || a == "open" {
@@ -871,6 +875,25 @@ func overtaken(dir string) bool {
 // second one, of a commit the user has reviewed already, is named so.
 var stagedLabel = map[bool]string{false: "Create it as a draft only you see", true: "Create a second review anyway, as a draft only you see"}
 
-// fromRowEnv marks a ws post that carries out a row's step (ws do), not
-// one the user asked for by the pull request's name.
-const fromRowEnv = "WS_FROM_ROW"
+// overtakenMark is the file left in a staged review that the user's own
+// review of the pull request overtook: it is offered no more, as one that
+// was created on GitHub is not.
+const overtakenMark = ".overtaken-by-your-review"
+
+// reviewSettled reports whether a staged review's folder is one ws no
+// longer offers: created on GitHub, or overtaken.
+func reviewSettled(dir string) bool {
+	return exists(dir, createdMark) || exists(dir, overtakenMark)
+}
+
+// stagedAt is when a staged review was last written: its newest file.
+func stagedAt(dir string) time.Time {
+	var newest time.Time
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && !strings.HasPrefix(e.Name(), ".") && fi.ModTime().After(newest) {
+			newest = fi.ModTime()
+		}
+	}
+	return newest
+}

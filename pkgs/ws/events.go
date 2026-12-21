@@ -966,21 +966,25 @@ func reviewedToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, no
 			pr = reviewOf(dir)
 		}
 		p, ok := gh.Pulses[pr]
-		if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(time.UnixMilli(d.At)) || len(openDrafts(dir, "")) > 0 {
+		// An update for the tracker is still its to post, whatever became
+		// of its review.
+		if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(time.UnixMilli(d.At)) || len(openDrafts(dir, "")) > 0 || offersLinear(dir) {
 			continue
 		}
 		key := strings.ToLower(pr) + " " + p.ReviewedAt.UTC().Format(time.RFC3339)
-		if prw.ReviewedTold[ws] == key {
-			continue
-		}
 		if prw.ReviewedTold == nil {
 			prw.ReviewedTold = map[string]string{}
 		}
-		prw.ReviewedTold[ws] = key
 		how := strings.ToLower(strings.ReplaceAll(p.Reviewed, "_", " "))
-		out[ws] = prEvent{PR: pr, URL: p.URL, At: now, Note: true,
-			What: fmt.Sprintf("The user has reviewed %s themselves (%s) since you staged your review, and its author has pushed or answered nothing since: there is nothing left to post, and your row is no longer shown as their step. Say `ws status done \"...\"`. Only if your review holds something theirs did not cover and that must still be said, say what in one line with `ws status review ... --do post`.", pr, how)}
-		// Its manager, which may name the task's posting in its own line.
+		// One piece of news for a session a round: what does not fit now
+		// is not marked as told, and comes the next round.
+		if _, has := out[ws]; !has && prw.ReviewedTold[ws] != key {
+			prw.ReviewedTold[ws] = key
+			out[ws] = prEvent{PR: pr, URL: p.URL, At: now, Note: true,
+				What: fmt.Sprintf("The user has reviewed %s themselves (%s) since you staged your review, and its author has pushed or answered nothing since: there is nothing left to post, and your row is no longer shown as their step. Say `ws status done \"...\"`. Only if your review holds something theirs did not cover and that must still be said, say what in one line with `ws status review ... --do post`.", pr, how)}
+		}
+		// Its manager, which may name the task's posting in its own line:
+		// told of each such task, whenever it can be reached.
 		if ps == nil {
 			ps = loadProjects(w.root)
 		}
@@ -988,11 +992,8 @@ func reviewedToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, no
 			if name == ws || !st.Managers[name] || !names[name] || st.NoWake[name] || !slices.Contains(tasksOf(w.root, ps[name], st), ws) {
 				continue
 			}
-			if _, has := out[name]; has {
-				continue // one piece of news a round; the next task's comes next round
-			}
 			mkey := ws + " " + key
-			if prw.ReviewedTold["manager "+name+" "+ws] == mkey {
+			if _, has := out[name]; has || prw.ReviewedTold["manager "+name+" "+ws] == mkey {
 				continue
 			}
 			prw.ReviewedTold["manager "+name+" "+ws] = mkey

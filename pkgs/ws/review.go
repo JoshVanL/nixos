@@ -50,7 +50,7 @@ func findStagedReview(workspace, num string) (stagedReview, bool) {
 	for _, dir := range dirs {
 		// A folder of the workspace itself: a link would have what it
 		// points to read, and marked, in its place.
-		if _, err := os.Lstat(filepath.Join(dir, createdMark)); err == nil || !realDir(dir) {
+		if reviewSettled(dir) || !realDir(dir) {
 			continue
 		}
 		rv := stagedReview{Dir: dir}

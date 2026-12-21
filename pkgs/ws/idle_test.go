@@ -584,31 +584,35 @@ func TestManagerNamesTasksStep(t *testing.T) {
 func TestCheckStep(t *testing.T) {
 	dir := t.TempDir()
 	for name, c := range map[string]struct {
-		step, line, next string
-		manager, bad     bool
+		state, step, line, next string
+		manager, bad            bool
 	}{
-		"a question":           {"decide", "merge before or after the release?", "", false, false},
-		"a question in next":   {"decide", "the backport", "force-push it, yes or no?", false, false},
-		"decide with none":     {"decide", "backport staged; ready to force-push by hand", "", false, true},
-		"a file of commands":   {"decide", "push it?", "run the 4 commands in /w/push-later.md (check the proxy first)", false, true},
-		"follow the steps":     {"read", "ready", "follow the steps in notes.md", false, true},
-		"a file to read":       {"read", "the design", "design-attack.md", false, false},
-		"one command":          {"ci", "one flaky job", "re-run the failed job on #11350", false, false},
-		"a task's posting":     {"post", "post #10 (its row)", "", true, true},
-		"its own, not manager": {"post", "review staged", "", false, false},
-		"no step":              {"", "CI running", "", true, false},
+		"a question":           {"blocked", "decide", "merge before or after the release?", "", false, false},
+		"a question in next":   {"blocked", "decide", "the backport", "force-push it, yes or no?", false, false},
+		"decide with none":     {"blocked", "decide", "backport staged; ready to force-push by hand", "", false, true},
+		"a file of commands":   {"blocked", "decide", "push it?", "run the 4 commands in /w/push-later.md (check the proxy first)", false, true},
+		"follow the steps":     {"review", "read", "ready", "follow the steps in notes.md", false, true},
+		"a file to read":       {"review", "read", "the design", "design-attack.md", false, false},
+		"one command":          {"blocked", "ci", "one flaky job", "re-run the failed job on #11350", false, false},
+		"a task's posting":     {"review", "post", "post #10 (its row)", "", true, true},
+		"its own, not manager": {"review", "post", "review staged", "", false, false},
+		"a host command":       {"blocked", "decide", "not this project's manager yet", "ws project manage proj", false, false},
+		"a script, done":       {"done", "", "type-checked the script in build.sh", "", false, false},
+		"steps, waiting":       {"waiting", "", "CI to run the new steps in release.sh", "run the steps in release.sh", false, false},
+		"a doc to read":        {"review", "read", "follow-up instructions in HANDOVER.md", "HANDOVER.md", false, false},
+		"no step":              {"waiting", "", "CI running", "", true, false},
 	} {
 		if c.manager {
 			_ = os.WriteFile(filepath.Join(dir, "PROJECT.md"), []byte("# A goal\n"), 0o644)
 		}
-		if err := checkStep(dir, c.step, c.line, c.next, c.manager); (err != nil) != c.bad {
+		if err := checkStep(dir, c.state, c.step, c.line, c.next, c.manager); (err != nil) != c.bad {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	// A manager with an update of its own staged may say post.
 	stagedIn.forget(dir)
 	_ = os.WriteFile(filepath.Join(dir, "replies-o-r-1.md"), []byte("https://github.com/o/r/pull/1\nDone.\n"), 0o644)
-	if err := checkStep(dir, "post", "replies", "", true); err != nil {
+	if err := checkStep(dir, "review", "post", "replies", "", true); err != nil {
 		t.Errorf("its own replies: %v", err)
 	}
 }
@@ -747,8 +751,116 @@ func TestPostedIsQuiet(t *testing.T) {
 	if r := level(); !needsUser(r.Level) {
 		t.Fatalf("a staged review: %s", r.Level)
 	}
-	_ = os.WriteFile(filepath.Join(dir, "pr10-review", createdMark), []byte("review 1\n"), 0o644)
+	mark := filepath.Join(dir, "pr10-review", createdMark)
+	_ = os.WriteFile(mark, []byte("review 1\n"), 0o644)
+	// While the draft can still be submitted, the row may come back.
+	if r := level(); strings.Contains(r.Note, "posted") {
+		t.Errorf("a draft just made: %s (%s)", r.Level, r.Note)
+	}
+	old := now.Add(-draftOpen - time.Hour)
+	_ = os.Chtimes(mark, old, old)
+	// A mark older than the status is of an earlier round.
+	if r := level(); strings.Contains(r.Note, "posted") {
+		t.Errorf("a mark older than the status: %s (%s)", r.Level, r.Note)
+	}
+	d.At = old.Add(-time.Hour).UnixMilli()
+	d.TurnAt = d.At
+	if err := d.save(dir); err != nil {
+		t.Fatal(err)
+	}
 	if r := level(); needsUser(r.Level) || !strings.Contains(r.Note, "posted") {
 		t.Errorf("once it is on GitHub: %s (%s)", r.Level, r.Note)
+	}
+}
+
+// A session open in a window is not asked, and a fault put right and then
+// made again is asked about again.
+func TestAuditToTellAgain(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	silent := row{Kind: "session", Workspace: "quiet", Level: turn, State: "stopped", Since: now.Add(-time.Hour)}
+	st := state{Idled: map[string]idled{"quiet": {}, "open": {}}}
+	prw := &prWatch{}
+	open := row{Kind: "session", Workspace: "open", Sandbox: "open", Attached: true, Level: act, Eff: "blocked", Do: "decide", Line: "no question here", DeclaredAt: now}
+	if got := auditToTell([]row{silent, open}, root, st, nil, prw, now); len(got) != 1 || got["quiet"].What == "" {
+		t.Fatalf("asked: %+v", got)
+	}
+	// It said where it stands: no fault, and the asking is forgotten.
+	fine := silent
+	fine.Eff, fine.Level, fine.Line, fine.DeclaredAt = "waiting", waiting, "CI", now
+	if got := auditToTell([]row{fine}, root, st, nil, prw, now.Add(time.Hour)); len(got) != 0 || len(prw.AuditTold) != 0 {
+		t.Fatalf("put right: %+v, %+v", got, prw.AuditTold)
+	}
+	// Silent again the next day.
+	silent.Since = now.Add(26 * time.Hour)
+	if got := auditToTell([]row{silent}, root, st, nil, prw, now.Add(27*time.Hour)); len(got) != 1 {
+		t.Errorf("silent again: %+v", got)
+	}
+}
+
+// A manager is told of each of its tasks whose staged review was
+// overtaken, one a round, and none is lost.
+func TestReviewedToTellEachTask(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	staged := now.Add(-48 * time.Hour)
+	for ws, pr := range map[string]string{"proj": "", "r-pr-1": "o/r#1", "r-pr-2": "o/r#2"} {
+		if err := os.MkdirAll(filepath.Join(root, ws), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if pr == "" {
+			continue
+		}
+		d := declared{State: "review", Line: "review staged", Do: "post", PR: pr, TurnAt: staged.Add(-time.Minute).UnixMilli(), At: staged.UnixMilli()}
+		if err := d.save(filepath.Join(root, ws)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# A goal\n\n## Waves\n- [ ] 1. One: o/r#1, o/r#2\n"), 0o644)
+	st := state{Managers: map[string]bool{"proj": true}, Idled: map[string]idled{"proj": {}, "r-pr-1": {}, "r-pr-2": {}}}
+	seen := prPulse{Reviewed: "APPROVED", ReviewedAt: staged.Add(time.Hour)}
+	gh := ghCache{Fetched: now, Pulses: map[string]prPulse{"o/r#1": seen, "o/r#2": seen}}
+	prw := &prWatch{}
+	first := reviewedToTell(w, st, nil, gh, prw, now)
+	if len(first) != 3 || !strings.Contains(first["proj"].What, "r-pr-1") {
+		t.Fatalf("first round: %+v", first)
+	}
+	second := reviewedToTell(w, st, nil, gh, prw, now)
+	if len(second) != 1 || !strings.Contains(second["proj"].What, "r-pr-2") {
+		t.Fatalf("second round: %+v", second)
+	}
+	if third := reviewedToTell(w, st, nil, gh, prw, now); len(third) != 0 {
+		t.Errorf("third round: %+v", third)
+	}
+}
+
+// A staged review marked as overtaken by the user's own is offered no
+// more, and is kept.
+func TestOvertakenReviewSettled(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "r-pr-10")
+	rv := filepath.Join(dir, "pr10-review")
+	if err := os.MkdirAll(rv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(rv, "01-x.md"), []byte("a comment\n"), 0o644)
+	when := time.Now().Add(-72 * time.Hour).Truncate(time.Second)
+	_ = os.Chtimes(filepath.Join(rv, "01-x.md"), when, when)
+	if !stagedForGitHub(dir) || !stagedAt(rv).Equal(when) {
+		t.Fatalf("staged: %v, at %s", stagedForGitHub(dir), stagedAt(rv))
+	}
+	_ = os.WriteFile(filepath.Join(rv, overtakenMark), []byte("x\n"), 0o644)
+	stagedIn.forget(dir)
+	if stagedForGitHub(dir) {
+		t.Error("still offered once overtaken")
+	}
+	if _, ok := findStagedReview(dir, "10"); ok {
+		t.Error("still found once overtaken")
+	}
+	// The mark is not what was staged, nor when.
+	if !stagedAt(rv).Equal(when) || !exists(rv, "01-x.md") {
+		t.Errorf("staged at %s", stagedAt(rv))
 	}
 }

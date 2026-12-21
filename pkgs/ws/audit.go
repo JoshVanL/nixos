@@ -38,7 +38,7 @@ func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 		switch {
 		case r.State == "finished":
 			why = "every wave has merged: nothing is left to do"
-		case commandsFile.MatchString(r.NextStep) || commandsFile.MatchString(r.Line):
+		case commandsFile.MatchString(r.NextStep):
 			why = "it sends you to a file of commands to run by hand"
 		case step == "look" && r.Kind == "session" && r.Eff == "":
 			why = "its session did not say what it needs"
@@ -118,6 +118,19 @@ const auditEvery = 24 * time.Hour
 func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now time.Time) map[string]prEvent {
 	out := map[string]prEvent{}
 	found, _ := auditRows(rs, root)
+	// A row put right is forgotten, so that the same fault at a later
+	// time is one to ask about again.
+	faulty := map[string]bool{}
+	for _, f := range found {
+		if i := slices.IndexFunc(rs, func(r row) bool { return r.Name() == f.Row }); i >= 0 {
+			faulty[rs[i].Workspace] = true
+		}
+	}
+	for ws := range prw.AuditTold {
+		if !faulty[ws] {
+			delete(prw.AuditTold, ws)
+		}
+	}
 	for _, f := range found {
 		i := slices.IndexFunc(rs, func(r row) bool { return r.Name() == f.Row })
 		if i < 0 {
@@ -125,14 +138,21 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 		}
 		r := rs[i]
 		ws := r.Workspace
-		if r.Kind != "session" || ws == "" || filepath.IsAbs(ws) || st.NoWake[ws] || r.State == "busy" || r.State == "waiting" || r.State == "finished" {
+		// Not one open in a window: the user may be typing in it, and what
+		// is sent would be typed into their line.
+		if r.Kind != "session" || ws == "" || filepath.IsAbs(ws) || st.NoWake[ws] || r.Attached || r.State == "busy" || r.State == "waiting" || r.State == "finished" {
 			continue
 		}
 		_, idle := st.Idled[ws]
 		if !idle && !slices.ContainsFunc(hs, func(h holder) bool { return h.Workspace == ws }) {
 			continue // killed, or never started: nothing to tell
 		}
-		key := f.Why + " @" + r.DeclaredAt.UTC().Format(time.RFC3339)
+		// Of one status, or of one turn's end for a session that said none.
+		at := r.DeclaredAt
+		if at.IsZero() {
+			at = r.Since
+		}
+		key := f.Why + " @" + at.UTC().Format(time.RFC3339)
 		if t, ok := prw.AuditTold[ws]; ok && (t.Key == key || now.Sub(time.UnixMilli(t.At)) < auditEvery) {
 			continue
 		}

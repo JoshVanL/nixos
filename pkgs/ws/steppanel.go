@@ -29,7 +29,7 @@ const (
 
 // fileIn finds the file a next step names: a path in the workspace, given
 // from its top or in full. "" when it names none that is there.
-var pathWord = regexp.MustCompile("[A-Za-z0-9_./~-]+\\.(?:md|txt|diff|patch|json|log|html)")
+var pathWord = regexp.MustCompile(`[~\w./@+-]+`)
 
 func fileIn(root, ws, text string) string {
 	if ws == "" || filepath.IsAbs(ws) {
@@ -41,15 +41,17 @@ func fileIn(root, ws, text string) string {
 		return ""
 	}
 	defer top.Close()
-	for _, word := range pathWord.FindAllString(text, 8) {
+	for _, word := range pathWord.FindAllString(text, 40) {
+		word = strings.TrimRight(word, ".")
 		rel := word
-		switch i := strings.Index(word, "/"+ws+"/"); {
-		case i >= 0:
+		if filepath.IsAbs(word) || strings.HasPrefix(word, "~") {
 			// Written from the home or the workspaces' folder, as its
 			// session sees it or as the user does: the same place.
+			i := strings.Index(word, "/"+ws+"/")
+			if i < 0 {
+				continue
+			}
 			rel = word[i+len(ws)+2:]
-		case filepath.IsAbs(word) || strings.HasPrefix(word, "~"):
-			continue
 		}
 		// Within the workspace only, whatever the text says.
 		if fi, err := top.Stat(rel); err == nil && fi.Mode().IsRegular() {
@@ -97,7 +99,9 @@ func showStep(out io.Writer, in *bufio.Reader, root string, r row, step string, 
 			return panelOpen
 		}
 		return panelDone
-	case step == "decide" && (r.Eff == "asking" || r.Eff == "blocked") && reach != "" && r.Line != "":
+	// Not one showing a question or a permission prompt of Claude's own:
+	// that is answered on its screen, and nothing can be typed past it.
+	case step == "decide" && (r.Eff == "asking" || r.Eff == "blocked") && reach != "" && r.Line != "" && r.State != "waiting":
 		head()
 		answer := ask("\nYour answer (empty: back to the list, o: open its session): ")
 		switch strings.ToLower(answer) {
@@ -112,8 +116,11 @@ func showStep(out io.Writer, in *bufio.Reader, root string, r row, step string, 
 			return panelDone
 		}
 		if err := tell(answer); err != nil {
-			fmt.Fprintf(out, "Not sent: %s\n", err)
-			return panelDone
+			// The answer is not lost: it stays on screen, and the session
+			// is opened to give it there.
+			fmt.Fprintf(out, "Not sent: %s\nYour answer, to give it there:\n  %s\n", err, plain(answer))
+			ask("\n[Enter] open its session: ")
+			return panelOpen
 		}
 		fmt.Fprintln(out, "Sent.")
 		return panelDone

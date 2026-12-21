@@ -2189,7 +2189,7 @@ With no arguments, print what was last said.`,
 				if err != nil {
 					return err
 				}
-				if err := checkStep(dir, step, line, *next, os.Getenv("WS_DOOR") != ""); err != nil {
+				if err := checkStep(dir, args[0], step, line, *next, os.Getenv("WS_DOOR") != ""); err != nil {
 					return err
 				}
 				// A pull request that cannot be opened as written is said
@@ -2576,7 +2576,6 @@ Nothing is posted or pushed without your y at this terminal.`,
 					}
 				}
 				cmd := exec.Command(self, run...)
-				cmd.Env = append(os.Environ(), fromRowEnv+"=1")
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 				return cmd.Run()
 			},
@@ -3871,8 +3870,14 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			dir := filepath.Join(root, r.Workspace)
 			r.Overtaken = !hasStaged(dir) && overtaken(dir)
 			r.NothingStaged = !hasStaged(dir)
-			if marks, _ := filepath.Glob(filepath.Join(dir, "pr*review*", createdMark)); r.NothingStaged && len(marks) > 0 {
-				r.Posted = true
+			// Made a draft on GitHub after it said so, and long enough ago
+			// that the draft is no longer offered for submitting
+			// (draftOpen): until then the row may come back for it.
+			marks, _ := filepath.Glob(filepath.Join(dir, "pr*review*", createdMark))
+			for _, m := range marks {
+				if fi, err := os.Lstat(m); err == nil && r.NothingStaged && fi.ModTime().After(r.DeclaredAt) && now.Sub(fi.ModTime()) > draftOpen {
+					r.Posted = true
+				}
 			}
 		}
 		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
