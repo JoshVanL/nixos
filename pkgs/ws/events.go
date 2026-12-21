@@ -863,8 +863,13 @@ func carryGreen(old, fresh map[string]prPulse, now time.Time) {
 			n.Green = n.Work
 		}
 		n.ChecksAt = now.UnixMilli()
-		if o, ok := old[pr]; ok && o.Checks == n.Checks && o.Head == n.Head && o.ChecksAt != 0 {
-			n.ChecksAt = o.ChecksAt
+		if o, ok := old[pr]; ok && o.Checks == n.Checks && o.Head == n.Head {
+			// As they were at the read before: since then, or, where
+			// that read did not note when, since before anything a
+			// session has said.
+			if n.ChecksAt = o.ChecksAt; n.ChecksAt == 0 {
+				n.ChecksAt = 1
+			}
 		}
 		fresh[pr] = n
 	}

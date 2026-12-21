@@ -3650,10 +3650,13 @@ type row struct {
 	// A pull request's row: a bot asked for the review; the user's last
 	// review of it approved; its author has pushed commits since.
 	Bot, Approved, Commits bool
-	Tracker                bool      // an update for the tracker is all its workspace has to post (linearpost.go)
-	Context                int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
-	Raised                 bool      // its level was raised by one of its GitHub rows
-	RaisedSince            time.Time // how long the rows that raised it have waited
+	// It says merge, and its pull request, the user's own, is not
+	// approved yet: how its review stands.
+	AwaitsReview string
+	Tracker      bool      // an update for the tracker is all its workspace has to post (linearpost.go)
+	Context      int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
+	Raised       bool      // its level was raised by one of its GitHub rows
+	RaisedSince  time.Time // how long the rows that raised it have waited
 }
 
 // reviewWorkspace reports whether ws is the workspace cdpr makes for
@@ -3786,7 +3789,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
-			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix+"CI ") && ciKnown(root, d) {
+			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix+"CI ") && ciKnown(root, ws, d) {
 				r.Eff, r.Note = "waiting", ""
 			}
 			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix) && overQuiet(root, ws, d, gh, st, true, now) {
@@ -3977,6 +3980,20 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				}
 			}
 		}
+		// It says merge, and the pull request, the user's own, has no
+		// approval yet: there is nothing to merge until its reviewer has
+		// answered.
+		if r := &out[i]; r.Kind != "github" && r.Do == "merge" {
+			pr := r.SaidPR
+			if pr == "" {
+				pr = r.ReviewOf
+			}
+			for _, m := range gh.Mine {
+				if pr != "" && strings.EqualFold(m.PR, pr) && (m.State == "OPEN" || m.State == "") && (m.Review == "REVIEW_REQUIRED" || m.Review == "CHANGES_REQUESTED") {
+					r.AwaitsReview = strings.ToLower(strings.ReplaceAll(m.Review, "_", " "))
+				}
+			}
+		}
 		for _, pr := range []string{out[i].ReviewOf, out[i].SaidPR} {
 			p, ok := gh.Pulses[pr]
 			if !ok || pr == "" || p.Reviewed == "" || !p.ReviewedAt.After(out[i].DeclaredAt) || out[i].Workspace == "" || filepath.IsAbs(out[i].Workspace) {
@@ -4043,6 +4060,12 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 		if r := &rs[i]; r.Kind != "github" && r.Do == "post" && r.Posted && r.Eff == "review" && r.State != "busy" && r.State != "waiting" {
 			r.Level = quiet
 			r.Note = "what it staged has been posted: nothing left to post"
+		}
+		// It says merge and the pull request is not approved: it waits on
+		// the reviewer, and is the user's turn once that has answered.
+		if r := &rs[i]; r.AwaitsReview != "" && (r.Eff == "blocked" || r.Eff == "review") && r.State != "busy" && r.State != "waiting" {
+			r.Level = waiting
+			r.Note = "nothing to merge yet: its review stands at " + r.AwaitsReview
 		}
 		// A project whose waves have all merged, with no session that
 		// says otherwise: nothing is left to do.

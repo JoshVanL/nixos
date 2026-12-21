@@ -410,3 +410,63 @@ func TestQuestionLeftUnanswered(t *testing.T) {
 		}
 	}
 }
+
+// A session that says merge for the user's own pull request, which is not
+// approved yet, waits on the reviewer: it is not the user's turn.
+func TestMergeWaitsOnApproval(t *testing.T) {
+	now := time.Now()
+	root := filepath.Join(t.TempDir(), "sandbox", "workspace")
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	dir := filepath.Join(root, "fix")
+	_ = os.MkdirAll(dir, 0o755)
+	d := declared{State: "blocked", Line: "ready to merge once ann approves", Do: "merge", PR: "o/r#5", TurnAt: now.Add(-time.Hour).UnixMilli(), At: now.Add(-time.Hour).UnixMilli()}
+	if err := d.save(dir); err != nil {
+		t.Fatal(err)
+	}
+	level := func(review string) row {
+		t.Helper()
+		gh := ghCache{Fetched: now, Mine: []myPR{{PR: "o/r#5", State: "OPEN", Review: review}}}
+		for _, r := range rows(root, loadProjects(root), nil, nil, nil, gh, state{}, now) {
+			if r.Workspace == "fix" && r.Kind != "github" {
+				return r
+			}
+		}
+		t.Fatal("no row")
+		return row{}
+	}
+	if r := level("REVIEW_REQUIRED"); needsUser(r.Level) || r.Level != waiting {
+		t.Errorf("not approved yet: %s (%s)", r.Level, r.Note)
+	}
+	if r := level("APPROVED"); !needsUser(r.Level) {
+		t.Errorf("approved: %s (%s)", r.Level, r.Note)
+	}
+}
+
+// A session that was told by ws that CI failed, and says after that that
+// it waits on CI, knew: the failure is no news, whenever ws began to note
+// when checks change.
+func TestCIKnownFromWhatItWasTold(t *testing.T) {
+	now := time.Now()
+	root := filepath.Join(t.TempDir(), "sandbox", "workspace")
+	_ = os.MkdirAll(root, 0o755)
+	prw := prWatch{Log: map[string][]prEvent{"fix": {{PR: "o/r#5", What: "CI failed", At: now.Add(-2 * time.Hour)}}}}
+	if err := prw.save(root); err != nil {
+		t.Fatal(err)
+	}
+	d := declared{State: "waiting", On: "ci", PR: "o/r#5", At: now.Add(-time.Hour).UnixMilli()}
+	if !ciKnown(root, "fix", d) {
+		t.Error("told before it said so: not known")
+	}
+	d.At = now.Add(-3 * time.Hour).UnixMilli()
+	if ciKnown(root, "fix", d) {
+		t.Error("said before it was told: known")
+	}
+	if ciKnown(root, "other", declared{State: "waiting", On: "ci", PR: "o/r#5", At: now.UnixMilli()}) {
+		t.Error("another workspace was told, not this one")
+	}
+	// A job of the control session's is answered there.
+	home, _ := os.UserHomeDir()
+	if got := doCommand("look", row{Kind: "job", State: "blocked", Workspace: controlDir(home)}, nil); len(got) != 1 || got[0] != "control" {
+		t.Errorf("a job of the control session: %v", got)
+	}
+}

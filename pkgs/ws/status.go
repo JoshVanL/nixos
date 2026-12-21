@@ -489,11 +489,23 @@ func saidAfterMerge(d declared, gh ghCache) bool {
 // failure (a flaky job, a check that is not its own) and waits all the
 // same, so the result is no news and no turn of the user's. A new commit
 // or a change of the checks since ends that.
-func ciKnown(root string, d declared) bool {
+func ciKnown(root, ws string, d declared) bool {
 	if d.State != "waiting" || d.On != "ci" || d.PR == "" {
 		return false
 	}
-	for pr, p := range loadPRWatch(root).Pulses {
+	prw := loadPRWatch(root)
+	// It was told of the failure by ws itself before it said so, and of
+	// nothing about that pull request's checks since: it knew.
+	var told prEvent
+	for _, e := range prw.Log[ws] {
+		if strings.EqualFold(e.PR, d.PR) && strings.HasPrefix(e.What, "CI ") && e.At.After(told.At) {
+			told = e
+		}
+	}
+	if told.What == "CI failed" && told.At.Before(time.UnixMilli(d.At)) {
+		return true
+	}
+	for pr, p := range prw.Pulses {
 		if strings.EqualFold(pr, d.PR) {
 			return p.ChecksAt != 0 && p.ChecksAt < d.At
 		}
@@ -505,15 +517,15 @@ func ciKnown(root string, d declared) bool {
 // commands to run by hand.
 var commandsFile = regexp.MustCompile(`(?i)\b(run|execute|follow|paste)\s+(the\s+)?(\d+\s+)?(commands?|steps|instructions)\s+(in|from)\s+\S+\.(md|sh|txt)\b`)
 
-// checkStep refuses a status whose step the user could not carry out
-// from its row: each is something they then had to open the session and
-// ask about.
 // hostStep reports whether a next step is a command of ws the user runs
 // on the host, written out: a decision that needs no question.
 func hostStep(next string) bool {
 	return strings.HasPrefix(strings.TrimSpace(next), "ws ")
 }
 
+// checkStep refuses a status whose step the user could not carry out
+// from its row: each is something they then had to open the session and
+// ask about.
 func checkStep(dir, state, step, line, next string, manager bool) error {
 	// What its own workspace has staged, as far as a sandbox can tell:
 	// which of its drafts for Linear will be offered is known on the host

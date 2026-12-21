@@ -494,7 +494,7 @@ func writeJSON(out io.Writer, rs []row, now time.Time, root ...string) error {
 			Context: r.Context,
 		}
 		if needsUser(r.Level) && r.Kind != "reminder" {
-			j.Do = stepOf(r, kidsOf(rs, r), "")
+			j.Do = stepOf(r, kidsOf(rs, r), where)
 		}
 		if listed := needsUser(r.Level) && !(r.Parent != "" && leads[r.Parent]); grouped && listed {
 			g, why, detail := inboxGroup(r, kidsOf(rs, r), stepOf(r, kidsOf(rs, r), where), false, now)
