@@ -66,9 +66,11 @@ func evalAuto(out io.Writer, home string, w world, cases []evalCase, o evalAutoO
 	fmt.Fprintf(out, "%s: %d of %d passed\n", m.Run, r.Passed, r.Started)
 	var bad []string
 	for _, tr := range trials {
-		// What could not run (a limit, no session) is no failure of the
-		// factory's: it is in the report, and not something to act on.
-		if tr.Outcome == evalPass || tr.Outcome == evalInfra || tr.Outcome == "cancelled" {
+		// A live trial that could not run (a limit, no session) is no
+		// failure of the factory's: it is in the report, and not
+		// something to act on. A scripted one that could not run is a
+		// crash or a script that no longer plays, and is told.
+		if tr.Outcome == evalPass || (o.Live && (tr.Outcome == evalInfra || tr.Outcome == "cancelled")) {
 			continue
 		}
 		name := tr.Case + " (" + tr.Outcome

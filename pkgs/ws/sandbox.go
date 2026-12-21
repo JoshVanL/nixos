@@ -56,7 +56,6 @@ type config struct {
 	Inbox struct {
 		Groups      bool `json:"groups"`      // the Inbox in groups, with reasons
 		AnswerMenus bool `json:"answerMenus"` // answer a menu from the list
-		StepPanel   bool `json:"stepPanel"`   // Enter shows what to read or decide before a session is opened (steppanel.go)
 	} `json:"inbox"`
 	NewWork struct {
 		Enable bool `json:"enable"` // new work proposed by the control session

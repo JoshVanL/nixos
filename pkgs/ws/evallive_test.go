@@ -504,3 +504,22 @@ func TestEvalAuto(t *testing.T) {
 		t.Errorf("the reminder: %+v", st.Reminders)
 	}
 }
+
+// A scripted trial that could not run is a crash of what is tested or a
+// script that no longer plays: the user is told of it.
+func TestEvalAutoTellsScriptedInfra(t *testing.T) {
+	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
+	home := t.TempDir()
+	w := world{root: filepath.Join(home, "sandbox", "workspace"), statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
+	cases := evalCases(t)[:1]
+	// A step that cannot be played: its workspace was never made.
+	cases[0].Good = []evalStep{{Do: "dealt", Workspace: "nowhere"}}
+	var told []string
+	var out strings.Builder
+	if err := evalAuto(&out, home, w, cases, evalAutoOpts{}, liveRig{}, func(s string) error { told = append(told, s); return nil }, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 || !strings.Contains(told[0], cases[0].ID) {
+		t.Errorf("told %v\n%s", told, out.String())
+	}
+}

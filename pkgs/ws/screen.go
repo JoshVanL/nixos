@@ -455,6 +455,13 @@ type jsonRow struct {
 	// which group, 0 stuck, 1 waiting on you, 2 more; and for group 1 why.
 	Group    *int   `json:"group,omitempty"`
 	GroupWhy string `json:"group_why,omitempty"`
+	// What the row is in the Inbox for (handled.go), and since when; when
+	// the user dealt with it, while that stands; and what keeps it out
+	// while its session is asked.
+	Cause     string `json:"cause,omitempty"`
+	CauseAt   string `json:"cause_at,omitempty"`
+	HandledAt string `json:"handled_at,omitempty"`
+	Unclear   string `json:"kept_out,omitempty"`
 }
 
 func writeJSON(out io.Writer, rs []row, now time.Time, root ...string) error {
@@ -496,6 +503,13 @@ func writeJSON(out io.Writer, rs []row, now time.Time, root ...string) error {
 		if !r.SnoozedUntil.IsZero() {
 			j.SnoozedUntil = r.SnoozedUntil.Format(time.RFC3339)
 		}
+		if r.Cause.What != "" && (needsUser(r.Level) || !r.HandledAt.IsZero() || r.Unclear != "") {
+			j.Cause, j.CauseAt = r.Cause.What, r.Cause.At.Format(time.RFC3339)
+		}
+		if !r.HandledAt.IsZero() {
+			j.HandledAt = r.HandledAt.Format(time.RFC3339)
+		}
+		j.Unclear = r.Unclear
 		if !r.DeclaredAt.IsZero() {
 			j.SaidAt = r.DeclaredAt.Format(time.RFC3339)
 		}
@@ -542,6 +556,12 @@ func tag(r row, kids []row) []seg {
 			out = append(out, seg{r.Stage, yellow})
 		default:
 			out = append(out, seg{"untracked", yellow})
+		}
+		if r.Back && needsUser(r.Level) {
+			out = append(out, seg{"new", green})
+		}
+		if !r.HandledAt.IsZero() {
+			out = append(out, seg{"dealt with", dim})
 		}
 		if !r.SnoozedUntil.IsZero() {
 			out = append(out, seg{"snoozed", dim})
@@ -650,6 +670,12 @@ func tag(r row, kids []row) []seg {
 		out = append(out, seg{"1 PR", colour})
 	case n > 1:
 		out = append(out, seg{fmt.Sprintf("%d PRs", n), colour})
+	}
+	if r.Back && needsUser(r.Level) {
+		out = append(out, seg{"new", green})
+	}
+	if !r.HandledAt.IsZero() {
+		out = append(out, seg{"dealt with", dim})
 	}
 	if !r.SnoozedUntil.IsZero() {
 		out = append(out, seg{"snoozed", dim})

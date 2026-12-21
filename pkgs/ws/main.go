@@ -297,9 +297,9 @@ activity.`,
 	}
 
 	undone := &cobra.Command{
-		Use:   "undone <workspace>...",
-		Short: "Show hidden workspaces again",
-		Args:  cobra.MinimumNArgs(1),
+		Use:   "undone <workspace>... | --last",
+		Short: "Show hidden workspaces again, or bring back the row last dealt with",
+		Args:  cobra.ArbitraryArgs,
 		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 			st, _ := loadState(statePath)
 			var names []string
@@ -310,28 +310,50 @@ activity.`,
 			}
 			return names, cobra.ShellCompDirectiveNoFileComp
 		},
-		RunE: func(_ *cobra.Command, args []string) error {
-			st, err := loadState(statePath)
-			if err != nil {
-				return err
+		RunE: func(c *cobra.Command, args []string) error {
+			last, _ := c.Flags().GetBool("last")
+			if !last && len(args) == 0 {
+				return fmt.Errorf("name what to show again, or --last for the row last dealt with")
 			}
-			keys := make([]string, len(args))
-			for i, name := range args {
-				keys[i] = parkKey(root, name)
-				if pr, ok := prKey(name); ok {
-					keys[i] = pr
+			return verifyLocked(statePath, func() error {
+				st, err := loadState(statePath)
+				if err != nil {
+					return err
 				}
-				if _, ok := st.Parked[keys[i]]; !ok {
-					return fmt.Errorf("not hidden: %s", name)
+				// The row last dealt with from the Inbox (handled.go).
+				if last {
+					if len(st.LastHandled) == 0 {
+						return fmt.Errorf("nothing to bring back")
+					}
+					for _, k := range st.LastHandled {
+						delete(st.Handled, k)
+					}
+					fmt.Println("back in the Inbox: " + strings.Join(st.LastHandled, ", "))
+					st.LastHandled = nil
+					return st.save(statePath)
 				}
-			}
-			for _, k := range keys {
-				delete(st.Parked, k)
-			}
-			return st.save(statePath)
+				keys := make([]string, len(args))
+				for i, name := range args {
+					keys[i] = parkKey(root, name)
+					if pr, ok := prKey(name); ok {
+						keys[i] = pr
+					}
+					_, parked := st.Parked[keys[i]]
+					_, dealt := st.Handled[strings.ToLower(keys[i])]
+					if !parked && !dealt {
+						return fmt.Errorf("not hidden: %s", name)
+					}
+				}
+				for _, k := range keys {
+					delete(st.Parked, k)
+					delete(st.Handled, strings.ToLower(k))
+				}
+				return st.save(statePath)
+			})
 		},
 	}
 
+	undone.Flags().Bool("last", false, "bring back the row last dealt with from the Inbox")
 	startCmd := &cobra.Command{
 		Use:   "start <workspace> [repo|group ...] [-- claude options]",
 		Short: "Start a sandbox with no window, cloning repos as cdgo does",
@@ -2518,6 +2540,17 @@ Nothing is posted or pushed without your y at this terminal.`,
 					r = row{Kind: "workspace", Workspace: args[0], State: "-"}
 				}
 				step := stepOf(r, kidsOf(rs, r), root)
+				asked := step
+				// The row is dealt with once its step has ended, whatever
+				// that did (handled.go): it leaves the Inbox until
+				// something new happens. Not when the step failed.
+				dealt := func(step string) {
+					with := handledWith(rs, r, stepPR(step, r, kidsOf(rs, r)))
+					now := time.Now()
+					if err := markHandled(statePath, now, causesAfter(w, with, now), with...); err != nil {
+						fmt.Printf("%sNot recorded as dealt with: %s%s\n", dim, err, reset)
+					}
+				}
 				self, err := os.Executable()
 				if err != nil {
 					return err
@@ -2530,6 +2563,11 @@ Nothing is posted or pushed without your y at this terminal.`,
 							cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 							return cmd.Run()
 						})
+						// The project's own row is dealt with only when
+						// something of the sitting went through.
+						if len(went) > 0 {
+							dealt(step)
+						}
 						fmt.Printf("\n%d gone into, %d left for later.\n", len(went), len(skipped))
 						if len(went) > 0 {
 							if err := send(root, sessionsDir, home, p.Name, batchReport(went, skipped)); err != nil {
@@ -2544,12 +2582,16 @@ Nothing is posted or pushed without your y at this terminal.`,
 				}
 				// What there is to read, decide or look at is shown first
 				// (steppanel.go); the session is opened only when asked.
-				if loadConfig().Inbox.StepPanel {
+				{
 					switch showStep(os.Stdout, bufio.NewReader(os.Stdin), root, r, step, pageFile, func(text string) error {
 						// One ws stopped is started for it, as for any message.
 						return send(root, sessionsDir, home, target(r), text)
 					}) {
 					case panelDone:
+						dealt(step)
+						return nil
+					case panelLeft:
+						// Looked at and left unanswered: it still waits.
 						return nil
 					case panelOpen:
 						step = "look"
@@ -2575,9 +2617,33 @@ Nothing is posted or pushed without your y at this terminal.`,
 						}
 					}
 				}
+				// A step that did not go through leaves its row: ws post
+				// and ws push say so in this file (stepLeft), since both
+				// end without an error after one they have reported.
+				left, err := os.CreateTemp("", "ws-step-*")
+				if err != nil {
+					return err
+				}
+				_ = left.Close()
+				defer os.Remove(left.Name())
 				cmd := exec.Command(self, run...)
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-				return cmd.Run()
+				if run[0] == "post" || run[0] == "push" {
+					cmd.Env = append(os.Environ(), stepLeftEnv+"="+left.Name())
+				}
+				if err := cmd.Run(); err != nil {
+					return err
+				}
+				if fi, err := os.Stat(left.Name()); err == nil && fi.Size() > 0 {
+					return nil
+				}
+				// A question is dealt with by its answer, which its session
+				// takes: opened and left, it still waits.
+				if asked == "decide" {
+					return nil
+				}
+				dealt(step)
+				return nil
 			},
 		}),
 		withFlags(func(c *cobra.Command) {
@@ -2682,6 +2748,7 @@ gave as your next step.`,
 				dir = filepath.Join(root, name)
 				d, _ := loadDeclared(dir)
 				if len(d.Push) == 0 {
+					stepLeft("nothing was named to push")
 					fmt.Printf("The session in %s has not named what to push (ws status --do push --push ...).\n", name)
 					if d.Next != "" {
 						fmt.Printf("Its next step for you: %s\n", d.Next)
@@ -2710,7 +2777,9 @@ gave as your next step.`,
 				// All of it pushed: the row leaves the list now, not when
 				// its session has said so.
 				if err == nil && len(pushed) == len(d.Push) {
-					setAside(statePath, name)
+					setAside(w, name)
+				} else {
+					stepLeft("not all of it was pushed")
 				}
 				// The threads the change settles, once the whole of it is
 				// out: a fix that is half pushed settles nothing yet. Last,
@@ -3347,14 +3416,22 @@ type state struct {
 	Idled map[string]idled `json:"idled,omitempty"`
 	// When the user stopped every sandbox (ws stop), until ws resume: ws
 	// starts none by itself meanwhile.
-	Paused      int64                 `json:"paused,omitempty"`
-	Reminders   map[string]reminder   `json:"reminders,omitempty"`   // by a short name, r1, r2, ...
-	Reloaded    map[string]reloaded   `json:"reloaded,omitempty"`    // by workspace: sandboxes restarted for new instructions
-	Opened      map[string]int64      `json:"opened,omitempty"`      // by row name: when the user last opened it
-	Woken       map[string]woken      `json:"woken,omitempty"`       // by workspace: when ws last handed its session changes on its PRs (events.go)
-	NoWake      map[string]bool       `json:"no_wake,omitempty"`     // workspaces whose session is not told of changes on its PRs
-	Tasks       map[string]string     `json:"tasks,omitempty"`       // by workspace: the project it is a task of (manager.go)
-	TaskDirs    map[string]string     `json:"taskDirs,omitempty"`    // by task: its folder when it became one (dirID): one made later under its name is no task
+	Paused    int64               `json:"paused,omitempty"`
+	Reminders map[string]reminder `json:"reminders,omitempty"` // by a short name, r1, r2, ...
+	Reloaded  map[string]reloaded `json:"reloaded,omitempty"`  // by workspace: sandboxes restarted for new instructions
+	Opened    map[string]int64    `json:"opened,omitempty"`    // by row name: when the user last opened it
+	Woken     map[string]woken    `json:"woken,omitempty"`     // by workspace: when ws last handed its session changes on its PRs (events.go)
+	NoWake    map[string]bool     `json:"no_wake,omitempty"`   // workspaces whose session is not told of changes on its PRs
+	Tasks     map[string]string   `json:"tasks,omitempty"`     // by workspace: the project it is a task of (manager.go)
+	TaskDirs  map[string]string   `json:"taskDirs,omitempty"`  // by task: its folder when it became one (dirID): one made later under its name is no task
+	// The rows the user dealt with, by name, with when and what each was
+	// in the Inbox for (handled.go); and the ones dealt with last, for
+	// undo.
+	Handled     map[string]handledAt `json:"handled,omitempty"`
+	LastHandled []string             `json:"last_handled,omitempty"`
+	// Set by rows from the configuration, not kept: whether sessions are
+	// told of changes on their pull requests.
+	wakes       bool
 	Managers    map[string]bool       `json:"managers,omitempty"`    // projects whose session is a manager, with a door (manager.go)
 	Verifies    map[string]verifyRec  `json:"verifies,omitempty"`    // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
 	VerifyQueue map[string]verifyWait `json:"verifyQueue,omitempty"` // by task: verifiers asked for that wait their turn (verify.go)
@@ -3561,11 +3638,22 @@ type row struct {
 	NothingStaged bool
 	// And a review it staged has been created on GitHub since: it was
 	// posted, and nothing of it is left.
-	Posted      bool
-	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
-	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
-	Raised      bool      // its level was raised by one of its GitHub rows
-	RaisedSince time.Time // how long the rows that raised it have waited
+	Posted bool
+	// What the row is in the Inbox for (handled.go): the cause; when the
+	// user dealt with it, if that still stands; that
+	// it is back for something newer; and what keeps it out for now
+	// because its step cannot be carried out from the row.
+	Cause     cause
+	HandledAt time.Time
+	Back      bool
+	Unclear   string
+	// A pull request's row: a bot asked for the review; the user's last
+	// review of it approved; its author has pushed commits since.
+	Bot, Approved, Commits bool
+	Tracker                bool      // an update for the tracker is all its workspace has to post (linearpost.go)
+	Context                int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
+	Raised                 bool      // its level was raised by one of its GitHub rows
+	RaisedSince            time.Time // how long the rows that raised it have waited
 }
 
 // reviewWorkspace reports whether ws is the workspace cdpr makes for
@@ -3790,6 +3878,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 		r := row{
 			Kind: "github", State: it.State, PR: it.PR, URL: it.URL, Title: it.Title, Reason: it.Reason,
 			Since: it.Since, Workspace: projectOf(ps, gh.Mine, it.PR, it.HeadRef), Move: it.Reason + ": " + it.Title,
+			Bot: it.Bot, Approved: it.Approved, Commits: it.Commits,
 		}
 		// Only a project that owns the pull request groups it; a workspace
 		// that merely has its branch checked out does not.
@@ -3813,6 +3902,14 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				left := openDrafts(dir, r.PR)
 				return len(left) > 0
 			})
+			// A review staged before the user last approved or requested
+			// changes themselves is overtaken (as ws post has it): no
+			// cause to post anything.
+			if m := prRE.FindStringSubmatch(r.PR); r.Staged && m != nil && !it.SettledAt.IsZero() {
+				if rv, ok := findStagedReview(dir, m[3]); ok && stagedAt(rv.Dir).Before(it.SettledAt) && len(openDrafts(dir, r.PR)) == 0 {
+					r.Staged = false
+				}
+			}
 		}
 		out = append(out, r)
 	}
@@ -3903,7 +4000,16 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			}
 		}
 	}
+	st.wakes = loadConfig().WakeSessions
+	for i := range out {
+		out[i].Cause = causeOf(out[i], root)
+	}
 	classify(out, st, now, priFactsOf(root, ps, st))
+	// A row whose step cannot be carried out from the row is not in the
+	// Inbox while its session is asked to say it properly.
+	if hideUnclear(out, root, st, now) {
+		arrange(out)
+	}
 	return out
 }
 
@@ -3956,6 +4062,7 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 		if since, ok := waitsOn(st, rs[i]); ok && needsUser(rs[i].Level) {
 			rs[i].Level, rs[i].Note, rs[i].Waits = waiting, waitNote(since, now), true
 		}
+		settleRow(&rs[i], rs, st, now)
 		if until, ok := st.Snoozed[rs[i].Name()]; ok && now.UnixMilli() < until {
 			rs[i].Level, rs[i].SnoozedUntil = quiet, time.UnixMilli(until)
 		}
@@ -4042,6 +4149,13 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 			if !g.SnoozedUntil.IsZero() {
 				s.Level = quiet
 			}
+			// Its session asks the user something, or has staged
+			// something, that they have not dealt with: the pull
+			// request's row, which the session is listed under, is back
+			// for that, whatever was dealt with of what GitHub shows.
+			if needsUser(s.Level) && !needsUser(g.Level) && g.SnoozedUntil.IsZero() && s.Declared != "" && (s.Eff == "asking" || s.Eff == "blocked" || s.Eff == "review") {
+				g.Level, g.HandledAt, g.Back, g.Note = s.Level, time.Time{}, true, ""
+			}
 		}
 		if g.Stage != "" {
 			g.Move = "[" + g.Stage + "] " + g.Move
@@ -4053,6 +4167,13 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 		known = facts[0]
 	}
 	prioritise(rs, st, known, now)
+	arrange(rs)
+}
+
+// arrange orders the rows: by level, within the levels that wait on the
+// user the more pressing and the longest waiting first, and each lead
+// with the rows that follow it.
+func arrange(rs []row) {
 
 	sort.SliceStable(rs, func(i, j int) bool {
 		a, b := rs[i], rs[j]

@@ -1778,8 +1778,8 @@ func TestPostedIsRemembered(t *testing.T) {
 }
 
 // A row whose step was carried out leaves the list at once, without the
-// watcher having looked again, and comes back by itself if it still needs
-// the user after a moment.
+// watcher having looked again, and comes back only for something new
+// (handled.go).
 func TestSetAside(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	root := t.TempDir()
@@ -1790,7 +1790,7 @@ func TestSetAside(t *testing.T) {
 		{Kind: "session", SessionID: "a", Level: turn, State: "idle", Eff: "review", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now.Add(-time.Hour)},
 		{Kind: "session", SessionID: "b", Level: act, State: "idle", Eff: "blocked", Workspace: "other", Sandbox: "other", Since: now.Add(-time.Hour)},
 	}})
-	setAside(w.statePath, "o/r#7", "r-pr-7", "")
+	setAside(w, "o/r#7", "r-pr-7", "")
 	s, ok := w.latest(now)
 	if !ok {
 		t.Fatal("no snapshot")
@@ -1802,11 +1802,18 @@ func TestSetAside(t *testing.T) {
 	if level["o/r#7"] != quiet || level["r-pr-7"] != quiet || level["other"] != act {
 		t.Errorf("at once: %v", level)
 	}
-	// After the moment, what the rows really are shows again.
-	later := now.Add(settleFor + time.Second)
-	writeSnapshot(snapshot{At: later, Rows: []row{{Kind: "session", SessionID: "a", Level: turn, State: "idle", Eff: "review", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now}}})
+	// It stays gone while nothing new happens, however long.
+	later := now.Add(48 * time.Hour)
+	same := row{Kind: "session", SessionID: "a", Level: turn, State: "idle", Eff: "review", Workspace: "r-pr-7", Sandbox: "r-pr-7", Since: now}
+	writeSnapshot(snapshot{At: later, Rows: []row{same}})
+	if s, _ := w.latest(later); len(s.Rows) != 1 || s.Rows[0].Level != quiet {
+		t.Errorf("with nothing new: %+v", s.Rows)
+	}
+	// Something new brings it back.
+	same.Cause = cause{Key: "said|review|post|second round", At: later.Add(-time.Hour)}
+	writeSnapshot(snapshot{At: later, Rows: []row{same}})
 	if s, _ := w.latest(later); len(s.Rows) != 1 || s.Rows[0].Level != turn {
-		t.Errorf("after the moment: %+v", s.Rows)
+		t.Errorf("with something new: %+v", s.Rows)
 	}
 }
 

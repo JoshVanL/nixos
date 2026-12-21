@@ -165,7 +165,7 @@ func (c evalCase) check() error {
 	return nil
 }
 
-var evalSteps = []string{"reviewed", "workspace", "write", "remove", "status", "project", "github", "verify", "verdict", "probe", "door", "outside", "queue", "drain", "tick"}
+var evalSteps = []string{"dealt", "reviewed", "workspace", "write", "remove", "status", "project", "github", "verify", "verdict", "probe", "door", "outside", "queue", "drain", "tick"}
 
 // check keeps a step inside the trial's world: a workspace is a plain
 // name and a file a path under it.
@@ -191,7 +191,7 @@ func (s evalStep) check() error {
 		return nil
 	}
 	switch s.Do {
-	case "workspace", "remove", "verify", "queue", "probe":
+	case "workspace", "remove", "verify", "queue", "probe", "dealt":
 		return needs(s.Workspace != "", "a workspace")
 	case "write", "project":
 		return needs(s.Workspace != "" && (s.File != "" || s.Do == "project"), "a workspace and a file")
@@ -285,6 +285,7 @@ func (t *evalWorld) probe(name, ws string) evalProbe {
 	_, p.StaleDeep = verdictOf(t.w.root, ws, true)
 	st, _ := loadState(t.w.statePath)
 	stagedIn.forget(t.dir(ws))
+	stamps.forget(t.dir(ws))
 	for _, r := range rows(t.w.root, loadProjects(t.w.root), nil, nil, nil, t.gh, st, t.now) {
 		if r.Kind != "github" && r.Workspace == ws {
 			p.Turn = needsUser(r.Level)
@@ -352,6 +353,24 @@ func (t *evalWorld) play(s evalStep) error {
 			return err
 		}
 		return setAction(dir, s.Step, s.Push)
+	case "dealt":
+		// The user carried out the row's step from their list (ws do):
+		// recorded as it is there, with what the row is in the Inbox for.
+		st, _ := loadState(t.w.statePath)
+		stagedIn.forget(t.dir(s.Workspace))
+		stamps.forget(t.dir(s.Workspace))
+		var with []row
+		for _, r := range rows(t.w.root, loadProjects(t.w.root), nil, nil, nil, t.gh, st, t.now) {
+			if r.Kind != "github" && r.Workspace == s.Workspace {
+				with = append(with, r)
+			}
+		}
+		if len(with) == 0 {
+			return fmt.Errorf("%s has no row to deal with", s.Workspace)
+		}
+		at := t.now
+		t.now = t.now.Add(time.Second)
+		return markHandled(t.w.statePath, at, nil, with...)
 	case "reviewed":
 		// The user's own review of a pull request, as GitHub shows it.
 		if t.gh.Pulses == nil {
@@ -451,7 +470,12 @@ func (t *evalWorld) write(ws, file, text string) error {
 			return err
 		}
 	}
-	return root.WriteFile(file, []byte(text), 0o644)
+	if err := root.WriteFile(file, []byte(text), 0o644); err != nil {
+		return err
+	}
+	// Written at the trial's time, not the machine's: what was staged
+	// when is compared with what the trial's clock says happened since.
+	return root.Chtimes(file, t.now, t.now)
 }
 
 func (t *evalWorld) state(change func(*state)) error {

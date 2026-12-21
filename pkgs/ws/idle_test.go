@@ -512,6 +512,8 @@ func TestProjectLeavesTaskItsPR(t *testing.T) {
 		return row{}
 	}
 	// Its task has the review staged: the step is on the task's row only.
+	_ = os.MkdirAll(filepath.Join(root, "r-pr-10", "pr10-review"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "r-pr-10", "pr10-review", "body.md"), []byte("A finding.\n"), 0o644)
 	say("r-pr-10", declared{State: "review", Line: "review staged", Do: "post"})
 	rs := rows(root, loadProjects(root), nil, nil, nil, gh, st, now)
 	if p, task, g := find(rs, "proj"), find(rs, "r-pr-10"), find(rs, "o/r#10"); needsUser(p.Level) || p.Raised || !needsUser(task.Level) || task.TaskOf != "proj" || needsUser(g.Level) {
@@ -526,6 +528,8 @@ func TestProjectLeavesTaskItsPR(t *testing.T) {
 	}
 	// A pull request with no task of its own raises the project as before.
 	gh.Items[0].PR = "o/r#11"
+	_ = os.MkdirAll(filepath.Join(root, "r-pr-10", "pr10-review"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "r-pr-10", "pr10-review", "body.md"), []byte("A finding.\n"), 0o644)
 	say("r-pr-10", declared{State: "review", Line: "review staged", Do: "post"})
 	rs = rows(root, loadProjects(root), nil, nil, nil, gh, st, now)
 	if p := find(rs, "proj"); !needsUser(p.Level) || !p.Raised {
@@ -788,7 +792,7 @@ func TestAuditToTellAgain(t *testing.T) {
 	// It said where it stands: no fault, and the asking is forgotten.
 	fine := silent
 	fine.Eff, fine.Level, fine.Line, fine.DeclaredAt = "waiting", waiting, "CI", now
-	if got := auditToTell([]row{fine}, root, st, nil, prw, now.Add(time.Hour)); len(got) != 0 || len(prw.AuditTold) != 0 {
+	if got := auditToTell([]row{fine}, root, st, nil, prw, now.Add(time.Hour)); len(got) != 0 {
 		t.Fatalf("put right: %+v, %+v", got, prw.AuditTold)
 	}
 	// Silent again the next day.
@@ -862,5 +866,60 @@ func TestOvertakenReviewSettled(t *testing.T) {
 	// The mark is not what was staged, nor when.
 	if !stagedAt(rv).Equal(when) || !exists(rv, "01-x.md") {
 		t.Errorf("staged at %s", stagedAt(rv))
+	}
+}
+
+// A row that is only out of the way for a while keeps the record of what
+// its session was asked: it is not asked again for the same status.
+func TestAuditToTellNotAgainAfterSnooze(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	noq := row{Kind: "session", Workspace: "noq", Level: act, Eff: "blocked", Do: "decide", Line: "a stale comment is up in your name", DeclaredAt: now.Add(-time.Hour), State: "stopped"}
+	st := state{Idled: map[string]idled{"noq": {}}}
+	prw := &prWatch{}
+	if got := auditToTell([]row{noq}, root, st, nil, prw, now); len(got) != 1 {
+		t.Fatalf("asked: %+v", got)
+	}
+	away := noq
+	away.Level = quiet // snoozed, or dealt with
+	if got := auditToTell([]row{away}, root, st, nil, prw, now.Add(time.Hour)); len(got) != 0 || len(prw.AuditTold) != 1 {
+		t.Fatalf("while away: %+v, %+v", got, prw.AuditTold)
+	}
+	if got := auditToTell([]row{noq}, root, st, nil, prw, now.Add(48*time.Hour)); len(got) != 0 {
+		t.Errorf("asked again for the same status: %+v", got)
+	}
+	// The step CLAUDE.md gives a session that is no manager yet is right.
+	host := row{Kind: "session", Workspace: "proj", Level: act, Eff: "blocked", Do: "decide", Line: "not this project's manager yet", NextStep: "ws project manage proj", DeclaredAt: now, State: "stopped"}
+	if found, _ := auditRows([]row{host}, root); len(found) != 0 {
+		t.Errorf("a host command as the step: %+v", found)
+	}
+}
+
+// A mark in a staged review's folder is told by its name, and written
+// new: a link a session left under that name is a mark, and is never
+// written through.
+func TestReviewMarkNoLink(t *testing.T) {
+	dir := t.TempDir()
+	rv := filepath.Join(dir, "pr10-review")
+	_ = os.MkdirAll(rv, 0o755)
+	outside := filepath.Join(t.TempDir(), "made-by-ws")
+	for _, mark := range []string{createdMark, overtakenMark} {
+		link := filepath.Join(rv, mark)
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		if !reviewSettled(rv) {
+			t.Errorf("%s as a dangling link: not a mark", mark)
+		}
+		if err := writeMark(link, "x\n"); err == nil {
+			t.Errorf("%s: written through a link", mark)
+		}
+		if exists(filepath.Dir(outside), "made-by-ws") {
+			t.Fatalf("%s: a file was made outside the workspace", mark)
+		}
+		_ = os.Remove(link)
+	}
+	if err := writeMark(filepath.Join(rv, createdMark), "review 1\n"); err != nil || !reviewSettled(rv) {
+		t.Errorf("a new mark: %v", err)
 	}
 }

@@ -79,7 +79,7 @@ func TestStepPanel(t *testing.T) {
 		t.Errorf("an answer: %v, told %v\n%s", got, told, out)
 	}
 	for name, typed := range map[string]string{"no yes": "POST-only\n\n", "a no": "POST-only\nn\n", "nothing": "\n", "end of input": ""} {
-		if got, _, _, told := run(ask, "decide", typed); got != panelDone || len(told) != 0 {
+		if got, _, _, told := run(ask, "decide", typed); got != panelLeft || len(told) != 0 {
 			t.Errorf("%s: %v, told %v", name, got, told)
 		}
 	}

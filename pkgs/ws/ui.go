@@ -965,7 +965,9 @@ func (m ui) key(k string) (tea.Model, tea.Cmd) {
 		}
 	case "u":
 		if m.lastDone == "" {
-			m.note = "nothing to undo"
+			// Nothing marked done here: the row last dealt with from
+			// the Inbox comes back (handled.go), if there is one.
+			cmd = m.quiet("", "undone", "--last")
 		} else {
 			if _, ok := m.local[m.lastDone]; ok {
 				local := maps.Clone(m.local)

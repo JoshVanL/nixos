@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// The step panel (the key inbox.stepPanel). Enter on a row whose step is
+// The step panel. Enter on a row whose step is
 // to read something, to decide something or to look shows what there is
 // to do before any session is opened: the file to read is shown, the
 // question is put with a line for the answer, and a row that said nothing
@@ -23,7 +23,8 @@ type stepPanel int
 
 const (
 	panelNone stepPanel = iota // not a row for the panel: go on as before
-	panelDone                  // carried out, or left for later
+	panelDone                  // carried out
+	panelLeft                  // looked at and left: a question not answered
 	panelOpen                  // the user asked for the session
 )
 
@@ -106,14 +107,14 @@ func showStep(out io.Writer, in *bufio.Reader, root string, r row, step string, 
 		answer := ask("\nYour answer (empty: back to the list, o: open its session): ")
 		switch strings.ToLower(answer) {
 		case "":
-			return panelDone
+			return panelLeft
 		case "o", "open":
 			return panelOpen
 		}
 		fmt.Fprintf(out, "\nTo %s:\n  %s\n", reach, plain(answer))
 		if a := strings.ToLower(ask("Send it? [y]es  [N]o: ")); a != "y" && a != "yes" {
 			fmt.Fprintln(out, "Not sent.")
-			return panelDone
+			return panelLeft
 		}
 		if err := tell(answer); err != nil {
 			// The answer is not lost: it stays on screen, and the session

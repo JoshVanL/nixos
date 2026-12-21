@@ -22,11 +22,19 @@ type auditFinding struct {
 	Row  string `json:"row"`
 	Step string `json:"step"`
 	Why  string `json:"why"`
+	// Kept out of the Inbox while its session is asked to put it right.
+	Held bool `json:"held,omitempty"`
 }
 
 // auditRows goes through the rows that are the user's turn.
 func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 	for _, r := range rs {
+		// One kept out of the Inbox for its fault (handled.go) is still
+		// one to ask: listed, and not counted among the user's turns.
+		if r.Unclear != "" && r.Parent == "" {
+			found = append(found, auditFinding{Row: r.Name(), Step: stepOf(r, kidsOf(rs, r), root), Why: r.Unclear, Held: true})
+			continue
+		}
 		if !needsUser(r.Level) || r.Parent != "" {
 			continue
 		}
@@ -44,7 +52,7 @@ func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 			why = "its session did not say what it needs"
 		case step == "look" && r.Kind != "github":
 			why = "it names no step"
-		case step == "decide" && own && r.Line != "" && !strings.Contains(r.Line+" "+r.NextStep, "?"):
+		case step == "decide" && own && r.Line != "" && !hostStep(r.NextStep) && !strings.Contains(r.Line+" "+r.NextStep, "?"):
 			why = "it asks for a decision and says no question"
 		case step == "read" && own && fileIn(root, r.Workspace, r.NextStep+" "+r.Line) == "":
 			why = "it has something to read and names no file that is there"
@@ -80,18 +88,37 @@ file to read that is not there, a push that names nothing. It only reads.`,
 				return err
 			}
 			found, turns := auditRows(rs, w.root)
+			// With the Inbox going by what was dealt with: a row that is
+			// back with nothing new since is a fault of ws itself.
+			if st, err := loadState(w.statePath); err == nil {
+				found = append(found, returned(rs, st)...)
+			}
+			var held []auditFinding
+			found = slices.DeleteFunc(found, func(f auditFinding) bool {
+				if f.Held {
+					held = append(held, f)
+				}
+				return f.Held
+			})
 			if asJSON, _ := c.Flags().GetBool("json"); asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
 				return enc.Encode(struct {
 					Turns    int            `json:"rows"`
 					Findings []auditFinding `json:"cannot_be_carried_out"`
-				}{turns, append([]auditFinding{}, found...)})
+					Held     []auditFinding `json:"kept_out_while_asked"`
+				}{turns, append([]auditFinding{}, found...), append([]auditFinding{}, held...)})
 			}
 			for _, f := range found {
 				fmt.Fprintf(out, "%-8s %-40s %s\n", f.Step, plain(f.Row), f.Why)
 			}
 			fmt.Fprintf(out, "%d of %s cannot be carried out from the row.\n", len(found), plural(turns, "row"))
+			if len(held) > 0 {
+				fmt.Fprintf(out, "\nKept out of the Inbox while its session is asked to say what it needs (at most %s):\n", ago(unclearFor))
+				for _, f := range held {
+					fmt.Fprintf(out, "%-8s %-40s %s\n", f.Step, plain(f.Row), f.Why)
+				}
+			}
 			return nil
 		},
 	}
@@ -126,8 +153,11 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 			faulty[rs[i].Workspace] = true
 		}
 	}
+	// Forgotten only when its row is the user's turn and now right: one
+	// that is only out of the way for a while (busy, snoozed, dealt
+	// with) still has the status it was asked about.
 	for ws := range prw.AuditTold {
-		if !faulty[ws] {
+		if !faulty[ws] && slices.ContainsFunc(rs, func(r row) bool { return r.Kind != "github" && r.Workspace == ws && needsUser(r.Level) }) {
 			delete(prw.AuditTold, ws)
 		}
 	}

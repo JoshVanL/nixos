@@ -14,7 +14,7 @@ let
     # The redesign's keys (pkgs/ws try.go), all off: with none set ws is
     # what it was. `ws try` flips one at once; one that is kept is set here.
     stuck = { inherit (cfg.stuck) detect move; };
-    inbox = { inherit (cfg.inbox) groups answerMenus stepPanel; };
+    inbox = { inherit (cfg.inbox) groups answerMenus; };
     newWork = { inherit (cfg.newWork) enable run; };
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
     inherit (cfg.sandbox) tokens;
@@ -281,7 +281,6 @@ in {
     '';
     inbox.groups = mkEnableOption "the Inbox of `ws` in groups, with the reason each row is there";
     inbox.answerMenus = mkEnableOption "answering a session's menu from the `ws` list and the phone";
-    inbox.stepPanel = mkEnableOption "showing what a row asks you to read or decide when Enter is pressed in `ws`, before its session is opened";
     newWork.enable = mkEnableOption "new work proposed by the control session from the `ws` list and the phone; nothing runs";
     newWork.run = mkEnableOption "running what the control session proposed, on your yes. Needs `newWork.enable`";
 

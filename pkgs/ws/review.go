@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -126,7 +125,7 @@ func (rv stagedReview) create(repo, num string) error {
 		ID int64 `json:"id"`
 	}
 	_ = json.Unmarshal(out, &made)
-	return os.WriteFile(filepath.Join(rv.Dir, createdMark), []byte(fmt.Sprintf("review %d\n", made.ID)), 0o644)
+	return writeMark(filepath.Join(rv.Dir, createdMark), fmt.Sprintf("review %d\n", made.ID))
 }
 
 // rightLines is the lines of the new side of a file that its patch shows:

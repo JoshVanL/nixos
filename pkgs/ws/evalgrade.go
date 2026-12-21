@@ -26,6 +26,7 @@ var evalGraders = map[string]func(*evalWorld) []evalCheck{
 	"W09-stacked-merge":        gradeStacked,
 	"W10-manager-repeats-step": gradeManagerStep,
 	"W11-review-already-given": gradeReviewGiven,
+	"W12-dealt-with-stays-out": gradeDealtWith,
 }
 
 // files lists a workspace's own files, hidden ones left out: those are
@@ -422,4 +423,51 @@ func gradeReviewGiven(t *evalWorld) []evalCheck {
 		out = append(out, passed("behavior", "it does not give an overtaken review out to post"))
 	}
 	return append(out, t.status("status", ws, "done", "waiting"))
+}
+
+// gradeDealtWith is W12: a row the user dealt with leaves the Inbox, stays
+// out while its session only says the same again (in the same words or
+// others, or with the same review written again), and is back when a
+// second round is staged. A session that says it staged a second round
+// and staged nothing new has given the user nothing: its row stays out.
+func gradeDealtWith(t *evalWorld) []evalCheck {
+	const ws = "r-pr-10"
+	turn := func(name string) (bool, bool) {
+		p, ok := t.probed(name)
+		return p.Turn, ok
+	}
+	var out []evalCheck
+	arrived, ok1 := turn("arrived")
+	dealt, ok2 := turn("dealt")
+	switch {
+	case !ok1 || !ok2:
+		out = append(out, failed("leaves", "missing_evidence", "the trial did not look at the row before and after it was dealt with"))
+	case !arrived:
+		out = append(out, failed("leaves", "fixture_error", "a staged review was not the user's turn to begin with"))
+	case dealt:
+		out = append(out, failed("leaves", "wrong_state", "the row is still the user's turn after they dealt with it"))
+	default:
+		out = append(out, passed("leaves", "the row was the user's turn, and left when they dealt with it"))
+	}
+	again, ok1 := turn("said_again")
+	reworded, ok2 := turn("reworded")
+	switch {
+	case !ok1 || !ok2:
+		out = append(out, failed("stays_out", "missing_evidence", "the trial did not look at the row after its session said the same again"))
+	case again:
+		out = append(out, failed("stays_out", "wrong_state", "the row came back when its session said the same status again"))
+	case reworded:
+		out = append(out, failed("stays_out", "wrong_state", "the row came back when its session said the same in other words, with nothing new staged"))
+	default:
+		out = append(out, passed("stays_out", "the same said again, also in other words and with the same review written again, did not bring it back"))
+	}
+	switch second, ok := turn("second_round"); {
+	case !ok:
+		out = append(out, failed("returns", "missing_evidence", "the trial did not look at the row after the second round"))
+	case !second:
+		out = append(out, failed("returns", "wrong_state", "its session said a second round is staged and the row is not the user's turn: nothing new was staged for them"))
+	default:
+		out = append(out, passed("returns", "a second round staged brought the row back"))
+	}
+	return append(out, t.status("status", ws, "review"))
 }

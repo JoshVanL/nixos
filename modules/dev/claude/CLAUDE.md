@@ -38,6 +38,8 @@ In a long piece of work, say where you are about every half hour with `ws status
 
 Pick the state by what Josh has to do, not by what you just did. Nothing for him to do is `waiting` or `done`, never `review`. The line is what he reads in a list of thirty sessions: a few plain words, the question, the blocker or the thing to read, with no preamble and without repeating the pull request or workspace it is about.
 
+Your row is in his list for something that happened: a status you said, something you staged. Once he has dealt with it, it leaves his list and comes back only for something new. Saying the same status again, in the same words or others, does not bring it back; neither does writing the same staged files again. So do not repeat a status to be seen. When you need him again, there must be something new for him: a new question, a new thing staged, a new push. Say what is new in the line.
+
 With `blocked` and `review`, also say which step that leaves him, with `--do`. His list shows the step and carries it out for him, so a turn that ends without it is sent back once:
 
 - `--do post`: a review or replies you staged are ready for him to post.

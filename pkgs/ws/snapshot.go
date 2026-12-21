@@ -67,6 +67,12 @@ func (w world) latest(now time.Time) (snapshot, bool) {
 		case parked && r.Kind == "github" && !r.Since.After(time.UnixMilli(at)):
 			continue
 		}
+		// One dealt with since the snapshot leaves at once (handled.go).
+		// Not one listed for something else than its own cause: a project
+		// raised by a pull request, a review whose session has a question.
+		if h, ok := st.Handled[handledKey(r)]; ok && handledKey(r) != "" && needsUser(r.Level) && r.State != "waiting" && !r.Raised && !r.Back && r.Stage != "Claude has a question" && !h.isNew(r.Cause) {
+			r.Level, r.HandledAt = quiet, time.UnixMilli(h.At)
+		}
 		if until, ok := st.Snoozed[r.Name()]; ok && now.UnixMilli() < until && r.SnoozedUntil.IsZero() {
 			r.Level, r.SnoozedUntil = quiet, time.UnixMilli(until)
 		}

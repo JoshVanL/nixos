@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -539,6 +540,7 @@ func post(w world, name string, sc *script) error {
 				}
 				if err != nil {
 					fmt.Printf("%sNot posted: %s%s\n", red, err, reset)
+					stepLeft("a reply was not posted")
 					continue
 				}
 				fmt.Println(green + "Posted." + reset)
@@ -589,12 +591,26 @@ func post(w world, name string, sc *script) error {
 			// Staged before the user's own review: theirs has overtaken
 			// it. It is put aside where it lies, so that no row offers it
 			// again, and nothing is asked.
-			if at := stagedAt(staged.Dir); sc == nil && !at.IsZero() && r.SubmittedAt.After(at) {
-				if err := os.WriteFile(filepath.Join(staged.Dir, overtakenMark), []byte(fmt.Sprintf("you reviewed %s (%s) on %s, after this was staged\n", pr, strings.ToLower(r.State), r.SubmittedAt.Local().Format("02/01/2006 15:04"))), 0o644); err != nil {
+			// Only a review that settles something (an approval, changes
+			// requested): the one GitHub records for a reply in a thread,
+			// perhaps posted a moment ago, overtakes nothing. And not when
+			// its session has said since that its review must still go.
+			said, _ := loadDeclared(filepath.Dir(staged.Dir))
+			settles := r.State == "APPROVED" || r.State == "CHANGES_REQUESTED"
+			if at := stagedAt(staged.Dir); sc == nil && settles && !at.IsZero() && r.SubmittedAt.After(at) && !time.UnixMilli(said.At).After(r.SubmittedAt) {
+				if err := writeMark(filepath.Join(staged.Dir, overtakenMark), fmt.Sprintf("you reviewed %s (%s) on %s, after this was staged\n", pr, strings.ToLower(r.State), r.SubmittedAt.Local().Format("02/01/2006 15:04"))); err != nil {
 					return err
 				}
 				stagedIn.forget(filepath.Dir(staged.Dir))
 				fmt.Printf("It was staged before your review, so it is put aside: no row offers it again. It is kept in %s.\nFor a second review all the same, remove %s there and run: ws post %s\n", staged.Dir, overtakenMark, pr)
+				// The row is dealt with, and its session is told, so
+				// that it does not go on saying there is a review to post.
+				setAside(w, pr, wsName)
+				if wsName != "" {
+					if home, err := os.UserHomeDir(); err == nil {
+						_ = send(w.root, w.sessionsDir, home, wsName, fmt.Sprintf("[ws] The review you staged for %s was put aside: the user reviewed it themselves (%s) after you staged it. Nothing of it is left to post. Say where you stand with ws status: `done`, or `waiting` with what you wait on.", pr, strings.ToLower(strings.ReplaceAll(r.State, "_", " "))))
+					}
+				}
 				return nil
 			}
 			// From the phone it is one question, the next: asked there as
@@ -647,6 +663,7 @@ func post(w world, name string, sc *script) error {
 		if a == "y" || a == "yes" {
 			if err := staged.create(repo, num); err != nil {
 				fmt.Printf("%sNot created: %s%s\n", red, err, reset)
+				stepLeft("the review was not created")
 			} else {
 				url := "https://github.com/" + repo + "/pull/" + num
 				fmt.Printf("%sDraft created.%s Nobody else sees it yet.\nRead it at %s: its comments show there as pending. \"Finish your review\", on the Files changed tab, submits it (or run ws post again to submit it from here).\n", green, reset, url)
@@ -656,9 +673,11 @@ func post(w world, name string, sc *script) error {
 				if sc == nil {
 					_ = exec.Command("xdg-open", url).Start()
 				}
-				// The rest is in the browser: its rows leave the list now,
-				// and come back if the draft is still not submitted.
-				setAside(w.statePath, pr, wsName)
+				// The rest is in the browser: its rows leave the list for
+				// a while, and come back if the draft is still not
+				// submitted. They are not dealt with yet.
+				putBy(w.statePath, pr, wsName)
+				stepLeft("the draft is still to submit")
 				return nil
 			}
 		}
@@ -695,6 +714,7 @@ func post(w world, name string, sc *script) error {
 		}
 		if err := ghJSON(nil, "-X", "POST", "-f", "event="+event, fmt.Sprintf("repos/%s/pulls/%s/reviews/%d/events", repo, num, r.ID)); err != nil {
 			fmt.Printf("%sNot submitted: %s%s\n", red, err, reset)
+			stepLeft("the review was not submitted")
 			continue
 		}
 		fmt.Println(green + "Submitted." + reset)
@@ -705,7 +725,7 @@ func post(w world, name string, sc *script) error {
 	if len(ds) == 0 && !pending && !hasStaged && already > 0 {
 		fmt.Printf("Nothing left to post for %s: everything drafted for it is already posted.\n", pr)
 		if sc == nil || !sc.dry {
-			setAside(w.statePath, pr, wsName)
+			setAside(w, pr, wsName)
 		}
 		return nil
 	}
@@ -742,35 +762,74 @@ func post(w world, name string, sc *script) error {
 	// session and GitHub have caught up.
 	if left, _ := pendingDrafts(wsDir, pr); wsDir != "" && len(left) == 0 && !hasStaged && !pending {
 		if sc == nil || !sc.dry {
-			setAside(w.statePath, pr, wsName)
+			setAside(w, pr, wsName)
 		}
 	}
 	return nil
 }
 
-// settleFor is how long a row is put aside once what it asked of the user
-// is done: long enough for its session to say where it stands now, and for
-// GitHub to be read again. What it shows after that is the truth again, so
-// a row that still needs the user comes back by itself.
-const settleFor = 2 * time.Minute
-
-// setAside puts rows aside at once, by name, after their step was carried
-// out. The list applies it without waiting for the watcher.
-func setAside(statePath string, names ...string) {
-	st, err := loadState(statePath)
-	if err != nil {
-		return
-	}
-	if st.Snoozed == nil {
-		st.Snoozed = map[string]int64{}
-	}
-	until := time.Now().Add(settleFor).UnixMilli()
+// setAside records that the user dealt with rows, by name, after their
+// step was carried out by ws post or ws push (handled.go): they leave the
+// Inbox at once, without waiting for the watcher, and come back for
+// something new. Recorded with what each is in the Inbox for now, read
+// afresh, so that its session saying the same again is nothing new.
+func setAside(w world, names ...string) {
+	keys := map[string]bool{}
 	for _, n := range names {
-		if n != "" && st.Snoozed[n] < until {
-			st.Snoozed[n] = until
+		if _, isPR := prKey(n); isPR {
+			n = strings.ToLower(n)
+		}
+		if n != "" {
+			keys[n] = true
 		}
 	}
-	_ = st.save(statePath)
+	now := time.Now()
+	var with []row
+	gh, _ := loadGitHub()
+	stamps, stagedIn, staged = memo[stagedMark]{}, memo[bool]{}, memo[bool]{}
+	if rs, err := w.fast(now, loadProjects(w.root), gh); err == nil {
+		for _, r := range rs {
+			if keys[handledKey(r)] {
+				with = append(with, r)
+				delete(keys, handledKey(r))
+			}
+		}
+	}
+	// One with no row now is recorded all the same, by its name alone.
+	for k := range keys {
+		r := row{Kind: "session", Workspace: k}
+		if _, isPR := prKey(k); isPR {
+			r = row{Kind: "github", PR: k}
+		}
+		with = append(with, r)
+	}
+	_ = markHandled(w.statePath, now, nil, with...)
+}
+
+// settleFor is how long a row is put by once a draft review was made for
+// it: long enough for the user to submit it in the browser and for
+// GitHub to be read again. One not submitted by then comes back.
+const settleFor = 2 * time.Minute
+
+// putBy puts rows out of the way for a moment, by name, without their
+// being dealt with.
+func putBy(statePath string, names ...string) {
+	_ = verifyLocked(statePath, func() error {
+		st, err := loadState(statePath)
+		if err != nil {
+			return err
+		}
+		if st.Snoozed == nil {
+			st.Snoozed = map[string]int64{}
+		}
+		until := time.Now().Add(settleFor).UnixMilli()
+		for _, n := range names {
+			if n != "" && st.Snoozed[n] < until {
+				st.Snoozed[n] = until
+			}
+		}
+		return st.save(statePath)
+	})
 }
 
 func indent(s string) string {
@@ -883,7 +942,29 @@ const overtakenMark = ".overtaken-by-your-review"
 // reviewSettled reports whether a staged review's folder is one ws no
 // longer offers: created on GitHub, or overtaken.
 func reviewSettled(dir string) bool {
-	return exists(dir, createdMark) || exists(dir, overtakenMark)
+	// By the name alone: a link of that name is a mark too, and is never
+	// followed.
+	for _, mark := range []string{createdMark, overtakenMark} {
+		if _, err := os.Lstat(filepath.Join(dir, mark)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// writeMark leaves a mark in a staged review's folder. The folder is a
+// session's to write: the mark is made new, and never through a link the
+// session left under its name.
+func writeMark(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(text); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // stagedAt is when a staged review was last written: its newest file.

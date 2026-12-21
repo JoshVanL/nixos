@@ -471,6 +471,13 @@ func stepOf(r row, kids []row, root string) string {
 		return said
 	case r.Eff == "asking" || r.State == "waiting" || r.Stage == "Claude has a question":
 		return "decide"
+	case r.Kind == "github" && r.Back && slices.ContainsFunc(kids, func(k row) bool { return k.Kind != "github" && needsUser(k.Level) && k.Do != "" }):
+		// Back for what its session asks: the step is the session's.
+		for _, k := range kids {
+			if k.Kind != "github" && needsUser(k.Level) && k.Do != "" {
+				return stepOf(k, nil, root)
+			}
+		}
 	case r.Staged || slices.ContainsFunc(kids, func(k row) bool { return k.Staged }):
 		return "post"
 	case r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && root != "" && hasStaged(filepath.Join(root, r.Workspace)):
@@ -625,6 +632,11 @@ func (s screen) inbox(rs []row, footer []string) (lines []string, rowOf []int) {
 			groups = append(groups, group[i])
 		}
 		lines[0] = s.groupHead(groups)
+	}
+	// What was dealt with today is said, so that a short list is seen to
+	// be short for that, and how to get the last one back.
+	if n := dealtToday(rs, s.now); n > 0 {
+		lines[0] += s.paint(dim, fmt.Sprintf("  ·  %d dealt with today (u brings the last back)", n))
 	}
 	numW := len(fmt.Sprint(len(top)))
 	nameW += actW + 2

@@ -508,17 +508,21 @@ var commandsFile = regexp.MustCompile(`(?i)\b(run|execute|follow|paste)\s+(the\s
 // checkStep refuses a status whose step the user could not carry out
 // from its row: each is something they then had to open the session and
 // ask about.
+// hostStep reports whether a next step is a command of ws the user runs
+// on the host, written out: a decision that needs no question.
+func hostStep(next string) bool {
+	return strings.HasPrefix(strings.TrimSpace(next), "ws ")
+}
+
 func checkStep(dir, state, step, line, next string, manager bool) error {
 	// What its own workspace has staged, as far as a sandbox can tell:
 	// which of its drafts for Linear will be offered is known on the host
 	// alone, so any draft counts.
 	own := func() bool { return stagedForGitHub(dir) || len(pendingLinear(dir)) > 0 }
-	// A step the user takes on the host, written out: no question needed.
-	hostStep := strings.HasPrefix(strings.TrimSpace(next), "ws ")
 	switch {
 	case step == "post" && manager && exists(dir, "PROJECT.md") && !own():
 		return fmt.Errorf("--do post is for what your own workspace has staged, and it has nothing: a review or replies a task staged are on that task's row already, with its own step. Say where the project stands instead:\n  ws status waiting \"<what it waits on, and who has it>\" --on other")
-	case step == "decide" && !hostStep && !strings.Contains(line+" "+next, "?"):
+	case step == "decide" && !hostStep(next) && !strings.Contains(line+" "+next, "?"):
 		return fmt.Errorf("--do decide needs the question: put it in the line, ending in a question mark, with your recommendation and what each answer leads to in --next. The user answers from their list, without opening your session")
 	case (state == "blocked" || state == "review" || state == "asking") && commandsFile.MatchString(next):
 		return fmt.Errorf("do not send the user to a file of commands to run by hand. What is to be pushed goes through ws (--do push --push ...). A step only they can take is one command, written out in --next; when there are several, the first, and the rest once it is done")

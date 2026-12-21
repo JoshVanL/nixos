@@ -25,6 +25,15 @@ type ghItem struct {
 	State   string    `json:"state"` // review, reply, ci-fail or re-review
 	Reason  string    `json:"reason"`
 	Since   time.Time `json:"since"`
+	// For the Inbox (handled.go): a bot asked for the review; the user's
+	// last review approved; the author pushed since it; and when the user
+	// last did anything on it.
+	Bot      bool      `json:"bot,omitempty"`
+	Approved bool      `json:"approved,omitempty"`
+	Commits  bool      `json:"commits,omitempty"`
+	MineAt   time.Time `json:"mine_at,omitzero"`
+	// When the user last approved it or requested changes.
+	SettledAt time.Time `json:"settled_at,omitzero"`
 }
 
 // myPR is one of the user's own pull requests, open or not, for projects.
@@ -435,6 +444,31 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 		return func(a ghActor) bool { return !strings.EqualFold(a.Login, me) && !isBot(a) }
 	}
 	lastCommit := func(pr ghPR) (time.Time, string) { return pr.newest() }
+	// mark notes, on the item just added for a pull request the user
+	// reviewed, how their review stands.
+	mark := func(pr ghPR, commits bool, mineAt time.Time) {
+		n := len(items)
+		if n == 0 || items[n-1].URL != pr.URL {
+			return
+		}
+		// The user's last review that settles something: one that only
+		// comments leaves an approval standing.
+		var last time.Time
+		state := ""
+		for _, r := range pr.Reviews.Nodes {
+			if strings.EqualFold(r.Author.Login, reviewed.Data.Viewer.Login) && (r.State == "APPROVED" || r.State == "CHANGES_REQUESTED" || r.State == "DISMISSED") && r.SubmittedAt.After(last) {
+				last, state = r.SubmittedAt, r.State
+			}
+		}
+		it := &items[n-1]
+		it.Commits, it.MineAt = commits, mineAt
+		if state == "APPROVED" || state == "CHANGES_REQUESTED" {
+			it.SettledAt = last
+		}
+		// Approved, and that was their last word there: a question they
+		// asked afterwards is theirs to see answered.
+		it.Approved = state == "APPROVED" && !mineAt.After(last)
+	}
 
 	// Review requested from the user personally.
 	me := requested.Data.Viewer.Login
@@ -444,6 +478,7 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 		// the review they gave then, and must not date a new one of their
 		// team; one of another person, or of a bot, is not theirs at all.
 		since, reason := pr.UpdatedAt, "Review requested by @"+pr.Author.Login
+		bot := isBot(pr.Author)
 		var newest time.Time
 		for _, e := range pr.TimelineItems.Nodes {
 			byName, team := strings.EqualFold(e.RequestedReviewer.Login, me), e.RequestedReviewer.Typename == "Team"
@@ -451,12 +486,16 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 				continue
 			}
 			newest, since = e.CreatedAt, e.CreatedAt
+			bot = isBot(e.Actor)
 			reason = "Review requested by @" + e.Actor.Login
 			if team {
 				reason = "Review requested of your team by @" + e.Actor.Login
 			}
 		}
 		add(pr, "review", reason, since)
+		if n := len(items); n > 0 && items[n-1].URL == pr.URL && items[n-1].State == "review" {
+			items[n-1].Bot = bot
+		}
 	}
 
 	// The user's own pull requests: someone else spoke last, or CI fails.
@@ -490,8 +529,11 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 		switch {
 		case committed.After(mineAt) && !committed.Before(authorAt):
 			add(pr, "re-review", "New commits since your review", committed)
+			mark(pr, true, mineAt)
 		case authorAt.After(mineAt):
 			add(pr, "re-review", "@"+pr.Author.Login+" replied since your review", authorAt)
+			// Commits pushed before that reply are new to the user too.
+			mark(pr, committed.After(mineAt), mineAt)
 		}
 	}
 	return items

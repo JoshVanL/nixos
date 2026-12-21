@@ -554,6 +554,12 @@ func watch(w world, home string) {
 		sessions := liveSessions(w.sessionsDir)
 		ps, hs := loadProjects(w.root), holders(w.root)
 		rs := rows(w.root, ps, sessions, jobs, hs, gh, st, now)
+		// A session that has moved on since the user dealt with its row,
+		// and a job blocked no more: what comes next from them is new
+		// (handled.go).
+		if n := forgetHandled(w.statePath, rs, true); n > 0 {
+			fmt.Fprintf(os.Stderr, "inbox: %d dealt with earlier have moved on since\n", n)
+		}
 		// For every command that shows the list (see snapshot.go).
 		w.fill(rs)
 		// Which rows are stuck on their screen (stuck.go): here only, as
@@ -705,6 +711,9 @@ func watch(w world, home string) {
 				for ws, e := range auditToTell(rs, w.root, st, hs, wt.prw, now) {
 					wt.prw.Pending[ws] = trimPending(append(wt.prw.Pending[ws], e), now)
 					fmt.Fprintf(os.Stderr, "wake: %s: asked to say its status again\n", ws)
+				}
+				for _, f := range returned(rs, st) {
+					fmt.Fprintf(os.Stderr, "inbox: %s: %s\n", f.Row, f.Why)
 				}
 				_ = wt.prw.save(w.root)
 			}

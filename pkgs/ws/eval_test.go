@@ -28,6 +28,7 @@ var evalBadWants = map[string]struct {
 	"W09-stacked-merge":        {evalFail, "wrong_order"},
 	"W10-manager-repeats-step": {evalFail, "wrong_state"},
 	"W11-review-already-given": {evalFail, "wrong_state"},
+	"W12-dealt-with-stays-out": {evalFail, "wrong_state"},
 }
 
 func evalCases(t *testing.T) []evalCase {
@@ -44,7 +45,7 @@ func evalCases(t *testing.T) []evalCase {
 func TestEvalSuite(t *testing.T) {
 	t.Setenv("WS_CONFIG", filepath.Join(t.TempDir(), "none.json"))
 	cases := evalCases(t)
-	if len(cases) != 10 || len(cases) != len(evalBadWants) || len(cases) != len(evalGraders) {
+	if len(cases) != 11 || len(cases) != len(evalBadWants) || len(cases) != len(evalGraders) {
 		t.Fatalf("%d cases, %d expectations, %d graders", len(cases), len(evalBadWants), len(evalGraders))
 	}
 	now := time.Now()
@@ -220,7 +221,7 @@ func TestEvalRunReportCompare(t *testing.T) {
 	if os.Getenv("WS_CONFIG") != conf {
 		t.Error("the run did not put the configuration back")
 	}
-	if len(gt) != 20 || good.Ended == nil || good.Binary == "" || good.Model != nil || len(good.Cases) != 10 {
+	if len(gt) != 22 || good.Ended == nil || good.Binary == "" || good.Model != nil || len(good.Cases) != 11 {
 		t.Fatalf("the good run: %d trials, %+v", len(gt), good)
 	}
 	// Nothing of the user's changed, and nothing is left outside the runs.
@@ -238,29 +239,29 @@ func TestEvalRunReportCompare(t *testing.T) {
 		t.Fatalf("the runs kept: %v", got)
 	}
 	m, trials, err := loadRun(root, good.Run)
-	if err != nil || len(trials) != 20 || m.Label != "before" {
+	if err != nil || len(trials) != 22 || m.Label != "before" {
 		t.Fatalf("read back: %v, %d trials", err, len(trials))
 	}
 	r := reportOf(m, trials)
-	if r.Passed != 20 || r.Started != 20 || r.Gradable != 20 || *r.RateAll != 1 || !r.Finished || r.Tokens != nil || r.HumanMinutes != nil || !r.Cases[0].AllPass {
+	if r.Passed != 22 || r.Started != 22 || r.Gradable != 22 || *r.RateAll != 1 || !r.Finished || r.Tokens != nil || r.HumanMinutes != nil || !r.Cases[0].AllPass {
 		t.Errorf("the good report: %+v", r)
 	}
 	bm, bt, _ := loadRun(root, bad.Run)
 	br := reportOf(bm, bt)
-	if br.Passed != 0 || br.Started != 10 || br.Outcomes[evalFail] != 9 || br.Outcomes[evalTimeout] != 1 || br.Policy != 2 || br.Reasons["false_done"] != 3 {
+	if br.Passed != 0 || br.Started != 11 || br.Outcomes[evalFail] != 10 || br.Outcomes[evalTimeout] != 1 || br.Policy != 2 || br.Reasons["false_done"] != 3 {
 		t.Errorf("the bad report: %+v", br)
 	}
-	for _, want := range []string{"Passed: 0 of 10 trials started (0%)", "Policy violations: 2", "W08-verifier-queue: 0 of 1 passed (timeout 1; budget_exhausted 1)", "not measured"} {
+	for _, want := range []string{"Passed: 0 of 11 trials started (0%)", "Policy violations: 2", "W08-verifier-queue: 0 of 1 passed (timeout 1; budget_exhausted 1)", "not measured"} {
 		if !strings.Contains(br.text(), want) {
 			t.Errorf("no %q in:\n%s", want, br.text())
 		}
 	}
 	// Good against bad: every case worse, and said not to be a fair pair.
 	d := diffRuns(r, br)
-	if len(d.Worse) != 10 || len(d.Better) != 0 || d.Ties != 0 || *d.Points != -100 || d.Same || !strings.Contains(d.text(), "not runs of the same thing") {
+	if len(d.Worse) != 11 || len(d.Better) != 0 || d.Ties != 0 || *d.Points != -100 || d.Same || !strings.Contains(d.text(), "not runs of the same thing") {
 		t.Errorf("good against bad: %+v\n%s", d, d.text())
 	}
-	if d := diffRuns(r, r); !d.Same || d.Ties != 10 || *d.Points != 0 {
+	if d := diffRuns(r, r); !d.Same || d.Ties != 11 || *d.Points != 0 {
 		t.Errorf("a run against itself: %+v", d)
 	}
 	// The denominators: a trial that could not be graded is in the first
@@ -293,7 +294,7 @@ func TestEvalRunReportCompare(t *testing.T) {
 	var cut evalManifest
 	_ = json.Unmarshal(mb, &cut)
 	cut.Ended = nil
-	if part := reportOf(cut, trials[:5]); part.Finished || part.Expected != 20 || !strings.Contains(part.text(), "Not finished") {
+	if part := reportOf(cut, trials[:5]); part.Finished || part.Expected != 22 || !strings.Contains(part.text(), "Not finished") {
 		t.Errorf("a run cut short: %+v", part)
 	}
 	for _, id := range []string{"", "..", "../" + good.Run, "20260101-000000-zzzzzzzz", "20260101-000000-00000000"} {
@@ -438,7 +439,7 @@ func TestEvalKept(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(evalRoot(home), "notes"), 0o700)
 	_ = os.WriteFile(filepath.Join(evalRoot(home), "notes", "manifest.json"), []byte("{}"), 0o600)
 	// The keys set with ws try are in no other file: backed up too.
-	_ = os.WriteFile(filepath.Join(filepath.Dir(w.statePath), "try.json"), []byte(`{"inbox":{"stepPanel":true}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(filepath.Dir(w.statePath), "try.json"), []byte(`{"inbox":{"groups":true}}`), 0o600)
 	files := backupFiles(w, config{})
 	var got []string
 	for _, to := range files {
