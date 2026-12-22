@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
+    inherit (cfg) groups forkOwner forkNames ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     evals.live = { inherit (cfg.evals.live) enable maxTokens trials reserve; };
@@ -154,6 +154,17 @@ in {
       default = "";
       example = "joshvanl";
       description = "GitHub account whose forks get a `fork` remote on each clone. Empty for none.";
+    };
+
+    forkNames = mkOption {
+      type = types.attrsOf types.str;
+      default = { };
+      example = { "octo/docs" = "octo-docs"; };
+      description = ''
+        What your fork of a repository is called, by upstream (`owner/name`),
+        where that is not the upstream's own name. Used for the `fork` remote
+        of a new clone, and by `ws push` for a clone made before.
+      '';
     };
 
     wakeSessions = mkOption {

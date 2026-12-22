@@ -30,6 +30,7 @@ type config struct {
 	IdleStopHours         float64             `json:"idleStopHours"`         // hours at its prompt after which a session is stopped (idle.go); 0 for never
 	MaxLive               int                 `json:"maxLive"`               // sandboxes that run at once; 0 for no limit
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
+	ForkNames             map[string]string   `json:"forkNames"`             // by upstream (owner/name): what the fork is called, where that is not the upstream's name
 	WakeSessions          bool                `json:"wakeSessions"`          // tell sessions when their pull requests change (events.go)
 	Phone                 phoneConfig         `json:"phone"`                 // the list and its notifications on the user's phone (serve.go, notify.go)
 	ReviewAuthors         []string            `json:"reviewAuthors"`         // GitHub logins whose pull requests count as asked of the user when a review is requested of one of their teams

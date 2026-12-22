@@ -298,6 +298,11 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		}
 	}
 	w.URL = strings.TrimSpace(string(url))
+	// A fork that is not called as its upstream is (forkNames), in a
+	// clone made before that was known.
+	if origin, e := w.in("config", "--get", "remote.origin.url"); e == nil {
+		w.URL = forkFixed(loadConfig(), strings.TrimSpace(string(origin)), w.URL)
+	}
 	if !pushURL.MatchString(w.URL) {
 		return w, fmt.Errorf("%s: remote %q is at %q, which is not a repository on GitHub: ws does not push there", p.Clone, p.Remote, plain(w.URL))
 	}

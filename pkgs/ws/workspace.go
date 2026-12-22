@@ -128,8 +128,8 @@ func workspace(cfg config, root, name string, repos []string) (string, error) {
 				clone = append(clone, "-c", kv[0]+"="+kv[1])
 			}
 			steps := [][]string{append(clone, "--no-single-branch", "--depth", "1", "https://github.com/"+repo, repodir)}
-			if cfg.ForkOwner != "" && owner != cfg.ForkOwner {
-				steps = append(steps, []string{"-C", repodir, "remote", "add", "fork", "git@github.com:" + cfg.ForkOwner + "/" + reponame + ".git"})
+			if fork := forkOf(cfg, repo); fork != "" {
+				steps = append(steps, []string{"-C", repodir, "remote", "add", "fork", fork})
 			}
 			for _, s := range steps {
 				fmt.Fprintf(os.Stderr, ">> git %s\n", strings.Join(s, " "))
@@ -230,3 +230,40 @@ func httpsConfig(cfg config, owner string) [][2]string {
 
 // envName is a name that is safe to put in a shell snippet.
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// forkOf is the address of the user's fork of a repository (owner/name),
+// for its "fork" remote: "" with no forks configured, or for a repository
+// that is the user's own. A fork has its upstream's name unless the
+// configuration says what it is called (forkNames).
+func forkOf(cfg config, repo string) string {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || cfg.ForkOwner == "" || strings.EqualFold(owner, cfg.ForkOwner) {
+		return ""
+	}
+	for up, called := range cfg.ForkNames {
+		if strings.EqualFold(up, repo) && called != "" {
+			name = called
+		}
+	}
+	return "git@github.com:" + cfg.ForkOwner + "/" + name + ".git"
+}
+
+// onGitHub reads the owner and name out of a repository's address.
+var onGitHub = regexp.MustCompile(`^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$`)
+
+// forkFixed is the address to push to for a clone's remote at url, whose
+// origin is at origin. It is url, but for a clone made before its fork's
+// own name was configured: its remote still says the fork is called as
+// the upstream is, and that is put right here, since the remote in the
+// clone is not ws's to rewrite.
+func forkFixed(cfg config, origin, url string) string {
+	o, u := onGitHub.FindStringSubmatch(origin), onGitHub.FindStringSubmatch(url)
+	if o == nil || u == nil {
+		return url
+	}
+	fork := forkOf(cfg, o[1]+"/"+o[2])
+	if fork == "" || !strings.EqualFold(u[1], cfg.ForkOwner) || !strings.EqualFold(u[2], o[2]) {
+		return url
+	}
+	return fork
+}
