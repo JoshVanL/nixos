@@ -2580,6 +2580,20 @@ Nothing is posted or pushed without your y at this terminal.`,
 				if all {
 					return fmt.Errorf("%s has nothing staged by its tasks (or is no project)", r.Name())
 				}
+				// A row whose step cannot be carried out from here: ws asks
+				// its session to say it properly, so that the user does not
+				// have to open it and ask. The row is out of the Inbox until
+				// it has answered.
+				if f, ok := faultOf(rs, r, root); ok {
+					err := askAgain(statePath, r.Workspace, f, time.Now(), func(text string) error {
+						return send(root, sessionsDir, home, target(r), text)
+					})
+					if err == nil {
+						fmt.Printf("%s%s%s: %s.\nIts session is asked to say what it needs. The row is out of the Inbox until it has answered, and comes back by itself.\n", bold, r.Name(), reset, f.Why)
+						return nil
+					}
+					fmt.Printf("%sIts session could not be asked (%s).%s\n", dim, err, reset)
+				}
 				// What there is to read, decide or look at is shown first
 				// (steppanel.go); the session is opened only when asked.
 				{
@@ -2733,7 +2747,7 @@ colour, so that nothing in a file can hide part of a line.
 
 Afterwards the session is told what was pushed, and how to line its clone up
 with it. When the session named nothing to push, this says so and what it
-gave as your next step.`,
+gave as your next step, and asks the session to name it.`,
 			Args:              cobra.ExactArgs(1),
 			ValidArgsFunction: holderNames,
 			RunE: func(c *cobra.Command, args []string) error {
@@ -2753,7 +2767,16 @@ gave as your next step.`,
 					if d.Next != "" {
 						fmt.Printf("Its next step for you: %s\n", d.Next)
 					}
-					fmt.Printf("Ask it to: ws send %s 'say what to push with ws status --do push --push ...'\nOr do it by hand there: ws cd %s (or t on its row in the list)\n", name, name)
+					// Asked for the user, not left to them.
+					f := auditFinding{Row: name, Step: "push", Why: "it says push and names nothing to push"}
+					if d.Do != "push" {
+						f.Why = "the user asked to push its work, and it names nothing to push"
+					}
+					if err := askAgain(statePath, name, f, time.Now(), func(text string) error { return send(root, sessionsDir, home, name, text) }); err != nil {
+						fmt.Printf("Its session could not be asked (%s). By hand: ws cd %s (or t on its row in the list)\n", err, name)
+						return nil
+					}
+					fmt.Println("Its session is asked to say what to push. The row is out of the Inbox until it has answered, and comes back by itself.")
 					return nil
 				}
 				sc, err := scriptOf(c)
@@ -3429,6 +3452,9 @@ type state struct {
 	// undo.
 	Handled     map[string]handledAt `json:"handled,omitempty"`
 	LastHandled []string             `json:"last_handled,omitempty"`
+	// When ws last asked a workspace's session, on the user's Enter, to
+	// say what it needs (audit.go, askAgain), Unix milliseconds.
+	Asked map[string]int64 `json:"asked,omitempty"`
 	// Set by rows from the configuration, not kept: whether sessions are
 	// told of changes on their pull requests.
 	wakes       bool

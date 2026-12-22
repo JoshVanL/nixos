@@ -48,6 +48,10 @@ func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 			why = "every wave has merged: nothing is left to do"
 		case commandsFile.MatchString(r.NextStep):
 			why = "it sends you to a file of commands to run by hand"
+		case own && r.Do == "push" && len(r.Push) == 0:
+			why = "it says push and names nothing to push"
+		case own && r.Do == "post" && step != "post":
+			why = "it says post and nothing is staged to post"
 		case step == "look" && r.Kind == "session" && r.Eff == "":
 			why = "its session did not say what it needs"
 		case step == "look" && r.Kind != "github":
@@ -56,8 +60,6 @@ func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 			why = "it asks for a decision and says no question"
 		case step == "read" && own && fileIn(root, r.Workspace, r.NextStep+" "+r.Line) == "":
 			why = "it has something to read and names no file that is there"
-		case step == "push" && own && len(r.Push) == 0:
-			why = "it says push and names nothing to push"
 		case (step == "merge" || step == "ci") && stepPR(step, r, kids) == "":
 			why = "it names no pull request to open"
 		case doCommand(step, r, kids) == nil && step != "remind":
@@ -183,6 +185,10 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 			at = r.Since
 		}
 		key := f.Why + " @" + at.UTC().Format(time.RFC3339)
+		// Asked a moment ago on the user's Enter (askAgain): not twice.
+		if now.Sub(time.UnixMilli(st.Asked[ws])) < unclearFor {
+			continue
+		}
 		if t, ok := prw.AuditTold[ws]; ok && (t.Key == key || now.Sub(time.UnixMilli(t.At)) < auditEvery) {
 			continue
 		}
@@ -190,7 +196,7 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 			prw.AuditTold = map[string]auditTold{}
 		}
 		prw.AuditTold[ws] = auditTold{Key: key, At: now.UnixMilli()}
-		out[ws] = prEvent{PR: ws, At: now, Note: true, What: "Your row in the user's list cannot be carried out from the list: " + f.Why + ". They act on a row without opening your session, so say your status again with `ws status` so that it is enough: " + auditHint(f) + " If nothing is left for them to do, say `waiting` (with what you wait on) or `done`."}
+		out[ws] = prEvent{PR: ws, At: now, Note: true, What: auditText(f)}
 	}
 	return out
 }
@@ -204,10 +210,71 @@ func auditHint(f auditFinding) string {
 		return "with `--do decide`, put the question in the line, ending in a question mark, and your recommendation in `--next`. If it is not a decision but something to do on GitHub, name the pull request with `--pr` and use `--do ci` or `--do merge`, with the one thing to do in `--next`."
 	case strings.Contains(f.Why, "names no file"):
 		return "with `--do read`, name the file in `--next` by its path from the top of your workspace, and check that it is there."
+	case strings.Contains(f.Why, "nothing is staged to post"):
+		return "`ws post` finds nothing of yours left to post: a review already created on GitHub and replies already posted are done, and are not offered again. If something is still to post, stage it again (a new review folder, or a replies file with what is left) and say so with `--do post`; if what is left is another step, say that one."
 	case strings.Contains(f.Why, "nothing to push"):
 		return "with `--do push`, name each clone to push with `--push clone=...,remote=...,branch=...,message=...`."
 	case strings.Contains(f.Why, "no pull request"):
 		return "name the pull request with `--pr owner/repo#n`."
 	}
 	return "say where you stand (`ws status --help` explains the states), with the step it leaves them in `--do`."
+}
+
+// auditText is what a session is told of its row's fault.
+func auditText(f auditFinding) string {
+	return "Your row in the user's list cannot be carried out from the list: " + f.Why + ". They act on a row without opening your session, so say your status again with `ws status` so that it is enough: " + auditHint(f) + " If nothing is left for them to do, say `waiting` (with what you wait on) or `done`."
+}
+
+// askable reports whether a fault leaves Enter with nothing to carry out
+// but opening the session to ask it: those ws asks about by itself.
+func askable(f auditFinding) bool {
+	for _, s := range []string{"nothing to push", "nothing is staged to post", "names no step", "did not say what it needs"} {
+		if strings.Contains(f.Why, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// faultOf is the fault of a row that is the user's turn, if it has one
+// ws can ask its session about: a session's own row, not open in a
+// window (what is sent would be typed into the user's line).
+func faultOf(rs []row, r row, root string) (auditFinding, bool) {
+	if r.Kind == "github" || r.Workspace == "" || filepath.IsAbs(r.Workspace) || r.Attached || r.State == "busy" || r.Raised {
+		return auditFinding{}, false
+	}
+	found, _ := auditRows(rs, root)
+	for _, f := range found {
+		if f.Row == r.Name() && !f.Held && askable(f) {
+			return f, true
+		}
+	}
+	return auditFinding{}, false
+}
+
+// askAgain asks a row's session, for the user, to say what it needs so
+// that the row can be carried out, and notes when: the row is out of the
+// Inbox until it has answered, or for unclearFor if it does not
+// (hideUnclear). tell sends to the session, starting it if ws stopped it.
+func askAgain(statePath, ws string, f auditFinding, now time.Time, tell func(text string) error) error {
+	if err := tell("[ws] " + auditText(f)); err != nil {
+		return err
+	}
+	return verifyLocked(statePath, func() error {
+		st, err := loadState(statePath)
+		if err != nil {
+			return err
+		}
+		if st.Asked == nil {
+			st.Asked = map[string]int64{}
+		}
+		// Those long past are dropped with it.
+		for k, at := range st.Asked {
+			if now.Sub(time.UnixMilli(at)) > 2*auditEvery {
+				delete(st.Asked, k)
+			}
+		}
+		st.Asked[ws] = now.UnixMilli()
+		return st.save(statePath)
+	})
 }

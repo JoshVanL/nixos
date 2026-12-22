@@ -52,7 +52,7 @@ func TestPhoneAct(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	now := time.Now()
 	writeSnapshot(snapshot{At: now, Rows: []row{
-		{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Declared: "blocked", Do: "push", Line: "fix staged", Workspace: "proj", Sandbox: "proj", Since: now},
+		{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Declared: "blocked", Do: "push", Push: []pushSpec{{Clone: "r", Remote: "fork", Branch: "b"}}, Line: "fix staged", Workspace: "proj", Sandbox: "proj", Since: now},
 		{Kind: "session", SessionID: "q", Level: act, State: "waiting", Eff: "asking", Workspace: "asks", Sandbox: "asks", Since: now},
 	}})
 	var ran [][]string

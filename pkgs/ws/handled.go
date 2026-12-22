@@ -249,7 +249,7 @@ func settleRow(r *row, rs []row, st state, now time.Time) {
 // row changed.
 func hideUnclear(rs []row, root string, st state, now time.Time) bool {
 	// Only where sessions are told things at all: else nobody asks.
-	if !st.wakes {
+	if !st.wakes && len(st.Asked) == 0 {
 		return false
 	}
 	found, _ := auditRows(rs, root)
@@ -264,7 +264,13 @@ func hideUnclear(rs []row, root string, st state, now time.Time) bool {
 		// requests is listed for those.
 		// Nor one that already left news unanswered, or is stuck on its
 		// screen: asking it once more is no help, and it is to be seen.
-		if r.Kind != "session" || r.Raised || r.Lead || r.Attached || !reachable(*r, st) || r.State == "busy" || r.Eff == "stalled" || r.Stuck != nil || r.Cause.At.IsZero() || now.Sub(r.Cause.At) >= unclearFor {
+		if r.Kind == "github" || r.Raised || r.Lead || r.Attached || r.State == "busy" {
+			continue
+		}
+		// Asked a moment ago on the user's Enter (askAgain): out until it
+		// has answered, however old its status is.
+		asked := r.Workspace != "" && now.Sub(time.UnixMilli(st.Asked[r.Workspace])) < unclearFor
+		if !asked && (!st.wakes || r.Kind != "session" || !reachable(*r, st) || r.Eff == "stalled" || r.Stuck != nil || r.Cause.At.IsZero() || now.Sub(r.Cause.At) >= unclearFor) {
 			continue
 		}
 		r.Level, r.Unclear = quiet, f.Why

@@ -467,6 +467,11 @@ func stepOf(r row, kids []row, root string) string {
 	if said == "post" && root != "" && r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && !r.Staged && !hasStaged(filepath.Join(root, r.Workspace)) {
 		said = ""
 	}
+	// A push with nothing named to push cannot be carried out, whoever
+	// says it: the step is worked out from what there is.
+	if said == "push" && len(r.Push) == 0 && r.Kind != "github" {
+		said = ""
+	}
 	switch {
 	case r.Kind == "reminder":
 		return "remind"
@@ -502,8 +507,6 @@ func stepOf(r row, kids []row, root string) string {
 		return "fix"
 	case r.Kind == "github" && (r.Stage == "not started" || r.Stage == "nothing staged" || (r.Stage == "" && (r.State == "review" || r.State == "re-review"))):
 		return "review"
-	case r.Kind != "github" && (r.Eff == "blocked" || r.Eff == "review") && holdsWork(r.Workspace):
-		return "push"
 	}
 	return "look"
 }

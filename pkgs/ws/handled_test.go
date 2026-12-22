@@ -470,3 +470,73 @@ func TestCIKnownFromWhatItWasTold(t *testing.T) {
 		t.Errorf("a job of the control session: %v", got)
 	}
 }
+
+// A push with nothing named to push is no step: the row is at fault, by
+// what its session said, and Enter has ws ask the session by itself.
+// Asked, the row is out of the Inbox until it answers, or for an hour.
+func TestAskedByItself(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), ".ws", "state.json")
+	mk := func(do string) []row {
+		rs := []row{{Kind: "session", Workspace: "fix", Sandbox: "fix", State: "idle", Eff: "review", Declared: "review", Do: do, Line: "fix staged", DeclaredAt: now.Add(-5 * time.Hour), Since: now.Add(-5 * time.Hour)}}
+		rs[0].Cause = causeOf(rs[0], root)
+		classify(rs, state{}, now)
+		return rs
+	}
+	for do, why := range map[string]string{"push": "it says push and names nothing to push", "post": "it says post and nothing is staged to post"} {
+		rs := mk(do)
+		if got := stepOf(rs[0], nil, root); got != "look" {
+			t.Errorf("%s with nothing for it: step %s", do, got)
+		}
+		f, ok := faultOf(rs, rs[0], root)
+		if !ok || f.Why != why {
+			t.Errorf("%s: fault %+v, %v", do, f, ok)
+		}
+	}
+	named := mk("push")
+	named[0].Push = []pushSpec{{Clone: "r", Remote: "fork", Branch: "b"}}
+	if got := stepOf(named[0], nil, root); got != "push" {
+		t.Errorf("a push that names its clone: step %s", got)
+	}
+	if _, ok := faultOf(named, named[0], root); ok {
+		t.Error("a push that names its clone is at fault")
+	}
+	// One open in a window is not typed into.
+	open := mk("push")
+	open[0].Attached = true
+	if _, ok := faultOf(open, open[0], root); ok {
+		t.Error("asked though it is open in a window")
+	}
+
+	rs := mk("push")
+	f, _ := faultOf(rs, rs[0], root)
+	var told []string
+	if err := askAgain(path, "fix", f, now, func(text string) error { told = append(told, text); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 || !strings.Contains(told[0], "names nothing to push") || !strings.Contains(told[0], "--push clone=") {
+		t.Fatalf("told: %q", told)
+	}
+	st, _ := loadState(path)
+	// Its status is hours old, and nobody is told things by the watcher:
+	// it is out all the same, for having been asked.
+	if !hideUnclear(rs, root, st, now.Add(time.Minute)) || needsUser(rs[0].Level) {
+		t.Errorf("asked a minute ago: %s", rs[0].Level)
+	}
+	if got := auditToTell(mk("push"), root, state{Asked: st.Asked, Idled: map[string]idled{"fix": {}}, wakes: true}, nil, &prWatch{}, now.Add(time.Minute)); len(got) != 0 {
+		t.Errorf("asked twice: %+v", got)
+	}
+	rs = mk("push")
+	if hideUnclear(rs, root, st, now.Add(2*time.Hour)) || !needsUser(rs[0].Level) {
+		t.Errorf("no answer in two hours: %s", rs[0].Level)
+	}
+	// A session that could not be told leaves nothing noted.
+	other := filepath.Join(t.TempDir(), ".ws", "state.json")
+	if err := askAgain(other, "fix", f, now, func(string) error { return os.ErrNotExist }); err == nil {
+		t.Error("no error for a session that was not told")
+	}
+	if st, _ := loadState(other); len(st.Asked) != 0 {
+		t.Errorf("noted though not told: %+v", st.Asked)
+	}
+}

@@ -74,7 +74,7 @@ func TestPhoneLook(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv("WS_CONFIG", conf)
 	now := time.Now()
-	rows := []row{{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Line: "cannot push", Do: "push", Workspace: "proj", Sandbox: "proj", Since: now}}
+	rows := []row{{Kind: "session", SessionID: "a", Level: act, State: "idle", Eff: "blocked", Line: "cannot push", Do: "push", Push: []pushSpec{{Clone: "r", Remote: "fork", Branch: "b"}}, Workspace: "proj", Sandbox: "proj", Since: now}}
 	writeSnapshot(snapshot{At: now, Rows: rows})
 	s := &server{w: world{root: root, statePath: filepath.Join(root, "state.json")}, token: "tok", run: func(args ...string) (string, error) { return "", nil }}
 	h := s.handler()

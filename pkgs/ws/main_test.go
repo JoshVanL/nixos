@@ -3094,7 +3094,7 @@ func TestInboxView(t *testing.T) {
 		// What sessions said, newer than the rest: the step decides.
 		{Kind: "session", SessionID: "s1", Level: turn, State: "idle", Eff: "review", Workspace: "newer-post", Do: "post", Line: "dapr/dapr#7: request changes, 3 comments", Since: ago(5)},
 		{Kind: "session", SessionID: "s2", Level: turn, State: "idle", Eff: "review", Workspace: "older-post", Do: "post", Line: "6 replies", Since: ago(50)},
-		{Kind: "session", SessionID: "s3", Level: act, State: "idle", Eff: "blocked", Workspace: "to-push", Do: "push", Line: "PR 12 (the fix): CI fix staged", Since: ago(500)},
+		{Kind: "session", SessionID: "s3", Level: act, State: "idle", Eff: "blocked", Workspace: "to-push", Do: "push", Push: []pushSpec{{Clone: "r", Remote: "fork", Branch: "b"}}, Line: "PR 12 (the fix): CI fix staged", Since: ago(500)},
 		{Kind: "session", SessionID: "s4", Level: act, State: "idle", Eff: "blocked", Workspace: "to-merge", Do: "merge", Line: "green and approved", Since: ago(4)},
 		// Staged on disk, and its session did not say: worked out.
 		{Kind: "github", Level: turn, State: "re-review", PR: "o/r#5", Staged: true, Stage: "draft ready", Since: ago(9)},
