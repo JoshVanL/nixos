@@ -90,6 +90,15 @@ func findStagedReview(workspace, num string) (stagedReview, bool) {
 // create makes the review on GitHub without an event, which leaves it
 // pending: a draft only its author sees until they submit it.
 func (rv stagedReview) create(repo, num string) error {
+	// Nothing of it names Claude as an author or links to a session.
+	if err := attributionIn("the review's summary", rv.Body); err != nil {
+		return err
+	}
+	for _, c := range rv.Comments {
+		if err := attributionIn(fmt.Sprintf("the review's comment on %s:%d", c.Path, c.Line), c.Body); err != nil {
+			return err
+		}
+	}
 	var pr struct {
 		Head struct {
 			SHA string `json:"sha"`

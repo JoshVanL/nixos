@@ -540,3 +540,30 @@ func TestAskedByItself(t *testing.T) {
 		t.Errorf("noted though not told: %+v", st.Asked)
 	}
 }
+
+// What a workspace has left to post, by pull request, in the order it is
+// drafted in: what ws push goes on to once all is pushed.
+func TestLeftToPost(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "sandbox", "workspace")
+	dir := filepath.Join(root, "fix")
+	_ = os.MkdirAll(dir, 0o755)
+	if got := leftToPost(dir); len(got) != 0 {
+		t.Fatalf("nothing drafted: %v", got)
+	}
+	text := "https://github.com/o/r/pull/7#discussion_r11\nrenamed\n\nhttps://github.com/o/r/pull/7\nplease look again\n\nhttps://github.com/o/s/pull/9#discussion_r12\ndone\n"
+	if err := os.WriteFile(filepath.Join(dir, "replies-r-7.md"), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := leftToPost(dir)
+	if len(got) != 2 || got[0] != "o/r#7" || got[1] != "o/s#9" {
+		t.Fatalf("drafted for two: %v", got)
+	}
+	// One posted is not gone through again.
+	ds, _ := pendingDrafts(dir, "o/s#9")
+	if err := markPosted(dir, ds...); err != nil {
+		t.Fatal(err)
+	}
+	if got := leftToPost(dir); len(got) != 1 || got[0] != "o/r#7" {
+		t.Errorf("after one was posted: %v", got)
+	}
+}

@@ -478,6 +478,8 @@ func (n linearNote) refusal(ws string, allowed []tie, states bool) string {
 		return fmt.Sprintf("%s is not linked to %s or its project. If it is the same work: ws link %s %s", n.To.URL, ws, ws, n.To.URL)
 	case len([]rune(n.Body)) > linearText:
 		return fmt.Sprintf("it is longer than %d characters", linearText)
+	case attributed(n.Body) != "":
+		return "it names Claude as an author or links to a session, which nothing posted in your name does"
 	case unprintable(n.Body):
 		return "it holds characters that do not show (control or direction codes)"
 	case n.Op != "":

@@ -513,6 +513,10 @@ func ciKnown(root, ws string, d declared) bool {
 	return false
 }
 
+// labelsByHand matches a next step that has the user add labels to a
+// pull request themselves, which ws does for them (openpr.go).
+var labelsByHand = regexp.MustCompile(`(?i)\badd(ing)? (the |these |those |its )?(backport )?labels?\b`)
+
 // commandsFile matches a next step that sends the user to a file of
 // commands to run by hand.
 var commandsFile = regexp.MustCompile(`(?i)\b(run|execute|follow|paste)\s+(the\s+)?(\d+\s+)?(commands?|steps|instructions)\s+(in|from)\s+\S+\.(md|sh|txt)\b`)
@@ -536,6 +540,8 @@ func checkStep(dir, state, step, line, next string, manager bool) error {
 		return fmt.Errorf("--do post is for what your own workspace has staged, and it has nothing: a review or replies a task staged are on that task's row already, with its own step. Say where the project stands instead:\n  ws status waiting \"<what it waits on, and who has it>\" --on other")
 	case step == "decide" && !hostStep(next) && !strings.Contains(line+" "+next, "?"):
 		return fmt.Errorf("--do decide needs the question: put it in the line, ending in a question mark, with your recommendation and what each answer leads to in --next. The user answers from their list, without opening your session")
+	case (state == "blocked" || state == "review") && labelsByHand.MatchString(next):
+		return fmt.Errorf("do not ask the user to add labels by hand: name them in the pull request's file, on the line after its title, as \"labels: <label>, <label>\". ws adds them once the pull request is open, and to one that is open already (--push ...,pr=<file>,into=<owner/repo>)")
 	case (state == "blocked" || state == "review" || state == "asking") && commandsFile.MatchString(next):
 		return fmt.Errorf("do not send the user to a file of commands to run by hand. What is to be pushed goes through ws (--do push --push ...). A step only they can take is one command, written out in --next; when there are several, the first, and the rest once it is done")
 	}

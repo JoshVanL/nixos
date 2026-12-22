@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -363,8 +364,8 @@ func quote(s string, n int) string {
 }
 
 // post walks the user through what was drafted for a pull request and posts
-// what they confirm.
-func post(w world, name string, sc *script) error {
+// what they confirm. from names workspaces to look in first.
+func post(w world, name string, sc *script, from ...string) error {
 	// A workspace, and no pull request: what it drafted for Linear.
 	if _, isPR := prKey(name); !isPR {
 		if ws := strings.TrimRight(name, "/"); plainWorkspace(ws) && dirID(filepath.Join(w.root, ws)) != "" {
@@ -404,9 +405,14 @@ func post(w world, name string, sc *script) error {
 		return ask(prompt)
 	}
 	posted := 0
+	// What was refused for naming Claude as an author or linking to a
+	// session (attribution.go): its session is told, to put it right.
+	var carried []string
 
-	// Replies and comments a session drafted in the workspace.
-	var places []string
+	// Replies and comments a session drafted in the workspace: the one
+	// the caller names first (from), then the one the pull request
+	// belongs to.
+	places := slices.Clone(from)
 	if dir, err := pathOf(w, pr); err == nil {
 		places = append(places, workspaceOf(w.root, dir))
 	}
@@ -445,7 +451,14 @@ func post(w world, name string, sc *script) error {
 	// Once something was posted, its session is told, so that it says where
 	// things stand now and the row leaves the list.
 	defer func() {
-		if posted == 0 || wsName == "" {
+		if wsName == "" {
+			return
+		}
+		if len(carried) > 0 {
+			home, _ := os.UserHomeDir()
+			_ = send(w.root, w.sessionsDir, home, wsName, fmt.Sprintf("[ws] ws post refused what you drafted for %s: %s. Nothing that goes out in the user's name names Claude as an author or links to a session: take it out, and say with ws status when it is ready again.", pr, strings.Join(carried, "; ")))
+		}
+		if posted == 0 {
 			return
 		}
 		home, _ := os.UserHomeDir()
@@ -571,6 +584,18 @@ func post(w world, name string, sc *script) error {
 			case "o", "open":
 				return talk()
 			case "y", "yes":
+				if err := attributionIn("this reply", d.Body); err != nil {
+					fmt.Printf("%sNot posted: %s (e edits it here).%s\n", red, err, reset)
+					stepLeft("a reply was not posted")
+					if !slices.Contains(carried, err.Error()) {
+						carried = append(carried, err.Error())
+					}
+					if all {
+						all = false
+						show(i)
+					}
+					continue
+				}
 				var err error
 				if d.Thread != 0 {
 					err = ghJSON(nil, "-X", "POST", "-f", "body="+d.Body, fmt.Sprintf("repos/%s/pulls/%s/comments/%d/replies", repo, num, d.Thread))
@@ -707,6 +732,9 @@ func post(w world, name string, sc *script) error {
 		if a == "y" || a == "yes" {
 			if err := staged.create(repo, num); err != nil {
 				fmt.Printf("%sNot created: %s%s\n", red, err, reset)
+				if ae := (attributionErr{}); errors.As(err, &ae) {
+					carried = append(carried, err.Error())
+				}
 				stepLeft("the review was not created")
 			} else {
 				url := "https://github.com/" + repo + "/pull/" + num
@@ -1021,4 +1049,16 @@ func stagedAt(dir string) time.Time {
 		}
 	}
 	return newest
+}
+
+// leftToPost is the pull requests a workspace has replies or comments
+// left to post for, in the order they are drafted in.
+func leftToPost(dir string) []string {
+	var out []string
+	for _, d := range openDrafts(dir, "") {
+		if pr, ok := prKey(d.PR); ok && !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, pr) }) {
+			out = append(out, pr)
+		}
+	}
+	return out
 }

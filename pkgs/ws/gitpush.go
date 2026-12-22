@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -246,6 +247,10 @@ func (w pushWork) out(stdin string, args ...string) (string, error) {
 // to read.
 var pushRan [][]string
 
+// pushRefused is what the last push refused for naming Claude as an
+// author or linking to a session, for telling the session.
+var pushRefused []string
+
 // check validates a pushSpec against its workspace, makes the repository
 // to work from, stages what would be committed, and asks the remote what
 // it has. Every refusal is here, before anything is asked of the user. The
@@ -337,6 +342,9 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		w.Text = bytes.ReplaceAll(w.Text, []byte("\r\n"), []byte("\n"))
 		if control(string(w.Text), "\n\t") {
 			return w, fmt.Errorf("the message file %s has control characters in it, which a commit message has no use for", p.Message)
+		}
+		if err := attributionIn("the commit message "+p.Message, string(w.Text)); err != nil {
+			return w, err
 		}
 	}
 
@@ -582,6 +590,20 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	w.AheadAll, _ = strconv.Atoi(count)
 	list, _ := w.out("", append([]string{"log", "--oneline", "-n", strconv.Itoa(aheadShown)}, w.lacks...)...)
 	w.Ahead = nonEmptyLines([]byte(plain(list)))
+	// What it would send out as committed by the user: none of it names
+	// Claude as an author or links to a session (attribution.go). Commits
+	// of other people that a merge brings along are theirs.
+	me, _ := w.out("", "config", "--get", "user.email")
+	logs, _ := w.out("", append([]string{"log", "-n", "500", "--format=%h%x1f%ce%x1f%B%x1e"}, w.lacks...)...)
+	for _, c := range strings.Split(logs, "\x1e") {
+		f := strings.SplitN(strings.TrimSpace(c), "\x1f", 3)
+		if len(f) != 3 || (me != "" && !strings.EqualFold(f[1], me)) {
+			continue
+		}
+		if err := attributionIn("commit "+f[0]+" in "+p.Clone, f[2]); err != nil {
+			return w, err
+		}
+	}
 	return w, nil
 }
 
@@ -838,12 +860,20 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 		if spec.PR != "" {
 			if _, _, err := prText(workspace, spec.PR); err != nil {
 				fmt.Fprintf(out, "%sNot pushed: its pull request cannot be opened as written: %s%s\n", red, plain(err.Error()), reset)
+				if ae := (attributionErr{}); errors.As(err, &ae) {
+					pushRefused = append(pushRefused, plain(err.Error()))
+				}
 				failed++
 				continue
 			}
 		}
 		w, err := spec.check(workspace)
 		if err != nil {
+			w.cleanup()
+			// Its session is told, so that it puts the text right.
+			if ae := (attributionErr{}); errors.As(err, &ae) {
+				pushRefused = append(pushRefused, plain(err.Error()))
+			}
 			fmt.Fprintf(out, "%sNot pushed: %s%s\n", red, plain(err.Error()), reset)
 			failed++
 			continue

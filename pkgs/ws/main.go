@@ -2224,6 +2224,11 @@ With no arguments, print what was last said.`,
 						return fmt.Errorf("--push pr: %w (line 1 is \"# <title>\", the rest the description)", err)
 					}
 				}
+				// Nothing staged for the user to send out names Claude as an
+				// author or links to a session (attribution.go).
+				if err := stagedAttribution(dir, step, specs); err != nil {
+					return err
+				}
 				if err := checkBrief(dir, step, *risk, *brief); err != nil {
 					return err
 				}
@@ -2745,6 +2750,9 @@ commits, and for a merge what the merge itself changed; then the total
 against the remote branch, which counts everything. It is shown without
 colour, so that nothing in a file can hide part of a line.
 
+Once all of it is pushed, ws goes on to the replies and comments the session
+drafted for its pull requests, as ws post does: each is shown and asked for.
+
 Afterwards the session is told what was pushed, and how to line its clone up
 with it. When the session named nothing to push, this says so and what it
 gave as your next step, and asks the session to name it.`,
@@ -2789,7 +2797,18 @@ gave as your next step, and asks the session to name it.`,
 				printBrief(os.Stdout, dir, "")
 				marked := toResolve(dir)
 				resolveNotice(os.Stdout, marked)
+				pushRefused = nil
 				pushed, left, heads, err := pushWorkspaceAll(dir, d.Push, os.Stdin, os.Stdout, sc, resolveKey(marked))
+				// Refused for naming Claude as an author or linking to a
+				// session: its session is told, to put it right.
+				if len(pushRefused) > 0 {
+					text := "[ws] ws push refused your work: " + strings.Join(pushRefused, "; ") + ". Nothing that goes out in the user's name names Claude as an author or links to a session: take it out (reword the commit, or correct the file), and say with ws status when it is ready again."
+					if e := send(root, sessionsDir, home, name, text); e != nil {
+						fmt.Printf("%sThe session was not told (%s).%s\n", dim, e, reset)
+					} else {
+						fmt.Println("Its session is told to take that out.")
+					}
+				}
 				if len(pushed) > 0 {
 					// So that it moves its status on and watches CI.
 					text := "[ws] The user committed and pushed: " + strings.Join(pushed, "; ") + ". Your branch is at that commit now. Say where this stands with ws status."
@@ -2799,7 +2818,7 @@ gave as your next step, and asks the session to name it.`,
 				}
 				// All of it pushed: the row leaves the list now, not when
 				// its session has said so.
-				if err == nil && len(pushed) == len(d.Push) {
+				if err == nil && left == 0 {
 					setAside(w, name)
 				} else {
 					stepLeft("not all of it was pushed")
@@ -2816,10 +2835,20 @@ gave as your next step, and asks the session to name it.`,
 				case len(pushed) > 0:
 					fmt.Printf("No review thread was resolved: not all of it was pushed. Run ws push again when the rest is out.\n")
 				}
-				// What was drafted to post is the next thing, and its row
-				// may still say push.
-				if err == nil && sc == nil && stagedForGitHub(dir) {
-					fmt.Printf("\n%s also has something drafted to post: P on its row, or ws post <pull request>.\n", name)
+				// What was drafted to post is the next thing: the replies
+				// that say the fix is made go out now that it is pushed, in
+				// the same sitting. Each is still asked for. From the phone
+				// each step is a run of its own.
+				if err == nil && left == 0 && sc == nil {
+					stagedIn.forget(dir)
+					for _, pr := range leftToPost(dir) {
+						fmt.Printf("\n%sPushed. Now what %s drafted to post for %s.%s\n", bold, name, pr, reset)
+						if e := post(w, pr, nil, name); e != nil {
+							fmt.Printf("%sNot posted: %s%s\nP on its row, or ws post %s, for what is left.\n", red, e, reset, pr)
+							stepLeft("what it drafted was not posted")
+							break
+						}
+					}
 				}
 				return err
 			},

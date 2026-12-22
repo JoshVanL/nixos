@@ -273,3 +273,114 @@ func TestPushPROutcomes(t *testing.T) {
 		t.Fatalf("with an untracked file: %d opened, %v\n%s", created, pushed, out.String())
 	}
 }
+
+// A pull request's file may name its labels, on the line after the title:
+// they are shown before the yes, added once it is open, and are no part
+// of the description. One that is open already gets those it lacks.
+func TestPRLabels(t *testing.T) {
+	ws := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("pr.md", "# Fix the thing\nlabels: backport release-1.2, Backport release-1.1 ,backport release-1.2\n\nWhy it was wrong.\n")
+	title, body, labels, err := prRead(ws, "pr.md")
+	if err != nil || title != "Fix the thing" || body != "Why it was wrong." || len(labels) != 2 || labels[0] != "backport release-1.2" || labels[1] != "Backport release-1.1" {
+		t.Fatalf("read: %q %q %v %v", title, body, labels, err)
+	}
+	write("plain.md", "# Fix the thing\n\nWhy.\n\nlabels: not this, it is in the text\n")
+	if _, body, labels, err := prRead(ws, "plain.md"); err != nil || len(labels) != 0 || !strings.Contains(body, "labels: not this") {
+		t.Errorf("a line further down is text: %q %v %v", body, labels, err)
+	}
+	write("only.md", "# Fix the thing\nlabels: a\n")
+	if _, _, _, err := prRead(ws, "only.md"); err == nil {
+		t.Error("labels and no description is read")
+	}
+	write("many.md", "# Fix\nlabels: a,b,c,d,e,f,g,h,i,j,k\n\nWhy.\n")
+	if _, _, _, err := prRead(ws, "many.md"); err == nil {
+		t.Error("eleven labels are read")
+	}
+
+	real := ghPull
+	defer func() { ghPull = real }()
+	spec := pushSpec{Clone: "r", Remote: "fork", Branch: "fix-x", PR: "pr.md", Into: "o/r"}
+	run := func(open, has, answer string, noLabel string) (calls [][]string, note, said, body string) {
+		ghPull = func(args ...string) (string, error) {
+			calls = append(calls, args)
+			switch args[1] {
+			case "list":
+				return open, nil
+			case "view":
+				return has, nil
+			case "edit":
+				if args[len(args)-1] == noLabel {
+					return "'" + noLabel + "' not found", errors.New("exit 1")
+				}
+				return "", nil
+			}
+			for i, a := range args {
+				if a == "--body-file" {
+					b, _ := os.ReadFile(args[i+1])
+					body = string(b)
+				}
+			}
+			return "https://github.com/o/r/pull/12", nil
+		}
+		var out bytes.Buffer
+		note, _ = spec.openPR(ws, "git@github.com:me/r.git", func(id, prompt string, cs ...choice) string { return answer }, &out)
+		return calls, note, out.String(), body
+	}
+	edits := func(calls [][]string) (out []string) {
+		for _, c := range calls {
+			if c[1] == "edit" {
+				out = append(out, strings.Join(c[2:], " "))
+			}
+		}
+		return out
+	}
+	// Opened: shown before the yes, added after, not in the description.
+	calls, note, said, body := run("", "", "y", "")
+	if got := edits(calls); len(got) != 2 || got[0] != "https://github.com/o/r/pull/12 --add-label backport release-1.2" || !strings.Contains(said, "Labels") || !strings.Contains(said, "Labelled") || !strings.Contains(note, "labelled backport release-1.2") || strings.Contains(body, "labels:") {
+		t.Errorf("on yes: %v\nnote %q\nbody %q\n%s", got, note, body, said)
+	}
+	// Not opened: none added.
+	if calls, _, _, _ := run("", "", "n", ""); len(edits(calls)) != 0 {
+		t.Errorf("on no: %v", edits(calls))
+	}
+	// One the repository lacks leaves the other, and is said.
+	if calls, note, said, _ := run("", "", "y", "Backport release-1.1"); len(edits(calls)) != 2 || !strings.Contains(said, "Not labelled") || !strings.Contains(note, "could not be added") {
+		t.Errorf("a label that is not there: %v, %q\n%s", edits(calls), note, said)
+	}
+	// Open already, with one of the two: the other is added on a yes.
+	calls, note, _, _ = run("https://github.com/o/r/pull/9", "backport release-1.2\n", "y", "")
+	if got := edits(calls); len(got) != 1 || got[0] != "https://github.com/o/r/pull/9 --add-label Backport release-1.1" || !strings.Contains(note, "pull/9") {
+		t.Errorf("open already: %v, %q", got, note)
+	}
+	if calls, _, _, _ := run("https://github.com/o/r/pull/9", "backport release-1.2\n", "n", ""); len(edits(calls)) != 0 {
+		t.Errorf("open already, on no: %v", edits(calls))
+	}
+	// With them all: nothing asked, nothing added.
+	if calls, _, said, _ := run("https://github.com/o/r/pull/9", "Backport release-1.1\nbackport release-1.2", "y", ""); len(edits(calls)) != 0 || strings.Contains(said, "lacks") {
+		t.Errorf("open already with them all: %v\n%s", edits(calls), said)
+	}
+}
+
+// A session does not hand the user labels to add: ws adds them.
+func TestLabelsNotByHand(t *testing.T) {
+	dir := t.TempDir()
+	for _, next := range []string{
+		"Once the PR is open: add the labels backport release-1.19 and backport release-1.18",
+		"after the push, add label backport release-1.2 to #12",
+	} {
+		if err := checkStep(dir, "review", "push", "fix staged", next, false); err == nil || !strings.Contains(err.Error(), "labels:") {
+			t.Errorf("%q: %v", next, err)
+		}
+	}
+	for _, next := range []string{"P on its row", "post the replies; the labels are named in pr-fix.md", ""} {
+		if err := checkStep(dir, "review", "push", "fix staged", next, false); err != nil {
+			t.Errorf("%q refused: %v", next, err)
+		}
+	}
+}
