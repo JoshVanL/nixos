@@ -469,7 +469,7 @@ func post(w world, name string, sc *script) error {
 	if len(ds) > 0 || hasStaged {
 		fmt.Printf("%sFor %s:%s  %s\n", bold, pr, reset, link("https://github.com/"+repo+"/pull/"+num))
 		if len(ds) > 0 {
-			fmt.Printf("  %d replies or comments. Each is asked for by itself, and y posts it publicly at once.\n", len(ds))
+			fmt.Printf("  %d replies or comments. Each is asked for by itself, and y posts it publicly at once; a shows the rest and posts them all on one more yes.\n", len(ds))
 		}
 		if hasStaged {
 			fmt.Printf("  Then a review (%s). y makes it a private draft on GitHub; you submit it in the browser.\n", reviewSize(staged))
@@ -514,19 +514,58 @@ func post(w world, name string, sc *script) error {
 			_ = markPosted(wsDir, there...)
 		}
 	}
-	for i, d := range ds {
+	show := func(i int) {
+		d := ds[i]
 		fmt.Printf("\n%s[%d/%d] %s%s", bold, i+1, len(ds), pr, reset)
 		if d.Label != "" {
 			fmt.Printf("  (%s)", d.Label)
 		}
 		fmt.Printf("\n%s\n\n%sYour reply%s (from %s):\n%s\n\n", d.Context, bold, reset, filepath.Base(d.File), indent(d.Body))
+	}
+	// all: the user has read every one that is left and said yes to them
+	// together, so those are posted without a question each.
+	all := false
+	for i, d := range ds {
+		if all && d.Skip == "" {
+			fmt.Printf("%s[%d/%d]%s %s  ", bold, i+1, len(ds), reset, d.Label)
+		} else {
+			show(i)
+		}
 		if d.Skip != "" {
 			fmt.Printf("%sSkipped: %s%s\n", dim, d.Skip, reset)
 			continue
 		}
+		// Those after this one that would be posted too.
+		var left []int
+		for j := i + 1; j < len(ds); j++ {
+			if ds[j].Skip == "" {
+				left = append(left, j)
+			}
+		}
 	answer:
 		for {
-			switch q("Post this publicly now as @"+me.Login+"? [y]es  [n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login}) {
+			a := "y"
+			if !all {
+				// Together only at the terminal: from the phone each is
+				// answered by itself.
+				together := ""
+				if len(left) > 0 && sc == nil {
+					together = fmt.Sprintf("[a]ll %d  ", len(left)+1)
+				}
+				a = q("Post this publicly now as @"+me.Login+"? [y]es  "+together+"[n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login})
+				if (a == "a" || a == "all") && together != "" {
+					// Nothing is posted that was not shown before the yes.
+					for _, j := range left {
+						show(j)
+					}
+					if yes := ask(fmt.Sprintf("Post all %d publicly now as @%s: the one before these, and these %d? [y]es  [n]o: ", len(left)+1, me.Login, len(left))); yes != "y" && yes != "yes" {
+						fmt.Printf("None posted. One at a time, then: back at [%d/%d].\n", i+1, len(ds))
+						continue
+					}
+					all, a = true, "y"
+				}
+			}
+			switch a {
 			case "w", "wait":
 				return wait()
 			case "o", "open":
@@ -541,6 +580,11 @@ func post(w world, name string, sc *script) error {
 				if err != nil {
 					fmt.Printf("%sNot posted: %s%s\n", red, err, reset)
 					stepLeft("a reply was not posted")
+					// The rest are asked for one at a time again.
+					if all {
+						all = false
+						show(i)
+					}
 					continue
 				}
 				fmt.Println(green + "Posted." + reset)
