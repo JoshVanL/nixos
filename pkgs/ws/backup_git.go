@@ -322,7 +322,20 @@ func backupClone(clone, dst string) (wrote, has bool, err error) {
 	if len(head) > 0 { // a clone with no commit yet has nothing to diff against
 		patch := filepath.Join(tmp, "uncommitted.patch")
 		if e := gitTo(patch, clone, "diff", "HEAD", "--binary"); e != nil {
-			return false, true, fmt.Errorf("git diff: %w", e)
+			// A clone made without file contents can lack what a changed
+			// file held before, and git here has no network to get it:
+			// there is then no patch to write. The changed files are
+			// saved whole in its place, which needs their names only.
+			os.Remove(patch)
+			names, e2 := gitIn(clone, "diff", "HEAD", "--name-only", "--no-renames", "-z")
+			if e2 != nil {
+				return false, true, fmt.Errorf("git diff: %w (and by name: %v)", e, e2)
+			}
+			if err := tarFiles(filepath.Join(tmp, "uncommitted.tar"), clone, strings.Split(string(names), "\x00")); err != nil {
+				return false, true, err
+			}
+			note := "uncommitted.tar holds the changed files whole, in place of a patch: this clone lacks what they held before\n(it was made with --filter), and that could not be fetched during the backup. Files it removed are not in it.\n"
+			_ = os.WriteFile(filepath.Join(tmp, "uncommitted.partial.txt"), []byte(note), 0o644)
 		}
 		if fi, e := os.Stat(patch); e == nil && fi.Size() == 0 {
 			os.Remove(patch)
