@@ -243,7 +243,12 @@ func resetDesign(w world, project string, design bool, now time.Time) error {
 		if st.Designs == nil {
 			st.Designs = map[string]designRec{}
 		}
-		st.Designs[project] = designRec{Phase: phaseDesign, Since: now.UnixMilli(), FreshAt: now.UnixMilli()}
+		// The reader's workspace ws made before is still its own.
+		reader := st.Designs[project].ReaderDir
+		if reader == "" {
+			reader = st.CheckerDirs[readerOf(project)]
+		}
+		st.Designs[project] = designRec{Phase: phaseDesign, Since: now.UnixMilli(), FreshAt: now.UnixMilli(), ReaderDir: reader}
 		return st.save(w.statePath)
 	})
 }
@@ -695,7 +700,7 @@ func dropGone(w world) {
 	kept := func(st state) []string {
 		names := slices.Collect(maps.Keys(st.Designs))
 		names = append(names, slices.Collect(maps.Keys(st.Accepts))...)
-		return append(names, slices.Collect(maps.Keys(st.CheckerDirs))...)
+		return names
 	}
 	if !slices.ContainsFunc(kept(st), gone) {
 		return
@@ -707,6 +712,12 @@ func dropGone(w world) {
 		}
 		for _, name := range kept(st) {
 			if gone(name) {
+				if dir := st.Designs[name].ReaderDir; dir != "" {
+					if st.CheckerDirs == nil {
+						st.CheckerDirs = map[string]string{}
+					}
+					st.CheckerDirs[readerOf(name)] = dir
+				}
 				delete(st.Designs, name)
 				_ = os.Remove(agreedPath(w.statePath, name))
 				forgetShared(&st, w.statePath, name, time.Now())

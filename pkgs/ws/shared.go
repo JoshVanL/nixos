@@ -202,14 +202,24 @@ func testsMoved(bare, sha, at string, paths []string) []string {
 	}
 	now, want := bareTree(bare, sha), bareTree(bare, at)
 	var before map[string]string
-	if bareGit(bare, "merge-base", "--is-ancestor", at, sha).Run() != nil {
+	on := bareGit(bare, "merge-base", "--is-ancestor", at, sha).Run() == nil
+	if !on {
 		if b, err := bareGit(bare, "merge-base", at, sha).Output(); err == nil && strings.TrimSpace(string(b)) != "" {
 			before = bareTree(bare, strings.TrimSpace(string(b)))
 		}
 	}
 	var hit []string
 	for _, p := range paths {
-		if now == nil || want == nil || (now[p] != want[p] && (before == nil || now[p] != before[p])) {
+		switch {
+		case now == nil || want == nil:
+			hit = append(hit, p)
+		case now[p] == want[p]:
+		case on:
+			hit = append(hit, p)
+		// Work that shares no history with the tests and has no such
+		// file changed nothing of them.
+		case before == nil && now[p] == "":
+		case before == nil || now[p] != before[p]:
 			hit = append(hit, p)
 		}
 	}
@@ -243,6 +253,11 @@ func acceptClone(w world, st state, project, taskDir string, spec pushSpec, opt 
 		if (!errors.Is(err, fs.ErrNotExist) && (err != nil || strings.TrimSpace(string(b)) != "")) || !realDir(objects) || (pack == nil && !realDir(filepath.Join(objects, "pack"))) {
 			return rec, nil, fmt.Errorf("%s borrows objects from outside its own repository (objects/info/alternates, or a link): ws copies nothing of that into the project", spec.Clone)
 		}
+	}
+	// With its whole history: what a clone cut short holds, no other
+	// task can build on or merge with.
+	if pw.Shallow {
+		return rec, nil, fmt.Errorf("%s: its history is cut short (a shallow clone), so no other task could build on what is accepted from it: have the task run git fetch --unshallow origin in it, and accept again", spec.Clone)
 	}
 	if len(pw.Untracked) > 0 {
 		fmt.Fprintf(out, "%s: %s the task did not add (git add) left out of what is accepted: %s\n", spec.Clone, plural(len(pw.Untracked), "new file"), short(plain(strings.Join(pw.Untracked, ", ")), 300))
@@ -408,13 +423,14 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 		return nil, fmt.Errorf("%s is not a project with a manager", project)
 	case !plainWorkspace(task) || managerOf(w.root, task, ps, st) != project:
 		return nil, fmt.Errorf("%s is not a task of %s", task, project)
-	case st.phaseOf(project) == phaseDesign:
-		return nil, fmt.Errorf("%s is in its design phase: nothing is accepted into it before the user has agreed to its design", project)
 	case opt.Wave < 0 || (opt.Wave > 0 && !p.hasWave(opt.Wave)):
 		return nil, fmt.Errorf("%s has no wave %d", project, opt.Wave)
 	case opt.Tests && opt.Reason != "":
 		return nil, fmt.Errorf("--tests is for the acceptance tests themselves, --tests-changed for work let change them: not both")
 	}
+	// A reason is words: a blank one is none.
+	opt.Reason = short(plain(oneLine(strings.TrimSpace(opt.Reason))), 300)
+	design := st.phaseOf(project) == phaseDesign
 	taskDir := filepath.Join(w.root, task)
 	d, _ := loadDeclared(taskDir)
 	files := projectFiles(w.statePath, project)
@@ -434,7 +450,7 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 		}
 		for i := range recs {
 			recs[i].Task, recs[i].Wave, recs[i].At = task, opt.Wave, now.UnixMilli()
-			recs[i].Tests, recs[i].Reason, recs[i].Line = opt.Tests, short(plain(oneLine(opt.Reason)), 300), short(plain(oneLine(d.Line)), 200)
+			recs[i].Tests, recs[i].Reason, recs[i].Line = opt.Tests, opt.Reason, short(plain(oneLine(d.Line)), 200)
 		}
 		return verifyLocked(w.statePath, func() error {
 			st, err := loadState(w.statePath)
@@ -449,7 +465,18 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 				st.Verifies[verifier] = v
 			}
 			all := append(st.Accepts[project], recs...)
-			st.Accepts[project] = all[max(0, len(all)-acceptsKept):]
+			// The oldest go, but never where a repository's tests stand:
+			// work is held to that for as long as the project lasts.
+			if drop := len(all) - acceptsKept; drop > 0 {
+				var keep []acceptRec
+				for _, r := range all[:drop] {
+					if r.Repo != "" && r.Commit == testsCommit(all, r.Repo) && (r.Tests || r.Reason != "") {
+						keep = append(keep, r)
+					}
+				}
+				all = append(keep, all[drop:]...)
+			}
+			st.Accepts[project] = all
 			for repo, names := range tests {
 				if st.Protected == nil {
 					st.Protected = map[string]map[string][]string{}
@@ -464,7 +491,16 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 			return st.save(w.statePath)
 		})
 	}
-	for _, spec := range d.Push {
+	work := d.Push
+	switch {
+	case design:
+		// Before the design is agreed to nothing is built on: what a
+		// task found out (its results) is all that is taken.
+		work = nil
+	case len(work) > 0 && d.TurnAt > d.At:
+		return nil, fmt.Errorf("%s has worked on since it said its work was ready: accept it when it has said so again", task)
+	}
+	for _, spec := range work {
 		rec, touched, err := acceptClone(w, st, project, taskDir, spec, opt, out)
 		if err != nil {
 			return recs, errors.Join(err, record())
@@ -485,6 +521,9 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 		return recs, errors.Join(fmt.Errorf("its results were not all copied: %w", err), record())
 	}
 	if len(recs) == 0 {
+		if design {
+			return nil, fmt.Errorf("%s is in its design phase: only a task's results (%s/) are accepted before the user has agreed to its design, and %s has none", project, resultsDir, task)
+		}
 		return nil, fmt.Errorf("%s has nothing to accept: no work staged to push (ws status review \"...\" --do push --push ...) and no files in %s/", task, resultsDir)
 	}
 	return recs, record()
@@ -786,6 +825,19 @@ func checkWave(w world, cfg config, project string, n int, now time.Time) (strin
 	// On a conversation of its own: one that judged this wave before has
 	// its verdict to defend.
 	if err := startFresh(w, cfg, dir, wavePrompt(project, n, wv, commits, tests, id)); err != nil {
+		// It did not run: not counted, and not shown as running.
+		_ = verifyLocked(w.statePath, func() error {
+			st, lerr := loadState(w.statePath)
+			if lerr != nil || st.WaveChecks[key].ID != id {
+				return lerr
+			}
+			if prev.ID == "" {
+				delete(st.WaveChecks, key)
+			} else {
+				st.WaveChecks[key] = prev
+			}
+			return st.save(w.statePath)
+		})
 		return "", fmt.Errorf("the session for wave %d's tests did not start: %w", n, err)
 	}
 	return fmt.Sprintf("wave %d's tests are started on what is accepted for it (%s). You are told what they find; do not wait on them", n, plural(len(commits), "branch")), nil
@@ -931,15 +983,15 @@ func acceptedNote(workspace string, w pushWork, uncommitted bool) string {
 // forgetShared drops what ws kept of a project that is gone or made
 // anew: what was accepted into it, its tests and their runs. Its
 // repositories and files hold work, and are moved out of the way, not
-// removed. It reports whether the state changed.
+// removed. Which workspaces ws made for its tests and its second reader
+// is kept: they are still ws's own when the name is used again. It
+// reports whether the state changed.
 func forgetShared(st *state, statePath, project string, now time.Time) bool {
 	_, a := st.Accepts[project]
 	_, p := st.Protected[project]
-	_, c := st.CheckerDirs[project]
-	changed := a || p || c
+	changed := a || p
 	delete(st.Accepts, project)
 	delete(st.Protected, project)
-	delete(st.CheckerDirs, project)
 	for k := range st.WaveChecks {
 		if strings.HasPrefix(k, project+"/") {
 			delete(st.WaveChecks, k)

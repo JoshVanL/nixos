@@ -249,8 +249,17 @@ func TestAccept(t *testing.T) {
 	if err := setPhase(w, "proj", phaseDesign, nil, now); err != nil {
 		t.Fatal(err)
 	}
+	// Its results are taken, its work is not: nothing is built on yet.
+	before := git(c2, "rev-parse", "HEAD")
+	write(filepath.Join(c2, "later.txt"), "later\n")
+	git(c2, "add", "later.txt")
+	recs, err = accept(w, "proj", "t2", acceptOpts{}, now, io.Discard)
+	if err != nil || len(recs) != 1 || recs[0].Repo != "" || recs[0].Files != 2 || git(c2, "rev-parse", "HEAD") != before {
+		t.Errorf("in the design phase: %v %+v", err, recs)
+	}
+	_ = os.RemoveAll(filepath.Join(t2, "results"))
 	if _, err := accept(w, "proj", "t2", acceptOpts{}, now, io.Discard); err == nil || !strings.Contains(err.Error(), "design phase") {
-		t.Errorf("accepted in the design phase: %v", err)
+		t.Errorf("work accepted in the design phase: %v", err)
 	}
 }
 
@@ -421,9 +430,20 @@ func TestAcceptShallowClone(t *testing.T) {
 		t.Fatal(err)
 	}
 	var said strings.Builder
+	// As it is, no other task could build on it: refused, with the way out.
+	if _, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err == nil || !strings.Contains(err.Error(), "git fetch --unshallow origin") {
+		t.Fatalf("accepted from a shallow clone: %v", err)
+	}
+	a.git(c1, "fetch", "-q", "--unshallow", "origin")
+	d, _ = loadDeclared(t1)
+	st = loadStateOr(a.w.statePath)
+	st.Verifies = map[string]verifyRec{verifierOf("t1"): {Task: "t1", ID: "v1", Quick: stagedPrint(t1, d, false), Deep: stagedPrint(t1, d, true)}}
+	if err := st.save(a.w.statePath); err != nil {
+		t.Fatal(err)
+	}
 	recs, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), &said)
 	if err != nil || len(recs) != 1 {
-		t.Fatalf("accepting from a shallow clone: %v %+v", err, recs)
+		t.Fatalf("accepting once it has its history: %v %+v", err, recs)
 	}
 	if got := a.git(a.base, "--git-dir="+a.bare, "rev-parse", "refs/heads/tests"); got != recs[0].Commit {
 		t.Errorf("the project's repository has tests at %q, want %s", got, recs[0].Commit)
@@ -580,7 +600,7 @@ func TestForgetShared(t *testing.T) {
 	if !forgetShared(&st, statePath, "proj", time.Now()) {
 		t.Fatal("nothing forgotten")
 	}
-	if len(st.Accepts) != 1 || len(st.Protected) != 0 || len(st.WaveChecks) != 1 || st.WaveChecks["project/1"].ID != "y" || len(st.CheckerDirs) != 0 {
+	if len(st.Accepts) != 1 || len(st.Protected) != 0 || len(st.WaveChecks) != 1 || st.WaveChecks["project/1"].ID != "y" || len(st.CheckerDirs) != 1 {
 		t.Errorf("left of the project: %+v", st)
 	}
 	kept, _ := filepath.Glob(projectStore(statePath, "proj") + ".was-*")

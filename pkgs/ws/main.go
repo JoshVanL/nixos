@@ -973,6 +973,9 @@ work that changes them is refused unless --tests-changed gives the reason.`,
 			opt.Wave, _ = c.Flags().GetInt("wave")
 			opt.Tests, _ = c.Flags().GetBool("tests")
 			opt.Reason, _ = c.Flags().GetString("tests-changed")
+			if c.Flags().Changed("tests-changed") && strings.TrimSpace(opt.Reason) == "" {
+				return fmt.Errorf("--tests-changed takes the reason, in words")
+			}
 			recs, err := accept(w, project, task, opt, time.Now(), os.Stderr)
 			var told []string
 			for _, r := range recs {
@@ -1806,6 +1809,11 @@ is pushed before that. --no-design leaves that phase out.
 					return fmt.Errorf("%q is not a pull request (owner/repo#123 or its link)", g)
 				}
 				prs = append(prs, pr)
+			}
+			// Before anything is made: a name ws keeps for the sessions
+			// it starts by itself is not taken by a session's try.
+			if name := strings.TrimRight(args[0], "/"); fromSession() && (wsMadeName(loadStateOr(statePath), name) || strings.HasSuffix(name, readerSuffix) || strings.HasSuffix(name, waveSuffix) || strings.HasSuffix(name, verifySuffix)) {
+				return fmt.Errorf("%s is the name of a session ws starts by itself for a project: choose another", name)
 			}
 			if name := strings.TrimRight(args[0], "/"); !exists(root, name) {
 				if _, err := workspace(cfg, root, name, nil); err != nil {
