@@ -23,6 +23,11 @@ func TestAttributed(t *testing.T) {
 		"thanks\n\n🤖 Generated with Claude Code",
 		"Co-authored-by: someone <noreply@anthropic.com>",
 		"fix\n\nAssisted-by: Claude Code",
+		"fix\n\nCo-Authored-By: Anthropic Claude <claude@anthropic.com>",
+		"fix\n\nCo-authored-by: Claude Fable 5.2 (1M context) <x@example.com>",
+		"_Generated with Claude Code_",
+		"<sub>Generated with [Claude Code](https://claude.com/claude-code)</sub>",
+		"see https://claude.ai/code?session=01ABC",
 		"fix\n\nGenerated-by: Claude Code <x@example.com>",
 		"notes at https://claude.com/code/session_01ABC",
 	} {
@@ -40,6 +45,8 @@ func TestAttributed(t *testing.T) {
 		"> Was this generated with Claude Code?",
 		"refuse links to claude.ai/code sessions",
 		"fix\n\nCo-authored-by: Jean-Claude Dupont <jc@example.com>",
+		"fix\n\nCo-authored-by: Claude Paroz <claude@example.net>",
+		"> Generated with Claude Code",
 		"fix\n\nCo-authored-by: Ann Lee <ann@anthropic.com>",
 		"",
 	} {
@@ -163,8 +170,32 @@ func TestPushRefusesAttribution(t *testing.T) {
 	if err := check(); err != nil {
 		t.Fatalf("a commit a merge brought along is refused: %v", err)
 	}
+	// The user's own commit behind a merge's other side is still theirs.
+	git(clone, "checkout", "-q", "-b", "side2")
+	commit("mine, on a side branch\n\nCo-Authored-By: Claude Opus 5.5 <x@example.com>")
+	git(clone, "checkout", "-q", "main")
+	git(clone, "merge", "-q", "--no-ff", "-m", "merge side2", "side2")
+	_ = os.WriteFile(filepath.Join(clone, "a.txt"), []byte("changed\n"), 0o644)
+	if ae := (attributionErr{}); !errors.As(check(), &ae) {
+		t.Fatalf("the user's own commit behind a merge: %v", check())
+	}
+	// Unless the repository it was cloned from has it: then it is
+	// upstream's, and nobody's to reword.
+	git(clone, "update-ref", "refs/remotes/origin/release", "side2")
+	if err := check(); err != nil {
+		t.Fatalf("a commit upstream has is refused: %v", err)
+	}
+	git(clone, "update-ref", "-d", "refs/remotes/origin/release")
+	git(clone, "reset", "-q", "--hard", "HEAD~1")
+	// A person called Claude is a person.
+	commit("by a person", "-c", "user.email=j@example.com", "-c", "user.name=Claude Paroz")
+	_ = os.WriteFile(filepath.Join(clone, "a.txt"), []byte("changed\n"), 0o644)
+	if err := check(); err != nil {
+		t.Fatalf("a commit by a person called Claude is refused: %v", err)
+	}
+	git(clone, "reset", "-q", "--hard", "HEAD~1")
 	// One made by Claude, by its name alone.
-	commit("made by it", "-c", "user.email=noreply@anthropic.com", "-c", "user.name=Claude")
+	commit("made by it", "-c", "user.email=bot@example.com", "-c", "user.name=Claude")
 	_ = os.WriteFile(filepath.Join(clone, "a.txt"), []byte("changed\n"), 0o644)
 	if ae := (attributionErr{}); !errors.As(check(), &ae) {
 		t.Fatalf("a commit made as Claude: %v", check())

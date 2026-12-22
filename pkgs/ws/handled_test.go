@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -700,7 +699,7 @@ func TestReviewedInboxRules(t *testing.T) {
 // pressed outside one too.
 func TestQuitKeyOff(t *testing.T) {
 	if os.Getenv("WS_TEST_QUIT") == "1" {
-		signal.Ignore(syscall.SIGQUIT)
+		quitKeyOff(true)
 		_ = syscall.Kill(os.Getpid(), syscall.SIGQUIT)
 		time.Sleep(200 * time.Millisecond)
 		fmt.Println("still here")
@@ -724,7 +723,7 @@ func TestQuitKeyOffChild(t *testing.T) {
 	if os.Getenv("WS_TEST_QUIT") != "2" {
 		return
 	}
-	signal.Ignore(syscall.SIGQUIT)
+	quitKeyOff(true)
 	out, err := exec.Command("sh", "-c", "kill -QUIT $$; echo child done").CombinedOutput()
 	fmt.Println(string(out), err)
 }
@@ -840,18 +839,23 @@ func TestCIStep(t *testing.T) {
 	// Failed runs: their failed jobs are run again with nothing asked.
 	// One that passed, one that runs, and a cancelled one that a later
 	// run of the same workflow took over are left alone.
-	runs = `{"id":11,"name":"build","status":"completed","conclusion":"failure","run_attempt":2},
-		{"id":12,"name":"lint","status":"completed","conclusion":"success"},
-		{"id":14,"name":"e2e","status":"completed","conclusion":"cancelled"},
-		{"id":15,"name":"e2e","status":"in_progress"},
-		{"id":16,"name":"docs","status":"completed","conclusion":"timed_out"}`
+	// Nor is a failed run of a workflow that has since passed, or a
+	// failed run for a push or a release at the same commit.
+	runs = `{"id":11,"workflow_id":1,"event":"pull_request","name":"build","status":"completed","conclusion":"failure","run_attempt":2},
+		{"id":12,"workflow_id":2,"event":"pull_request","name":"lint","status":"completed","conclusion":"success"},
+		{"id":14,"workflow_id":3,"event":"pull_request","name":"e2e","status":"completed","conclusion":"cancelled"},
+		{"id":15,"workflow_id":3,"event":"pull_request","name":"e2e","status":"in_progress"},
+		{"id":16,"workflow_id":4,"event":"pull_request_target","name":"docs","status":"completed","conclusion":"timed_out"},
+		{"id":17,"workflow_id":5,"event":"pull_request","name":"labels","status":"completed","conclusion":"failure"},
+		{"id":18,"workflow_id":5,"event":"pull_request","name":"labels","status":"completed","conclusion":"success"},
+		{"id":19,"workflow_id":6,"event":"push","name":"release","status":"completed","conclusion":"failure"}`
 	note, left, said := run("n")
 	if strings.Join(posts, " ") != "repos/o/r/actions/runs/11/rerun-failed-jobs repos/o/r/actions/runs/16/rerun-failed-jobs" || left || !strings.Contains(note, "build") || !strings.Contains(note, "--on ci") || !strings.Contains(said, "attempt 2") {
 		t.Errorf("failed runs: %v, left %v, %q\n%s", posts, left, note, said)
 	}
 	// Runs that wait for approval: asked for, with the author; a no
 	// approves nothing and leaves the step.
-	runs = `{"id":21,"name":"build","status":"completed","conclusion":"action_required"}`
+	runs = `{"id":21,"workflow_id":1,"event":"pull_request","name":"build","status":"completed","conclusion":"action_required"}`
 	if _, left, said := run("n"); len(posts) != 0 || !left || !strings.Contains(said, "someone") {
 		t.Errorf("approval, on no: %v, left %v\n%s", posts, left, said)
 	}
@@ -859,18 +863,18 @@ func TestCIStep(t *testing.T) {
 		t.Errorf("approval, on yes: %v, left %v, %q", posts, left, note)
 	}
 	// One that GitHub refuses: said, and the step is left.
-	runs = `{"id":13,"name":"build","status":"completed","conclusion":"failure"}`
+	runs = `{"id":13,"workflow_id":1,"event":"pull_request","name":"build","status":"completed","conclusion":"failure"}`
 	if note, left, said := run("y"); !left || note != "" || !strings.Contains(said, "Not run again") {
 		t.Errorf("a refusal: left %v, %q\n%s", left, note, said)
 	}
 	// Nothing to do: nothing is sent, its session is told so, and the
 	// row is dealt with.
-	runs = `{"id":12,"name":"lint","status":"completed","conclusion":"success"}`
+	runs = `{"id":12,"workflow_id":2,"event":"pull_request","name":"lint","status":"completed","conclusion":"success"}`
 	if note, left, _ := run("y"); len(posts) != 0 || left || !strings.Contains(note, "needs the user now") {
 		t.Errorf("nothing to do: %v, left %v, %q", posts, left, note)
 	}
 	// Merged or closed: nothing is run again.
-	state, runs = "closed", `{"id":11,"name":"build","status":"completed","conclusion":"failure"}`
+	state, runs = "closed", `{"id":11,"workflow_id":1,"event":"pull_request","name":"build","status":"completed","conclusion":"failure"}`
 	if _, left, _ := run("y"); len(posts) != 0 || left {
 		t.Errorf("closed: %v, left %v", posts, left)
 	}

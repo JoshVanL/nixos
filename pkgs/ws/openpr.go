@@ -139,11 +139,8 @@ func (p pushSpec) openPR(workspace, url string, ask func(id, prompt string, cs .
 	if have != "" {
 		fmt.Fprintf(out, "Its pull request is open already: %s\n", plain(have))
 		note := fmt.Sprintf("the pull request of %s %s is open already, %s", p.Clone, p.Branch, plain(have))
-		more, kept := p.updatePR(have, title, body, labels, ask, out)
-		if kept {
-			return note + more, prKept
-		}
-		return note + more, prAlready
+		more, how := p.updatePR(have, title, body, labels, ask, out)
+		return note + more, how
 	}
 	into := p.Into
 	if p.Base != "" {
@@ -243,7 +240,8 @@ func labelled(out io.Writer, link string, labels []string) string {
 // file its session wrote: its title and description where they differ,
 // and the labels it lacks, each on a yes of its own. It gives what to
 // tell the session.
-func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(id, prompt string, cs ...choice) string, out io.Writer) (note string, kept bool) {
+func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(id, prompt string, cs ...choice) string, out io.Writer) (note string, how int) {
+	how = prAlready
 	got, err := ghPull("pr", "view", link, "--json", "title,body,labels")
 	var is struct {
 		Title  string `json:"title"`
@@ -256,24 +254,35 @@ func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(i
 		err = json.Unmarshal([]byte(got), &is)
 	}
 	if err != nil {
-		fmt.Fprintf(out, "%sIt could not be read (%s): left as it is.%s\n", red, one(plain(got), 200), reset)
-		return "", false
+		// Not taken as in line with its file: that was not seen.
+		fmt.Fprintf(out, "%sIt could not be read (%s), so it is not known whether its text and labels are as %s has them.%s\n", red, one(plain(got), 200), plain(p.PR), reset)
+		return "; it could not be read, so its title, description and labels were not compared with " + plain(p.PR), prFailed
 	}
 	same := func(a, b string) bool {
 		return strings.TrimSpace(strings.ReplaceAll(a, "\r\n", "\n")) == strings.TrimSpace(strings.ReplaceAll(b, "\r\n", "\n"))
 	}
+	// A no is the answer at the terminal. From the phone it is also what
+	// a question not answered yet reads as, so keeping is an answer of
+	// its own there (k), and a no leaves the question open (prKept).
+	keep := choice{"k", "Keep it as it is"}
 	if !same(is.Title, title) || !same(is.Body, body) {
-		fmt.Fprintf(out, "\n%sIts title and description differ from %s.%s They would become:\n%s%s%s\n\n%s\n", bold, plain(p.PR), reset, bold, plain(title), reset, indent(plain(body)))
-		a := ask(askID("editpr", link, title, body), "Replace its title and description with this, in your name? [y]es  [n]o: ", choice{"y", "Replace the description"})
+		// Both are shown: what a yes writes, and what it writes over,
+		// which someone may have edited on GitHub since.
+		fmt.Fprintf(out, "\n%sIts title and description differ from %s.%s\n\n%sOn GitHub now:%s\n%s\n\n%s\n\n%sThey would become:%s\n%s%s%s\n\n%s\n", bold, plain(p.PR), reset, bold, reset, plain(is.Title), indent(plain(strings.ReplaceAll(is.Body, "\r\n", "\n"))), bold, reset, bold, plain(title), reset, indent(plain(body)))
+		a := ask(askID("editpr", link, title, body, is.Title, is.Body), "Replace its title and description with this, in your name? [y]es  [n]o: ", choice{"y", "Replace the description"}, keep)
 		switch {
+		case a == "k":
+			fmt.Fprintln(out, "Kept as it is.")
+			note += "; the user keeps its title and description as they are on GitHub"
 		case a != "y" && a != "yes":
 			fmt.Fprintln(out, "Left as it is.")
-			note += "; the user kept its title and description as they are on GitHub"
-			kept = true
+			note += "; its title and description were not replaced"
+			how = prKept
 		default:
 			if failed := editPR(link, title, body); failed != "" {
 				fmt.Fprintf(out, "%sNot replaced: %s%s\n", red, failed, reset)
 				note += "; its description could not be replaced (" + failed + ")"
+				how = prFailed
 			} else {
 				fmt.Fprintf(out, "%sReplaced.%s\n", green, reset)
 				note += "; its title and description are now as in " + plain(p.PR)
@@ -295,16 +304,22 @@ func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(i
 		// Said before the question: from the phone only what is printed
 		// is shown with it.
 		fmt.Fprintf(out, "\n%sIt lacks labels its session names:%s %s\n", bold, reset, plain(strings.Join(missing, ", ")))
-		a := ask(askID("labels", link, strings.Join(missing, "\x00")), "Add them, in your name? [y]es  [n]o: ", choice{"y", "Add the labels"})
-		if a == "y" || a == "yes" {
+		a := ask(askID("labels", link, strings.Join(missing, "\x00")), "Add them, in your name? [y]es  [n]o: ", choice{"y", "Add the labels"}, choice{"k", "Do not add them"})
+		switch {
+		case a == "y" || a == "yes":
 			note += labelled(out, link, missing)
-		} else {
+		case a == "k":
 			fmt.Fprintln(out, "Not labelled.")
-			note += "; the user did not add the labels " + plain(strings.Join(missing, ", "))
-			kept = true
+			note += "; the user does not want the labels " + plain(strings.Join(missing, ", ")) + " added"
+		default:
+			fmt.Fprintln(out, "Not labelled.")
+			note += "; the labels " + plain(strings.Join(missing, ", ")) + " were not added"
+			if how == prAlready {
+				how = prKept
+			}
 		}
 	}
-	return note, kept
+	return note, how
 }
 
 // editPR replaces a pull request's title and description; "" when done.

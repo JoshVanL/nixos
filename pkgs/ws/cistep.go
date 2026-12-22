@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +31,8 @@ type ciRun struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	Attempt    int    `json:"run_attempt"`
+	Event      string `json:"event"`
+	Workflow   int64  `json:"workflow_id"`
 	URL        string `json:"html_url"`
 }
 
@@ -76,17 +80,26 @@ func ciRead(pr string) (ciState, error) {
 	if err := ciAPI(&runs, "repos/"+repo+"/actions/runs?head_sha="+s.SHA+"&per_page=100"); err != nil {
 		return s, err
 	}
-	// A cancelled run that a later one of the same workflow took over
-	// (it runs, or passed) is not one to run again.
-	over := map[string]bool{}
+	// Only the pull request's own runs: a push, a tag or a release at the
+	// same commit is not its CI. And of each workflow the newest run: one
+	// that failed and has since passed, or runs again, needs nothing.
+	newest := map[int64]ciRun{}
 	for _, r := range runs.Runs {
-		if r.Status != "completed" || r.Conclusion == "success" {
-			over[r.Name] = true
+		if r.Event != "pull_request" && r.Event != "pull_request_target" {
+			continue
+		}
+		if o, ok := newest[r.Workflow]; !ok || r.ID > o.ID {
+			newest[r.Workflow] = r
 		}
 	}
-	for _, r := range runs.Runs {
+	latest := make([]ciRun, 0, len(newest))
+	for _, r := range newest {
+		latest = append(latest, r)
+	}
+	slices.SortFunc(latest, func(a, b ciRun) int { return cmp.Compare(a.ID, b.ID) })
+	for _, r := range latest {
 		switch {
-		case r.ID <= 0, r.Conclusion == "cancelled" && over[r.Name]:
+		case r.ID <= 0:
 		case r.Conclusion == "action_required":
 			s.Approve = append(s.Approve, r)
 		case r.Status != "completed":
@@ -206,6 +219,7 @@ func ci(w world, name string) error {
 	// Not one open in a window: what is sent would be typed into the
 	// user's own line.
 	if h, err := findHolder(w.root, ws); err == nil && h.Attached {
+		fmt.Printf("Its session (%s) is open in a window, so it is not told: nothing is typed into a session you have open.\n", ws)
 		return nil
 	}
 	home, _ := os.UserHomeDir()

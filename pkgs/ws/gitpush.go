@@ -590,41 +590,64 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	w.AheadAll, _ = strconv.Atoi(count)
 	list, _ := w.out("", append([]string{"log", "--oneline", "-n", strconv.Itoa(aheadShown)}, w.lacks...)...)
 	w.Ahead = nonEmptyLines([]byte(plain(list)))
-	// The branch's own commits that it would send out: none names Claude
-	// as an author, in its message or as who made it, or links to a
-	// session (attribution.go). Its own are those on its line (a merge's
-	// other side is what the merge brought along) that the repository it
-	// was cloned from does not have either.
-	logs, err := w.out("", append([]string{"log", "--first-parent", "-n", "500", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>%x1f%B%x1e"}, w.lacks...)...)
+	// The commits it would send out that are the user's to answer for:
+	// none names Claude as an author, in its message or as who made it,
+	// or links to a session (attribution.go). Those are the ones committed
+	// in the user's name (every one, when the clone names nobody) and any
+	// committed as Claude: a merge's other side included, where a session
+	// can have its own. Another person's commit that rides along is
+	// theirs. And one the repository it was cloned from has already is
+	// nobody's to reword.
+	mine := map[string]bool{}
+	for _, scope := range []string{"--local", "--global"} {
+		if e, _ := w.out("", "config", scope, "--get", "user.email"); e != "" {
+			mine[strings.ToLower(e)] = true
+		}
+	}
+	logs, err := w.out("", append([]string{"log", "-n", "500", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>%x1f%ce%x1f%B%x1e"}, w.lacks...)...)
 	if err != nil {
 		return w, fmt.Errorf("%s: the commits it would push could not be read (%w): nothing is pushed unread", p.Clone, err)
 	}
 	var upstream []string
 	asked := false
 	for _, c := range strings.Split(logs, "\x1e") {
-		f := strings.SplitN(strings.TrimSpace(c), "\x1f", 4)
-		if len(f) != 4 {
+		f := strings.SplitN(strings.TrimSpace(c), "\x1f", 5)
+		if len(f) != 5 {
 			continue
 		}
-		bad := attributionIn("commit "+f[0][:min(len(f[0]), 9)]+" in "+p.Clone, f[3])
+		if len(mine) > 0 && !mine[strings.ToLower(f[3])] && !claudeIdentity.MatchString(f[2]) {
+			continue
+		}
+		what := "commit " + f[0][:min(len(f[0]), 9)] + " in " + p.Clone
+		bad := attributionIn(what, f[4])
 		for _, who := range f[1:3] {
 			if bad == nil && claudeIdentity.MatchString(who) {
-				bad = attributionErr{What: "commit " + f[0][:min(len(f[0]), 9)] + " in " + p.Clone, Line: who}
+				bad = attributionErr{What: what, Line: who}
 			}
 		}
 		if bad == nil {
 			continue
 		}
-		// One the repository it was cloned from has is not this branch's
-		// to reword. Asked only now, when it matters.
+		// Upstream's: reachable from what the clone last fetched of its
+		// origin, or from a branch origin has now that the clone has too.
+		// Asked only here, when it matters.
 		if !asked {
 			asked = true
-			upstream = w.originTips()
+			if refs, err := w.in("for-each-ref", "--format=%(objectname)", "refs/remotes/origin"); err == nil {
+				for _, sha := range strings.Fields(string(refs)) {
+					if regexpSHA.MatchString(sha) {
+						upstream = append(upstream, "^"+sha)
+					}
+				}
+			}
+			for _, sha := range w.originTips() {
+				upstream = append(upstream, "^"+sha)
+			}
 		}
-		if slices.ContainsFunc(upstream, func(tip string) bool { return w.git("merge-base", "--is-ancestor", f[0], tip).Run() == nil }) {
+		if left, err := w.out(strings.Join(upstream, "\n")+"\n", "rev-list", "-n", "1", "--stdin", f[0]); len(upstream) > 0 && err == nil && left == "" {
 			continue
 		}
-		return w, bad
+		return w, fmt.Errorf("%w (if that commit is the upstream repository's and not this branch's own, run git fetch origin in %s and say your status again)", bad, p.Clone)
 	}
 	return w, nil
 }
@@ -1053,6 +1076,12 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 			case how == prFailed:
 				left++
 				failed++
+				// What did go through, and what did not, is told.
+				if note != "" && sent {
+					pushed[len(pushed)-1] += "; " + note
+				} else if note != "" && strings.Contains(note, "open already") {
+					pushed = append(pushed, note)
+				}
 			case how == prDeclined && sent:
 				// Pushed, and its pull request still to open: its session
 				// stages that again, so that it stays the user's step.
@@ -1060,8 +1089,13 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 				pushed[len(pushed)-1] += "; its pull request is not open yet: say your status again with --do push and the same --push, so that the user can open it"
 			case how == prKept && sc != nil:
 				// From the phone a question not answered yet reads as a
-				// no: it stays to be answered.
+				// no: it stays to be answered. What was done is told.
 				left++
+				if sent {
+					pushed[len(pushed)-1] += "; " + note
+				} else {
+					pushed = append(pushed, note)
+				}
 			case how == prDeclined:
 				left++
 			case sent:

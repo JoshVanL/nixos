@@ -322,6 +322,7 @@ func TestPRLabels(t *testing.T) {
 	real := ghPull
 	defer func() { ghPull = real }()
 	spec := pushSpec{Clone: "r", Remote: "fork", Branch: "fix-x", PR: "pr.md", Into: "o/r"}
+	lastHow := 0
 	run := func(open, has, answer string, noLabel string) (calls [][]string, note, said, body string) {
 		ghPull = func(args ...string) (string, error) {
 			calls = append(calls, args)
@@ -351,7 +352,7 @@ func TestPRLabels(t *testing.T) {
 			return "https://github.com/o/r/pull/12", nil
 		}
 		var out bytes.Buffer
-		note, _ = spec.openPR(ws, "git@github.com:me/r.git", func(id, prompt string, cs ...choice) string { return answer }, &out)
+		note, lastHow = spec.openPR(ws, "git@github.com:me/r.git", func(id, prompt string, cs ...choice) string { return answer }, &out)
 		return calls, note, out.String(), body
 	}
 	edits := func(calls [][]string) (out []string) {
@@ -411,12 +412,22 @@ func TestPRLabels(t *testing.T) {
 	if len(got) != 1 || !strings.HasPrefix(got[0], "https://github.com/o/r/pull/9 --title Fix the thing --body-file ") || body != "Why it was wrong.\n" || !strings.Contains(said, "differ") || !strings.Contains(said, "Replaced") || !strings.Contains(note, "are now as in pr.md") {
 		t.Errorf("another description, on yes: %v, body %q, note %q\n%s", got, body, note, said)
 	}
-	if calls, note, _, _ := run("https://github.com/o/r/pull/9", old, "n", ""); len(edits(calls)) != 0 || !strings.Contains(note, "kept its title and description") {
-		t.Errorf("another description, on no: %v, %q", edits(calls), note)
+	// What is there now is shown too: a yes writes over it.
+	if !strings.Contains(said, "On GitHub now") || !strings.Contains(said, "the commit's message") {
+		t.Errorf("what it writes over is not shown:\n%s", said)
 	}
-	// It cannot be read: nothing is changed.
-	if calls, _, said, _ := run("https://github.com/o/r/pull/9", "not json", "y", ""); len(edits(calls)) != 0 || !strings.Contains(said, "could not be read") {
-		t.Errorf("unreadable: %v\n%s", edits(calls), said)
+	// A no leaves the question open (from the phone it is also what no
+	// answer reads as); keeping it is an answer of its own.
+	if calls, note, _, _ := run("https://github.com/o/r/pull/9", old, "n", ""); len(edits(calls)) != 0 || !strings.Contains(note, "were not replaced") || lastHow != prKept {
+		t.Errorf("another description, on no: %v, %q, %d", edits(calls), note, lastHow)
+	}
+	if calls, note, _, _ := run("https://github.com/o/r/pull/9", old, "k", ""); len(edits(calls)) != 0 || !strings.Contains(note, "keeps its title and description") || lastHow != prAlready {
+		t.Errorf("another description, kept: %v, %q, %d", edits(calls), note, lastHow)
+	}
+	// It cannot be read: nothing is changed, and it is not taken as in
+	// line with its file.
+	if calls, _, said, _ := run("https://github.com/o/r/pull/9", "not json", "y", ""); len(edits(calls)) != 0 || !strings.Contains(said, "could not be read") || lastHow != prFailed {
+		t.Errorf("unreadable: %v, %d\n%s", edits(calls), lastHow, said)
 	}
 }
 

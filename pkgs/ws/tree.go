@@ -423,7 +423,7 @@ func phoneStep(step, name string) string {
 	case "merge":
 		return "Ready to merge or approve: Open on GitHub."
 	case "ci":
-		return "Its CI needs you: Enter runs its failed jobs again, and asks before it approves runs that wait."
+		return "Its CI needs you. At the desk, ws do " + name + " runs its failed jobs again, and asks before it approves runs that wait."
 	case "read":
 		return "It has something for you to read: see its last message below."
 	}
@@ -1336,12 +1336,18 @@ func controlJob(r row) bool {
 // needs the user, "" when none does or it has nothing of its own to do (a
 // turn that ended without a word leaves the pull request's own step).
 func backStep(kids []row, root string) string {
+	_, s := backKid(kids, root)
+	return s
+}
+
+// backKid is that session with its step.
+func backKid(kids []row, root string) (row, string) {
 	for _, k := range kids {
 		if k.Kind != "github" && needsUser(k.Level) {
 			if s := stepOf(k, nil, root); s != "" && s != "look" {
-				return s
+				return k, s
 			}
 		}
 	}
-	return ""
+	return row{}, ""
 }

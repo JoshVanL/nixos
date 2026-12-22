@@ -32,7 +32,7 @@ import (
 const recent = 14 * 24 * time.Hour
 
 func main() {
-	quitKeyOff()
+	quitKeyOff(term(os.Stdin))
 	followLive()
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -2592,12 +2592,11 @@ Nothing is posted or pushed without your y at this terminal.`,
 				// A pull request's row that is back for what its session
 				// asks: the step, what is shown and where an answer goes are
 				// the session's.
-				if r.Kind == "github" && r.Back && backStep(kidsOf(rs, r), root) != "" {
-					for _, k := range kidsOf(rs, r) {
-						if k.Kind != "github" && needsUser(k.Level) {
-							r = k
-							break
-						}
+				// Only when that is the step the list gives the row: Enter
+				// does what the list says.
+				if r.Kind == "github" && r.Back {
+					if k, s := backKid(kidsOf(rs, r), root); s != "" && stepOf(r, kidsOf(rs, r), root) == s {
+						r = k
 					}
 				}
 				step := stepOf(r, kidsOf(rs, r), root)
@@ -2942,7 +2941,7 @@ gave as your next step, and asks the session to name it.`,
 				// already, so that a run that could not resolve them can
 				// be made again.
 				switch {
-				case len(marked) == 0:
+				case len(marked) == 0, dry:
 				case err == nil && left == 0 && len(heads) > 0:
 					resolveMarked(os.Stdout, dir, marked, heads)
 				case len(pushed) > 0:
@@ -4864,8 +4863,8 @@ func ago(d time.Duration) string {
 // doing: the list and the command it ran were both gone. Only at a
 // terminal: a service keeps the dump, which is how a hung one is read.
 // What ws starts from here inherits it.
-func quitKeyOff() {
-	if term(os.Stdin) {
+func quitKeyOff(atTerminal bool) {
+	if atTerminal {
 		signal.Ignore(syscall.SIGQUIT)
 	}
 }
