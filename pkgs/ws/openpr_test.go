@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A push may name a pull request to open: read strictly, as a push is.
@@ -72,11 +74,15 @@ func TestOpenPR(t *testing.T) {
 	defer func() { ghPull = real }()
 	spec := pushSpec{Clone: "dapr", Remote: "fork", Branch: "fix-x", PR: "pr.md", Into: "o/r", Base: "release-1.2"}
 	url := "git@github.com:me/r.git"
+	openView := ""
 	run := func(sp pushSpec, open, answer string, fail error) (calls [][]string, note string, left bool, said string, body string) {
 		ghPull = func(args ...string) (string, error) {
 			calls = append(calls, args)
 			if args[1] == "list" {
 				return open, nil
+			}
+			if args[1] == "view" {
+				return openView, nil
 			}
 			for i, a := range args {
 				if a == "--body-file" {
@@ -107,9 +113,14 @@ func TestOpenPR(t *testing.T) {
 	if calls, note, left, _, _ := run(spec, "", "n", nil); len(calls) != 1 || note != "" || !left {
 		t.Errorf("on no: %v, %q, left %v", calls, note, left)
 	}
-	// One open already: not opened again, and its link told.
-	if calls, note, left, said, _ := run(spec, "https://github.com/o/r/pull/9", "y", nil); len(calls) != 1 || !strings.Contains(note, "pull/9") || left || !strings.Contains(said, "open already") {
-		t.Errorf("with one open: %v, %q, left %v", calls, note, left)
+	// One open already, with the text its file has (as GitHub gives it,
+	// with its own line ends): not opened again, its link told, and
+	// nothing asked.
+	title, text, _, _ := prRead(ws, "pr.md")
+	view, _ := json.Marshal(map[string]any{"title": title, "body": strings.ReplaceAll(text, "\n", "\r\n") + "\r\n", "labels": []string{}})
+	openView = string(view)
+	if calls, note, left, said, _ := run(spec, "https://github.com/o/r/pull/9", "y", nil); len(calls) != 2 || !strings.Contains(note, "pull/9") || left || !strings.Contains(said, "open already") || strings.Contains(said, "differ") || strings.Contains(said, "could not be read") {
+		t.Errorf("with one open: %v, %q, left %v\n%s", calls, note, left, said)
 	}
 	// GitHub refuses: said, and left.
 	if _, note, left, said, _ := run(spec, "", "y", errors.New("exit 1")); note != "" || !left || !strings.Contains(said, "could not be opened") {
@@ -294,6 +305,11 @@ func TestPRLabels(t *testing.T) {
 	if _, body, labels, err := prRead(ws, "plain.md"); err != nil || len(labels) != 0 || !strings.Contains(body, "labels: not this") {
 		t.Errorf("a line further down is text: %q %v %v", body, labels, err)
 	}
+	// A description may itself begin with the word: it follows a blank line.
+	write("text.md", "# metrics: add tenant label\n\nLabels: tenant and namespace are added to every series.\n")
+	if _, body, labels, err := prRead(ws, "text.md"); err != nil || len(labels) != 0 || !strings.HasPrefix(body, "Labels: tenant") {
+		t.Errorf("a description that begins with Labels: %q %v %v", body, labels, err)
+	}
 	write("only.md", "# Fix the thing\nlabels: a\n")
 	if _, _, _, err := prRead(ws, "only.md"); err == nil {
 		t.Error("labels and no description is read")
@@ -317,6 +333,12 @@ func TestPRLabels(t *testing.T) {
 			case "edit":
 				if args[len(args)-1] == noLabel {
 					return "'" + noLabel + "' not found", errors.New("exit 1")
+				}
+				for i, a := range args {
+					if a == "--body-file" {
+						b, _ := os.ReadFile(args[i+1])
+						body = string(b)
+					}
 				}
 				return "", nil
 			}
@@ -353,17 +375,48 @@ func TestPRLabels(t *testing.T) {
 	if calls, note, said, _ := run("", "", "y", "Backport release-1.1"); len(edits(calls)) != 2 || !strings.Contains(said, "Not labelled") || !strings.Contains(note, "could not be added") {
 		t.Errorf("a label that is not there: %v, %q\n%s", edits(calls), note, said)
 	}
-	// Open already, with one of the two: the other is added on a yes.
-	calls, note, _, _ = run("https://github.com/o/r/pull/9", "backport release-1.2\n", "y", "")
-	if got := edits(calls); len(got) != 1 || got[0] != "https://github.com/o/r/pull/9 --add-label Backport release-1.1" || !strings.Contains(note, "pull/9") {
-		t.Errorf("open already: %v, %q", got, note)
+	// Open already, with the same text and one of the two labels: the
+	// other is added on a yes, and nothing else is asked.
+	view := func(title, body string, labels ...string) string {
+		type l struct {
+			Name string `json:"name"`
+		}
+		v := struct {
+			Title  string `json:"title"`
+			Body   string `json:"body"`
+			Labels []l    `json:"labels"`
+		}{Title: title, Body: body}
+		for _, n := range labels {
+			v.Labels = append(v.Labels, l{n})
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
 	}
-	if calls, _, _, _ := run("https://github.com/o/r/pull/9", "backport release-1.2\n", "n", ""); len(edits(calls)) != 0 {
+	calls, note, said, _ = run("https://github.com/o/r/pull/9", view("Fix the thing", "Why it was wrong.\r\n", "backport release-1.2"), "y", "")
+	if got := edits(calls); len(got) != 1 || got[0] != "https://github.com/o/r/pull/9 --add-label Backport release-1.1" || !strings.Contains(note, "pull/9") || strings.Contains(said, "differ") {
+		t.Errorf("open already: %v, %q\n%s", got, note, said)
+	}
+	if calls, _, _, _ := run("https://github.com/o/r/pull/9", view("Fix the thing", "Why it was wrong.", "backport release-1.2"), "n", ""); len(edits(calls)) != 0 {
 		t.Errorf("open already, on no: %v", edits(calls))
 	}
 	// With them all: nothing asked, nothing added.
-	if calls, _, said, _ := run("https://github.com/o/r/pull/9", "Backport release-1.1\nbackport release-1.2", "y", ""); len(edits(calls)) != 0 || strings.Contains(said, "lacks") {
+	if calls, _, said, _ := run("https://github.com/o/r/pull/9", view("Fix the thing", "Why it was wrong.", "Backport release-1.1", "backport release-1.2"), "y", ""); len(edits(calls)) != 0 || strings.Contains(said, "lacks") {
 		t.Errorf("open already with them all: %v\n%s", edits(calls), said)
+	}
+	// Open already with another description (the first commit's message,
+	// say): shown, and replaced with the file's on a yes; kept on a no.
+	old := view("fix: a commit subject", "the commit's message", "Backport release-1.1", "backport release-1.2")
+	calls, note, said, body = run("https://github.com/o/r/pull/9", old, "y", "")
+	got := edits(calls)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "https://github.com/o/r/pull/9 --title Fix the thing --body-file ") || body != "Why it was wrong.\n" || !strings.Contains(said, "differ") || !strings.Contains(said, "Replaced") || !strings.Contains(note, "are now as in pr.md") {
+		t.Errorf("another description, on yes: %v, body %q, note %q\n%s", got, body, note, said)
+	}
+	if calls, note, _, _ := run("https://github.com/o/r/pull/9", old, "n", ""); len(edits(calls)) != 0 || !strings.Contains(note, "kept its title and description") {
+		t.Errorf("another description, on no: %v, %q", edits(calls), note)
+	}
+	// It cannot be read: nothing is changed.
+	if calls, _, said, _ := run("https://github.com/o/r/pull/9", "not json", "y", ""); len(edits(calls)) != 0 || !strings.Contains(said, "could not be read") {
+		t.Errorf("unreadable: %v\n%s", edits(calls), said)
 	}
 }
 
@@ -378,9 +431,34 @@ func TestLabelsNotByHand(t *testing.T) {
 			t.Errorf("%q: %v", next, err)
 		}
 	}
-	for _, next := range []string{"P on its row", "post the replies; the labels are named in pr-fix.md", ""} {
+	for _, next := range []string{"P on its row", "post the replies; the labels are named in pr-fix.md", "", "push; ws will add the backport labels", "read brief-metrics.md: adding labels to the histogram changes its cardinality"} {
 		if err := checkStep(dir, "review", "push", "fix staged", next, false); err != nil {
 			t.Errorf("%q refused: %v", next, err)
 		}
+	}
+}
+
+// A session does not hand the user a gh command for what ws carries out.
+func TestGhNotByHand(t *testing.T) {
+	for text, want := range map[string]bool{
+		"read pr-x.md, then replace the description: cd ~/x && tail -n +3 pr-x.md | gh pr edit 11354 -R o/r --body-file -": true,
+		"gh pr comment 12 -R o/r --body 'done'": true,
+		"gh pr create --fill":                   true,
+		"P on its row":                          false,
+		"gh run rerun 123 --failed":             false,
+		"the gh pr checks output is in ci.txt":  false,
+	} {
+		if got := ghByHand.MatchString(text); got != want {
+			t.Errorf("%q: %v", text, got)
+		}
+	}
+	now := time.Now()
+	root := t.TempDir()
+	rs := []row{{Kind: "session", Workspace: "fix", Sandbox: "fix", State: "idle", Eff: "review", Declared: "review", Do: "read", Line: "green; its description is the old commit message", NextStep: "read pr-x.md, then: gh pr edit 5 -R o/r --body-file pr-x.md", DeclaredAt: now, Since: now}}
+	rs[0].Cause = causeOf(rs[0], root)
+	classify(rs, state{}, now)
+	f, ok := faultOf(rs, rs[0], root, state{}, now)
+	if !ok || !strings.Contains(f.Why, "gh command") || !strings.Contains(auditText(f), "pr=<file>") {
+		t.Errorf("a gh command by hand: %+v, %v", f, ok)
 	}
 }

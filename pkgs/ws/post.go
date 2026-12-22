@@ -174,6 +174,28 @@ func toPost(root, pr string, places []string) (name, dir string, ds []draft, alr
 			}
 		}
 	}
+	if len(ds) > 0 || hasStaged {
+		return
+	}
+	// Nowhere it was looked for: a project's task, or another session,
+	// may have drafted its replies in a workspace of its own. Replies
+	// name their pull request in full; a staged review's folder names
+	// only its number, so that is not looked for there.
+	es, _ := os.ReadDir(root)
+	for _, e := range es {
+		n := e.Name()
+		if !e.IsDir() || strings.HasPrefix(n, ".") || n == name {
+			continue
+		}
+		at := filepath.Join(root, n)
+		// Only its files of replies: any other note there may name the
+		// pull request with a link on a line of its own.
+		d, was := pendingDrafts(at, pr)
+		d = slices.DeleteFunc(d, func(x draft) bool { return !strings.HasPrefix(filepath.Base(x.File), "replies") })
+		if len(d) > 0 {
+			return n, at, d, was, stagedReview{}, false
+		}
+	}
 	return
 }
 
@@ -366,6 +388,7 @@ func quote(s string, n int) string {
 // post walks the user through what was drafted for a pull request and posts
 // what they confirm. from names workspaces to look in first.
 func post(w world, name string, sc *script, from ...string) error {
+	postQuit = false
 	// A workspace, and no pull request: what it drafted for Linear.
 	if _, isPR := prKey(name); !isPR {
 		if ws := strings.TrimRight(name, "/"); plainWorkspace(ws) && dirID(filepath.Join(w.root, ws)) != "" {
@@ -408,6 +431,8 @@ func post(w world, name string, sc *script, from ...string) error {
 	// What was refused for naming Claude as an author or linking to a
 	// session (attribution.go): its session is told, to put it right.
 	var carried []string
+	// By reply: one the user put right here and posted is refused no more.
+	carriedBy := map[int]string{}
 
 	// Replies and comments a session drafted in the workspace: the one
 	// the caller names first (from), then the one the pull request
@@ -427,6 +452,11 @@ func post(w world, name string, sc *script, from ...string) error {
 			}
 		}
 	}()
+	// Whose text this is, when it is not the pull request's own workspace
+	// or the row it was asked from.
+	if (len(ds) > 0 || hasStaged) && wsName != "" && !slices.Contains(places, wsName) {
+		fmt.Printf("%sDrafted in the workspace %s.%s\n", bold, wsName, reset)
+	}
 	if already > 0 {
 		fmt.Printf("%s%d replies or comments drafted for %s are already posted, and not shown again.%s\n", dim, already, pr, reset)
 	}
@@ -454,6 +484,12 @@ func post(w world, name string, sc *script, from ...string) error {
 		if wsName == "" {
 			return
 		}
+		for _, why := range carriedBy {
+			if !slices.Contains(carried, why) {
+				carried = append(carried, why)
+			}
+		}
+		slices.Sort(carried)
 		if len(carried) > 0 {
 			home, _ := os.UserHomeDir()
 			_ = send(w.root, w.sessionsDir, home, wsName, fmt.Sprintf("[ws] ws post refused what you drafted for %s: %s. Nothing that goes out in the user's name names Claude as an author or links to a session: take it out, and say with ws status when it is ready again.", pr, strings.Join(carried, "; ")))
@@ -587,9 +623,7 @@ func post(w world, name string, sc *script, from ...string) error {
 				if err := attributionIn("this reply", d.Body); err != nil {
 					fmt.Printf("%sNot posted: %s (e edits it here).%s\n", red, err, reset)
 					stepLeft("a reply was not posted")
-					if !slices.Contains(carried, err.Error()) {
-						carried = append(carried, err.Error())
-					}
+					carriedBy[i] = err.Error()
 					if all {
 						all = false
 						show(i)
@@ -613,6 +647,7 @@ func post(w world, name string, sc *script, from ...string) error {
 					continue
 				}
 				fmt.Println(green + "Posted." + reset)
+				delete(carriedBy, i)
 				posted++
 				// As it was drafted, whatever it was edited to here: the
 				// file still holds that, and must not offer it again.
@@ -631,6 +666,9 @@ func post(w world, name string, sc *script, from ...string) error {
 				}
 			case "q", "quit":
 				fmt.Printf("\n%d posted.\n", posted)
+				// Left before the end: what remains is still to post.
+				postQuit = true
+				stepLeft("left before all of it was gone through")
 				return nil
 			}
 		}
@@ -825,7 +863,34 @@ func post(w world, name string, sc *script, from ...string) error {
 		case is.State == "closed":
 			fmt.Println("It was closed without merging.")
 		default:
-			fmt.Printf("Have its session draft them: ws open %s (R in the list asks it for a review)\n", pr)
+			// Its session said there was something to post: ws asks it
+			// what, for the user, and its row is out of the Inbox until
+			// it has answered. Not one open in a window: what is sent
+			// would be typed into the user's line.
+			// Only when this is what it spoke of, and it has nothing else
+			// to post: a session with replies for another pull request,
+			// or an update for the tracker, said nothing wrong.
+			said, _ := loadDeclared(wsDir)
+			about, _ := prKey(said.PR)
+			if wsName != "" && said.Do == "post" && sc == nil && (about == "" || strings.EqualFold(about, pr)) && len(leftToPost(wsDir)) == 0 && !stagedForGitHub(wsDir) && !offersLinear(wsDir) {
+				now := time.Now()
+				if at := time.UnixMilli(loadStateOr(w.statePath).Asked[wsName]); now.Sub(at) < auditEvery {
+					fmt.Printf("%s said it had something to post, was asked what %s ago, and has not staged it yet.\n", wsName, ago(now.Sub(at)))
+					stepLeft("nothing was drafted")
+					return nil
+				}
+				h, herr := findHolder(w.root, wsName)
+				f := auditFinding{Row: wsName, Step: "post", Why: "it says post and nothing is staged to post for " + pr}
+				home, _ := os.UserHomeDir()
+				if herr != nil || !h.Attached {
+					if err := askAgain(w.statePath, wsName, f, now, func(text string) error { return send(w.root, w.sessionsDir, home, wsName, text) }); err == nil {
+						fmt.Printf("%s said it had something to post: it is asked what. Its row is out of the Inbox until it has answered, and comes back by itself.\n", wsName)
+						stepLeft("nothing was drafted")
+						return nil
+					}
+				}
+			}
+			fmt.Println("Nothing waits to be posted for it.")
 		}
 		return nil
 	}
@@ -1061,4 +1126,30 @@ func leftToPost(dir string) []string {
 		}
 	}
 	return out
+}
+
+// postQuit is set when the user left the last ws post with q: whoever
+// goes on to another pull request for them stops there.
+var postQuit bool
+
+// prBranch is the branch a pull request is made from, as "owner/repo:branch"
+// in lower case (as ws push names what is on a remote); "" when GitHub
+// does not say.
+func prBranch(pr string) string {
+	m := prRE.FindStringSubmatch(pr)
+	if m == nil {
+		return ""
+	}
+	var is struct {
+		Head struct {
+			Ref  string `json:"ref"`
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+	}
+	if err := ghJSON(&is, "repos/"+m[1]+"/"+m[2]+"/pulls/"+m[3]); err != nil || is.Head.Repo == nil || is.Head.Ref == "" {
+		return ""
+	}
+	return strings.ToLower(is.Head.Repo.FullName + ":" + is.Head.Ref)
 }

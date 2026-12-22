@@ -42,6 +42,13 @@ const (
 
 // idleFor is how long a session has been at its prompt.
 func idleFor(st state, ws string, s session, now time.Time) time.Duration {
+	return now.Sub(time.UnixMilli(idleSince(st, ws, s)))
+}
+
+// idleSince is since when a session has been at its prompt (Unix
+// milliseconds): the very time its row in the list goes by, so that
+// stopping it changes nothing about what the row is listed for.
+func idleSince(st state, ws string, s session) int64 {
 	since := s.StatusUpdatedAt
 	if since == 0 {
 		since = s.UpdatedAt
@@ -51,7 +58,7 @@ func idleFor(st state, ws string, s session, now time.Time) time.Duration {
 	if rl, ok := st.Reloaded[ws]; ok && since < rl.At+reloadGrace.Milliseconds() && rl.Since > 0 {
 		since = rl.Since
 	}
-	return now.Sub(time.UnixMilli(since))
+	return since
 }
 
 // idleCandidate is a sandbox that may be stopped now, with how long it
@@ -144,7 +151,7 @@ func idleStop(w world, c idleCandidate) error {
 		if st.Idled == nil {
 			st.Idled = map[string]idled{}
 		}
-		st.Idled[ws] = idled{At: at.UnixMilli(), Session: c.s.SessionID, Since: at.Add(-c.idle).UnixMilli()}
+		st.Idled[ws] = idled{At: at.UnixMilli(), Session: c.s.SessionID, Since: idleSince(st, ws, c.s)}
 		return st.save(w.statePath)
 	})
 	if err != nil {
@@ -409,7 +416,7 @@ func stoppedRow(root, ws string, st state, gh ghCache, now time.Time) (row, bool
 		_, reached := st.Idled[ws]
 		if over := waitOver(d, gh); over != "" && overQuiet(root, ws, d, gh, st, reached, now) {
 			r.Note = overNote(d, gh)
-		} else if over != "" && !(strings.HasPrefix(over, "CI ") && ciKnown(root, ws, d)) {
+		} else if over != "" && !(strings.HasPrefix(over, "CI ") && ciKnown(root, d)) {
 			r.Eff, r.Note = "review", overPrefix+over
 		}
 	}

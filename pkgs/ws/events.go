@@ -38,6 +38,9 @@ type prPulse struct {
 	// commit (Unix milliseconds): a session that says it waits on CI
 	// after that knew of them (status.go, ciKnown).
 	ChecksAt int64 `json:"checks_at,omitempty"`
+	// When its newest commit was first seen (Unix milliseconds); 0 for
+	// one that was there before ws noted it.
+	HeadAt   int64 `json:"head_at,omitempty"`
 	Conflict bool  `json:"conflict,omitempty"`
 	// GitHub had not worked out whether it conflicts (it does that again
 	// after every push to the base branch): Conflict is not to be trusted.
@@ -862,13 +865,18 @@ func carryGreen(old, fresh map[string]prPulse, now time.Time) {
 		if n.Checks == "SUCCESS" && n.Work != "" {
 			n.Green = n.Work
 		}
-		n.ChecksAt = now.UnixMilli()
-		if o, ok := old[pr]; ok && o.Checks == n.Checks && o.Head == n.Head {
-			// As they were at the read before: since then, or, where
-			// that read did not note when, since before anything a
-			// session has said.
-			if n.ChecksAt = o.ChecksAt; n.ChecksAt == 0 {
-				n.ChecksAt = 1
+		// When its checks, and its newest commit, were first seen as they
+		// are now.
+		n.ChecksAt, n.HeadAt = now.UnixMilli(), now.UnixMilli()
+		if o, ok := old[pr]; ok {
+			// New commits are a change of its work: a merge of the base
+			// branch moves its head and is nothing new to look at.
+			if o.Head == n.Head || (n.Work != "" && o.Work == n.Work) {
+				n.HeadAt = o.HeadAt
+			}
+			// 1 was once written for "not known".
+			if o.Head == n.Head && o.Checks == n.Checks && o.ChecksAt > 1 {
+				n.ChecksAt = o.ChecksAt
 			}
 		}
 		fresh[pr] = n

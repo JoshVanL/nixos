@@ -294,7 +294,7 @@ var inboxActions = [][2]string{
 	{"remind", "a reminder: d when it is done, z for an hour later"},
 	{"post", "post what is staged, each part after your y (ws post)"},
 	{"merge", "open the pull request in the browser, to merge or approve it"},
-	{"ci", "open the pull request in the browser, to act on its CI"},
+	{"ci", "run its failed CI jobs again; runs that wait for approval after your y (ws ci)"},
 	{"push", "show the commit, then commit and push after your y (ws push)"},
 	{"decide", "open the session, which waits for your answer"},
 	{"fix", "hand your pull request to its session: the comments and CI on it (ws review)"},
@@ -338,7 +338,9 @@ func doCommand(step string, r row, kids []row) []string {
 		return []string{"post", pr}
 	case step == "push" && r.Workspace != "" && !filepath.IsAbs(r.Workspace):
 		return []string{"push", r.Workspace}
-	case (step == "merge" || step == "ci") && pr != "":
+	case step == "ci" && pr != "":
+		return []string{"ci", pr}
+	case step == "merge" && pr != "":
 		return []string{"web", pr}
 	case (step == "review" || step == "fix") && pr != "":
 		return []string{"review", pr}
@@ -421,7 +423,7 @@ func phoneStep(step, name string) string {
 	case "merge":
 		return "Ready to merge or approve: Open on GitHub."
 	case "ci":
-		return "Its CI needs you (approve its runs, or run a job again): Open on GitHub."
+		return "Its CI needs you: Enter runs its failed jobs again, and asks before it approves runs that wait."
 	case "read":
 		return "It has something for you to read: see its last message below."
 	}
@@ -479,13 +481,10 @@ func stepOf(r row, kids []row, root string) string {
 		return said
 	case r.Eff == "asking" || r.State == "waiting" || r.Stage == "Claude has a question":
 		return "decide"
-	case r.Kind == "github" && r.Back && slices.ContainsFunc(kids, func(k row) bool { return k.Kind != "github" && needsUser(k.Level) && k.Do != "" }):
-		// Back for what its session asks: the step is the session's.
-		for _, k := range kids {
-			if k.Kind != "github" && needsUser(k.Level) && k.Do != "" {
-				return stepOf(k, nil, root)
-			}
-		}
+	case r.Kind == "github" && r.Back && backStep(kids, root) != "":
+		// Back for what its session asks: the step is the session's,
+		// said or not (a question with no step is one to answer).
+		return backStep(kids, root)
 	case r.Staged || slices.ContainsFunc(kids, func(k row) bool { return k.Staged }):
 		return "post"
 	case r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) && root != "" && hasStaged(filepath.Join(root, r.Workspace)):
@@ -1331,4 +1330,18 @@ func restateAsk(r row) string {
 func controlJob(r row) bool {
 	home, err := os.UserHomeDir()
 	return err == nil && r.Kind == "job" && r.Workspace == controlDir(home)
+}
+
+// backStep is the step of the session under a pull request's row that
+// needs the user, "" when none does or it has nothing of its own to do (a
+// turn that ended without a word leaves the pull request's own step).
+func backStep(kids []row, root string) string {
+	for _, k := range kids {
+		if k.Kind != "github" && needsUser(k.Level) {
+			if s := stepOf(k, nil, root); s != "" && s != "look" {
+				return s
+			}
+		}
+	}
+	return ""
 }

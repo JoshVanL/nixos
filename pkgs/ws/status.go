@@ -65,7 +65,7 @@ var statusStates = [][2]string{
 var statusActions = [][2]string{
 	{"post", "a review or replies you staged are ready for the user to post (ws post)"},
 	{"merge", "a pull request is ready for the user to merge or approve on GitHub"},
-	{"ci", "the user must act on CI on GitHub: approve its workflow runs, or run a job again"},
+	{"ci", "the user must act on CI on GitHub: run failed jobs again, or approve its workflow runs (ws does either on their Enter; with --pr)"},
 	{"push", "work is ready for the user to commit and push; say which with --push"},
 	{"decide", "the user must decide or answer something before you can go on"},
 	{"read", "there is something for the user to read first; name the file in --next"},
@@ -489,23 +489,11 @@ func saidAfterMerge(d declared, gh ghCache) bool {
 // failure (a flaky job, a check that is not its own) and waits all the
 // same, so the result is no news and no turn of the user's. A new commit
 // or a change of the checks since ends that.
-func ciKnown(root, ws string, d declared) bool {
+func ciKnown(root string, d declared) bool {
 	if d.State != "waiting" || d.On != "ci" || d.PR == "" {
 		return false
 	}
-	prw := loadPRWatch(root)
-	// It was told of the failure by ws itself before it said so, and of
-	// nothing about that pull request's checks since: it knew.
-	var told prEvent
-	for _, e := range prw.Log[ws] {
-		if strings.EqualFold(e.PR, d.PR) && strings.HasPrefix(e.What, "CI ") && e.At.After(told.At) {
-			told = e
-		}
-	}
-	if told.What == "CI failed" && told.At.Before(time.UnixMilli(d.At)) {
-		return true
-	}
-	for pr, p := range prw.Pulses {
+	for pr, p := range loadPRWatch(root).Pulses {
 		if strings.EqualFold(pr, d.PR) {
 			return p.ChecksAt != 0 && p.ChecksAt < d.At
 		}
@@ -515,7 +503,29 @@ func ciKnown(root, ws string, d declared) bool {
 
 // labelsByHand matches a next step that has the user add labels to a
 // pull request themselves, which ws does for them (openpr.go).
-var labelsByHand = regexp.MustCompile(`(?i)\badd(ing)? (the |these |those |its )?(backport )?labels?\b`)
+// An instruction, at the start of a clause: not "ws will add the labels",
+// nor "adding labels to the histogram".
+var labelsByHand = regexp.MustCompile(`(?i)(^|[:;,.]\s*|\bthen\s+|\band\s+)add (the |these |those |its )?(backport )?labels?\b`)
+
+// ghByHand matches a step that hands the user a gh command for something
+// ws carries out itself after their yes: opening a pull request, changing
+// its title, description or labels, commenting on it or reviewing it.
+// The command with something after it (a flag, a number, a link): a
+// status that only speaks of one is not it.
+var ghByHand = regexp.MustCompile(`(?i)\bgh\s+pr\s+(create|edit|comment|review)\s+(?:-\S|#?\d+\b|https?://)`)
+
+// ghByHandHint says what to do instead.
+func ghByHandHint(verb string) string {
+	switch strings.ToLower(verb) {
+	case "comment", "review":
+		return "do not hand the user a gh pr " + verb + " command: draft the comment or the replies in a replies-*.md file, or stage the review, and say --do post. ws posts them after their yes."
+	}
+	return "do not hand the user a gh pr " + verb + " command: write the pull request's title, description and labels in a file (line 1 \"# <title>\", an optional \"labels: <label>, <label>\" line, then the description) and name it with a push, --do push --push clone=<dir>,remote=<remote>,branch=<branch>,pr=<file>,into=<owner/repo>. ws opens the pull request after their yes; for one that is open already it replaces the title and description where they differ and adds the labels it lacks. It works the same when nothing is left to push."
+}
+
+// ghRunByHand matches a command that runs a workflow run again, which ws
+// does itself for a ci step (cistep.go).
+var ghRunByHand = regexp.MustCompile(`(?i)\bgh\s+run\s+rerun\b`)
 
 // commandsFile matches a next step that sends the user to a file of
 // commands to run by hand.

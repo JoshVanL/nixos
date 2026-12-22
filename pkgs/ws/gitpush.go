@@ -590,19 +590,41 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	w.AheadAll, _ = strconv.Atoi(count)
 	list, _ := w.out("", append([]string{"log", "--oneline", "-n", strconv.Itoa(aheadShown)}, w.lacks...)...)
 	w.Ahead = nonEmptyLines([]byte(plain(list)))
-	// What it would send out as committed by the user: none of it names
-	// Claude as an author or links to a session (attribution.go). Commits
-	// of other people that a merge brings along are theirs.
-	me, _ := w.out("", "config", "--get", "user.email")
-	logs, _ := w.out("", append([]string{"log", "-n", "500", "--format=%h%x1f%ce%x1f%B%x1e"}, w.lacks...)...)
+	// The branch's own commits that it would send out: none names Claude
+	// as an author, in its message or as who made it, or links to a
+	// session (attribution.go). Its own are those on its line (a merge's
+	// other side is what the merge brought along) that the repository it
+	// was cloned from does not have either.
+	logs, err := w.out("", append([]string{"log", "--first-parent", "-n", "500", "--format=%H%x1f%an <%ae>%x1f%cn <%ce>%x1f%B%x1e"}, w.lacks...)...)
+	if err != nil {
+		return w, fmt.Errorf("%s: the commits it would push could not be read (%w): nothing is pushed unread", p.Clone, err)
+	}
+	var upstream []string
+	asked := false
 	for _, c := range strings.Split(logs, "\x1e") {
-		f := strings.SplitN(strings.TrimSpace(c), "\x1f", 3)
-		if len(f) != 3 || (me != "" && !strings.EqualFold(f[1], me)) {
+		f := strings.SplitN(strings.TrimSpace(c), "\x1f", 4)
+		if len(f) != 4 {
 			continue
 		}
-		if err := attributionIn("commit "+f[0]+" in "+p.Clone, f[2]); err != nil {
-			return w, err
+		bad := attributionIn("commit "+f[0][:min(len(f[0]), 9)]+" in "+p.Clone, f[3])
+		for _, who := range f[1:3] {
+			if bad == nil && claudeIdentity.MatchString(who) {
+				bad = attributionErr{What: "commit " + f[0][:min(len(f[0]), 9)] + " in " + p.Clone, Line: who}
+			}
 		}
+		if bad == nil {
+			continue
+		}
+		// One the repository it was cloned from has is not this branch's
+		// to reword. Asked only now, when it matters.
+		if !asked {
+			asked = true
+			upstream = w.originTips()
+		}
+		if slices.ContainsFunc(upstream, func(tip string) bool { return w.git("merge-base", "--is-ancestor", f[0], tip).Run() == nil }) {
+			continue
+		}
+		return w, bad
 	}
 	return w, nil
 }
@@ -1036,6 +1058,10 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 				// stages that again, so that it stays the user's step.
 				left++
 				pushed[len(pushed)-1] += "; its pull request is not open yet: say your status again with --do push and the same --push, so that the user can open it"
+			case how == prKept && sc != nil:
+				// From the phone a question not answered yet reads as a
+				// no: it stays to be answered.
+				left++
 			case how == prDeclined:
 				left++
 			case sent:
@@ -1073,4 +1099,44 @@ func (w pushWork) write(also []string, args ...string) ([]byte, error) {
 		return nil, err
 	}
 	return cmd.CombinedOutput()
+}
+
+// originTips is the branch tips of the repository the clone was made
+// from (its origin, where that is on GitHub) that the clone has too:
+// what is reachable from them is upstream's, not the branch's own. Asked
+// without a key, as the push remote is; none when it does not answer.
+func (w pushWork) originTips() []string {
+	origin, err := w.in("config", "--get", "remote.origin.url")
+	url := strings.TrimSpace(string(origin))
+	if err != nil || !pushURL.MatchString(url) {
+		return nil
+	}
+	if m := sshGitHub.FindStringSubmatch(url); m != nil {
+		url = "https://github.com/" + m[1]
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, gitPath(), "--git-dir="+w.gitDir, "-c", "credential.helper=", "-c", "core.askPass=", "ls-remote", "--heads", url)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=")
+	b, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var tips []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if sha, _, ok := strings.Cut(l, "\t"); ok && regexp.MustCompile(`^[0-9a-f]{40,64}$`).MatchString(sha) {
+			tips = append(tips, sha)
+		}
+	}
+	if len(tips) == 0 {
+		return nil
+	}
+	var known []string
+	have, _ := w.out(strings.Join(tips, "\n")+"\n", "cat-file", "--batch-check")
+	for _, l := range strings.Split(have, "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[1] == "commit" {
+			known = append(known, f[0])
+		}
+	}
+	return known
 }

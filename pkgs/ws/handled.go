@@ -205,7 +205,7 @@ func settleRow(r *row, rs []row, st state, now time.Time) {
 			if s.Kind == "github" || s.Workspace == "" || !(reviewWorkspace(s.Workspace, r.PR) || strings.EqualFold(s.SaidPR, r.PR)) {
 				continue
 			}
-			if (s.Eff == "waiting" || s.Eff == "done") && s.DeclaredAt.After(r.Since) {
+			if (s.Eff == "waiting" || s.Eff == "done") && s.DeclaredAt.After(r.seenAt()) {
 				quietly("its session has seen it and says: " + s.Line)
 				return
 			}
@@ -253,6 +253,7 @@ func hideUnclear(rs []row, root string, st state, now time.Time) bool {
 		return false
 	}
 	found, _ := auditRows(rs, root)
+	told := loadPRWatch(root).AuditTold
 	changed := false
 	for _, f := range found {
 		i := slices.IndexFunc(rs, func(r row) bool { return r.Name() == f.Row && r.Parent == "" })
@@ -270,7 +271,7 @@ func hideUnclear(rs []row, root string, st state, now time.Time) bool {
 		// Asked a moment ago on the user's Enter (askAgain): out until it
 		// has answered, however old its status is.
 		asked := r.Workspace != "" && now.Sub(time.UnixMilli(st.Asked[r.Workspace])) < unclearFor
-		if !asked && (!st.wakes || r.Kind != "session" || !reachable(*r, st) || r.Eff == "stalled" || r.Stuck != nil || r.Cause.At.IsZero() || now.Sub(r.Cause.At) >= unclearFor) {
+		if !asked && (!st.wakes || r.Kind != "session" || !reachable(*r, st) || r.Eff == "stalled" || r.Stuck != nil || r.Cause.At.IsZero() || now.Sub(r.Cause.At) >= unclearFor || !willAsk(told, f, *r, now)) {
 			continue
 		}
 		r.Level, r.Unclear = quiet, f.Why
@@ -284,25 +285,33 @@ func hideUnclear(rs []row, root string, st state, now time.Time) bool {
 // r, and the rows that are one piece of work with it. For a project
 // listed for its pull requests, only the pull request the step was for.
 func handledWith(rs []row, r row, pr string) []row {
-	kids := kidsOf(rs, r)
 	if r.Raised {
-		for _, k := range kids {
+		for _, k := range kidsOf(rs, r) {
 			if k.Kind == "github" && pr != "" && strings.EqualFold(k.PR, pr) {
 				return []row{k}
 			}
 		}
 		return []row{r}
 	}
-	out := append([]row{r}, kids...)
+	out := []row{r}
 	// The session that reviews a pull request and the pull request are
-	// one piece of work. A project is not one with its pull requests:
-	// what its manager asked stays.
-	if r.Parent != "" && r.Kind != "github" {
-		for _, p := range rs {
-			if p.Parent == "" && p.Kind == "github" && p.Name() == r.Parent && reviewWorkspace(r.Workspace, p.PR) {
-				out = append(out, p)
-			}
+	// one piece of work, wherever each is listed; so are a session and
+	// the pull request its step was for, when one is listed under the
+	// other. For a project the caller names that pull request only when
+	// the step was carried out on it (a merge, its CI): what its manager
+	// asked otherwise is its own, and its pull requests' rows stay.
+	for _, o := range rs {
+		grouped := o.Parent == r.Name() || (r.Parent != "" && r.Parent == o.Name())
+		switch {
+		case (o.Kind == "github") == (r.Kind == "github"):
+			continue
+		case r.Kind == "github" && o.Workspace != "" && reviewWorkspace(o.Workspace, r.PR):
+		case r.Kind != "github" && reviewWorkspace(r.Workspace, o.PR):
+		case r.Kind != "github" && grouped && pr != "" && strings.EqualFold(o.PR, pr):
+		default:
+			continue
 		}
+		out = append(out, o)
 	}
 	return out
 }
@@ -356,7 +365,9 @@ func causesAfter(w world, before []row, now time.Time) map[string]string {
 	}
 	for _, b := range before {
 		for _, a := range after {
-			if handledKey(a) == handledKey(b) && (a.Kind == "github") == (b.Kind == "github") && a.DeclaredAt.Equal(b.DeclaredAt) {
+			// Only what the step itself changed: a session that has not
+			// spoken since, and on GitHub nothing but what was staged.
+			if handledKey(a) == handledKey(b) && (a.Kind == "github") == (b.Kind == "github") && a.DeclaredAt.Equal(b.DeclaredAt) && (a.Kind != "github" || unstaged(a.Cause.Key) == unstaged(b.Cause.Key)) {
 				out[handledKey(b)] = a.Cause.Key
 			}
 		}
@@ -408,12 +419,14 @@ func pushSum(dir string, r row) string {
 // on, so what it asks next is new even in the same words; and a
 // background job that is blocked no more may block again. It reports
 // how many were dropped.
-func forgetHandled(statePath string, rs []row, jobsRead bool) int {
+func forgetHandled(statePath string, rs []row, jobs []job, jobsRead bool) int {
 	gone := func(st state) []string {
 		var out []string
 		for k, h := range st.Handled {
 			if strings.HasPrefix(k, "job:") {
-				if jobsRead && !slices.ContainsFunc(rs, func(r row) bool { return handledKey(r) == k }) {
+				// By the jobs as read, not by their rows: a job has no
+				// row while a sandbox runs where it is.
+				if jobsRead && !slices.ContainsFunc(jobs, func(j job) bool { return "job:"+j.ID == k }) {
 					out = append(out, k)
 				}
 				continue
@@ -483,9 +496,35 @@ func dealtToday(rs []row, now time.Time) int {
 // failed, or part of it is still to do. Its row is then not dealt with.
 const stepLeftEnv = "WS_STEP_LEFT"
 
+// postFromEnv names the workspace whose row ws post was asked from (ws
+// do): its drafts are looked for first.
+const postFromEnv = "WS_POST_FROM"
+
 // stepLeft says so, when asked to.
 func stepLeft(why string) {
 	if f := os.Getenv(stepLeftEnv); f != "" {
 		_ = os.WriteFile(f, []byte(why+"\n"), 0o600)
 	}
+}
+
+// unstaged is a pull request row's cause without what is staged for it.
+func unstaged(key string) string {
+	k, _, _ := strings.Cut(key, "|staged ")
+	return k
+}
+
+// seenAt is when what a pull request's row is listed for happened, as
+// far as ws saw it happen: its checks turning, its newest commit
+// arriving. Since alone is the commit's own date, which is before both.
+func (r row) seenAt() time.Time {
+	if r.SeenAt.After(r.Since) {
+		return r.SeenAt
+	}
+	return r.Since
+}
+
+// loadStateOr is the state, empty when it cannot be read.
+func loadStateOr(statePath string) state {
+	st, _ := loadState(statePath)
+	return st
 }

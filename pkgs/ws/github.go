@@ -479,9 +479,15 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 		// team; one of another person, or of a bot, is not theirs at all.
 		since, reason := pr.UpdatedAt, "Review requested by @"+pr.Author.Login
 		bot := isBot(pr.Author)
+		// Asked by a person at any time, of the user or of a team: it is
+		// a person's request, whatever a bot asked for afterwards.
+		person := false
 		var newest time.Time
 		for _, e := range pr.TimelineItems.Nodes {
 			byName, team := strings.EqualFold(e.RequestedReviewer.Login, me), e.RequestedReviewer.Typename == "Team"
+			if (byName || team) && !isBot(e.Actor) {
+				person = true
+			}
 			if (!byName && !team) || e.CreatedAt.Before(newest) {
 				continue
 			}
@@ -494,7 +500,7 @@ func inbox(requested, mine, reviewed ghResult) []ghItem {
 		}
 		add(pr, "review", reason, since)
 		if n := len(items); n > 0 && items[n-1].URL == pr.URL && items[n-1].State == "review" {
-			items[n-1].Bot = bot
+			items[n-1].Bot = bot && !person
 		}
 	}
 

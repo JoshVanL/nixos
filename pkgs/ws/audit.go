@@ -46,6 +46,8 @@ func auditRows(rs []row, root string) (found []auditFinding, turns int) {
 		switch {
 		case r.State == "finished":
 			why = "every wave has merged: nothing is left to do"
+		case own && (r.Declared == "blocked" || r.Declared == "review" || r.Declared == "asking") && ghByHand.MatchString(r.NextStep+" "+r.Line):
+			why = "it hands you a gh command to run, for something ws carries out itself"
 		case commandsFile.MatchString(r.NextStep):
 			why = "it sends you to a file of commands to run by hand"
 		case own && r.Do == "push" && len(r.Push) == 0:
@@ -179,12 +181,7 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 		if !idle && !slices.ContainsFunc(hs, func(h holder) bool { return h.Workspace == ws }) {
 			continue // killed, or never started: nothing to tell
 		}
-		// Of one status, or of one turn's end for a session that said none.
-		at := r.DeclaredAt
-		if at.IsZero() {
-			at = r.Since
-		}
-		key := f.Why + " @" + at.UTC().Format(time.RFC3339)
+		key := auditKey(f, r)
 		// Asked a moment ago on the user's Enter (askAgain): not twice.
 		if now.Sub(time.UnixMilli(st.Asked[ws])) < unclearFor {
 			continue
@@ -204,6 +201,8 @@ func auditToTell(rs []row, root string, st state, hs []holder, prw *prWatch, now
 // auditHint is what puts a fault right, in a sentence.
 func auditHint(f auditFinding) string {
 	switch {
+	case strings.Contains(f.Why, "gh command"):
+		return ghByHandHint("edit") + " A comment or replies go in a replies-*.md file with `--do post`."
 	case strings.Contains(f.Why, "file of commands"):
 		return "name no file of commands to run by hand. What is to be pushed goes through `--do push --push ...`; a step only they can take is one command or one link, written out in `--next`."
 	case strings.Contains(f.Why, "no question"):
@@ -228,7 +227,7 @@ func auditText(f auditFinding) string {
 // askable reports whether a fault leaves Enter with nothing to carry out
 // but opening the session to ask it: those ws asks about by itself.
 func askable(f auditFinding) bool {
-	for _, s := range []string{"nothing to push", "nothing is staged to post", "names no step", "did not say what it needs"} {
+	for _, s := range []string{"nothing to push", "nothing is staged to post", "names no step", "did not say what it needs", "gh command", "file of commands"} {
 		if strings.Contains(f.Why, s) {
 			return true
 		}
@@ -239,8 +238,15 @@ func askable(f auditFinding) bool {
 // faultOf is the fault of a row that is the user's turn, if it has one
 // ws can ask its session about: a session's own row, not open in a
 // window (what is sent would be typed into the user's line).
-func faultOf(rs []row, r row, root string) (auditFinding, bool) {
-	if r.Kind == "github" || r.Workspace == "" || filepath.IsAbs(r.Workspace) || r.Attached || r.State == "busy" || r.Raised {
+func faultOf(rs []row, r row, root string, st state, now time.Time) (auditFinding, bool) {
+	// Not a job (it has no session of its own to ask), nor a row that
+	// leads others: that one stays where it is, with what is under it.
+	if r.Kind == "github" || r.Kind == "job" || r.Workspace == "" || filepath.IsAbs(r.Workspace) || r.Attached || r.State == "busy" || r.Raised || r.Lead {
+		return auditFinding{}, false
+	}
+	// Asked on an Enter before, and back still at fault: asking again
+	// would only hide it again. It is opened, for the user to see.
+	if now.Sub(time.UnixMilli(st.Asked[r.Workspace])) < auditEvery {
 		return auditFinding{}, false
 	}
 	found, _ := auditRows(rs, root)
@@ -277,4 +283,22 @@ func askAgain(statePath, ws string, f auditFinding, now time.Time, tell func(tex
 		st.Asked[ws] = now.UnixMilli()
 		return st.save(statePath)
 	})
+}
+
+// auditKey names one fault of one status, or of one turn's end for a
+// session that said none: what a session is asked about once.
+func auditKey(f auditFinding, r row) string {
+	at := r.DeclaredAt
+	if at.IsZero() {
+		at = r.Since
+	}
+	return f.Why + " @" + at.UTC().Format(time.RFC3339)
+}
+
+// willAsk reports whether the watcher asks, or has asked, a row's
+// session about this fault: not when it asked about another within the
+// day, since it then leaves this one be (auditToTell).
+func willAsk(told map[string]auditTold, f auditFinding, r row, now time.Time) bool {
+	t, ok := told[r.Workspace]
+	return !ok || t.Key == auditKey(f, r) || now.Sub(time.UnixMilli(t.At)) >= auditEvery
 }

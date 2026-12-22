@@ -317,6 +317,7 @@ func watch(w world, home string) {
 	var usageFresh bool
 	var usageText string
 	var jobs []job
+	var jobsRead bool
 	var jobsAt, ghAt, briefAt, reloadAt, tokensAt, verifyAt, threadsAt time.Time
 	var tokening atomic.Bool
 	var gcAt time.Time
@@ -366,6 +367,8 @@ func watch(w world, home string) {
 		}
 		select {
 		case jobs = <-jobsDone:
+			// nil is a listing that failed: nothing is known of the jobs.
+			jobsRead = jobs != nil
 		default:
 		}
 		var notes []string
@@ -557,7 +560,7 @@ func watch(w world, home string) {
 		// A session that has moved on since the user dealt with its row,
 		// and a job blocked no more: what comes next from them is new
 		// (handled.go).
-		if n := forgetHandled(w.statePath, rs, true); n > 0 {
+		if n := forgetHandled(w.statePath, rs, jobs, jobsRead); n > 0 {
 			fmt.Fprintf(os.Stderr, "inbox: %d dealt with earlier have moved on since\n", n)
 		}
 		// For every command that shows the list (see snapshot.go).

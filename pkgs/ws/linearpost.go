@@ -478,7 +478,7 @@ func (n linearNote) refusal(ws string, allowed []tie, states bool) string {
 		return fmt.Sprintf("%s is not linked to %s or its project. If it is the same work: ws link %s %s", n.To.URL, ws, ws, n.To.URL)
 	case len([]rune(n.Body)) > linearText:
 		return fmt.Sprintf("it is longer than %d characters", linearText)
-	case attributed(n.Body) != "":
+	case attributed(n.Body+"\n"+n.Title) != "":
 		return "it names Claude as an author or links to a session, which nothing posted in your name does"
 	case unprintable(n.Body):
 		return "it holds characters that do not show (control or direction codes)"
@@ -644,6 +644,7 @@ func postLinear(w world, ws string, sc *script) error {
 		cancel()
 		if err != nil {
 			fmt.Printf("  Not offered: %s\n", err)
+			stepLeft("an update could not be offered")
 			continue
 		}
 		fmt.Println(plan.head)
@@ -718,6 +719,10 @@ func postLinear(w world, ws string, sc *script) error {
 				text = strings.TrimSpace(text)
 				changed := n
 				changed.Body = text
+				if attributed(text) != "" {
+					fmt.Println("  It names Claude as an author or links to a session: left as it was.")
+					continue
+				}
 				if (text == "" && n.Op != "create") || len([]rune(text)) > linearText || unprintable(text) || changed.opRefusal(ws, allowed, cfg.States) != "" {
 					fmt.Println("  Empty, too long or with characters that do not show: left as it was.")
 					continue

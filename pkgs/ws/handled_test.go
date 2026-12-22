@@ -2,9 +2,15 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -333,12 +339,12 @@ func TestSameWordsSecondRound(t *testing.T) {
 	if err := markHandled(path, now, nil, merge); err != nil {
 		t.Fatal(err)
 	}
-	if n := forgetHandled(path, []row{merge}, true); n != 0 {
+	if n := forgetHandled(path, []row{merge}, nil, true); n != 0 {
 		t.Fatalf("forgotten with nothing said since: %d", n)
 	}
 	moved := merge
 	moved.Eff, moved.Declared, moved.Line, moved.DeclaredAt = "waiting", "waiting", "CI", now.Add(time.Hour)
-	if n := forgetHandled(path, []row{moved}, true); n != 1 {
+	if n := forgetHandled(path, []row{moved}, nil, true); n != 1 {
 		t.Fatalf("not forgotten once it moved on: %d", n)
 	}
 	st, _ := loadState(path)
@@ -349,13 +355,16 @@ func TestSameWordsSecondRound(t *testing.T) {
 
 	// A job blocked no more is forgotten, so that it shows when it
 	// blocks again.
-	job := row{Kind: "job", JobID: "j1", Workspace: "/tmp/x", State: "blocked", Since: now}
-	job.Cause = causeOf(job, "")
-	_ = markHandled(path, now, nil, job)
-	if n := forgetHandled(path, []row{job}, true); n != 0 {
+	blocked := row{Kind: "job", JobID: "j1", Workspace: "/tmp/x", State: "blocked", Since: now}
+	blocked.Cause = causeOf(blocked, "")
+	_ = markHandled(path, now, nil, blocked)
+	if n := forgetHandled(path, nil, []job{{ID: "j1"}}, true); n != 0 {
 		t.Errorf("a job still blocked: forgotten")
 	}
-	if n := forgetHandled(path, nil, true); n != 1 {
+	if n := forgetHandled(path, nil, nil, false); n != 0 {
+		t.Errorf("jobs not read: %d forgotten", n)
+	}
+	if n := forgetHandled(path, nil, []job{}, true); n != 1 {
 		t.Errorf("a job blocked no more: %d forgotten", n)
 	}
 }
@@ -372,7 +381,7 @@ func TestSessionBringsItsPullRequestBack(t *testing.T) {
 	if got := look([]row{pr, sess}, st, now)["o/r#10"]; needsUser(got.Level) {
 		t.Fatalf("dealt with: %s", got.Level)
 	}
-	sess.Eff, sess.Declared, sess.Do, sess.Line, sess.DeclaredAt = "asking", "asking", "decide", "review the generated files too?", now.Add(time.Hour)
+	sess.Eff, sess.Declared, sess.Line, sess.DeclaredAt = "asking", "asking", "review the generated files too?", now.Add(time.Hour)
 	rs := []row{pr, sess}
 	for i := range rs {
 		rs[i].Cause = causeOf(rs[i], "")
@@ -442,27 +451,44 @@ func TestMergeWaitsOnApproval(t *testing.T) {
 	}
 }
 
-// A session that was told by ws that CI failed, and says after that that
-// it waits on CI, knew: the failure is no news, whenever ws began to note
-// when checks change.
-func TestCIKnownFromWhatItWasTold(t *testing.T) {
+// A session that says it waits on CI when the checks already stood as
+// they do now knew of them; checks that changed since are news, also when
+// they pass again on work that had passed before.
+func TestCIKnown(t *testing.T) {
 	now := time.Now()
 	root := filepath.Join(t.TempDir(), "sandbox", "workspace")
 	_ = os.MkdirAll(root, 0o755)
-	prw := prWatch{Log: map[string][]prEvent{"fix": {{PR: "o/r#5", What: "CI failed", At: now.Add(-2 * time.Hour)}}}}
-	if err := prw.save(root); err != nil {
-		t.Fatal(err)
+	save := func(checksAt time.Time) {
+		t.Helper()
+		prw := prWatch{Pulses: map[string]prPulse{"o/r#5": {Checks: "FAILURE", ChecksAt: checksAt.UnixMilli()}}}
+		if err := prw.save(root); err != nil {
+			t.Fatal(err)
+		}
 	}
 	d := declared{State: "waiting", On: "ci", PR: "o/r#5", At: now.Add(-time.Hour).UnixMilli()}
-	if !ciKnown(root, "fix", d) {
-		t.Error("told before it said so: not known")
+	save(now.Add(-2 * time.Hour))
+	if !ciKnown(root, d) {
+		t.Error("failing before it said so: not known")
 	}
-	d.At = now.Add(-3 * time.Hour).UnixMilli()
-	if ciKnown(root, "fix", d) {
-		t.Error("said before it was told: known")
+	save(now.Add(-time.Minute))
+	if ciKnown(root, d) {
+		t.Error("changed since it said so: known")
 	}
-	if ciKnown(root, "other", declared{State: "waiting", On: "ci", PR: "o/r#5", At: now.UnixMilli()}) {
-		t.Error("another workspace was told, not this one")
+	// When checks, and the newest commit, were first seen is kept from
+	// read to read, and starts again with a new commit.
+	old := map[string]prPulse{"o/r#5": {Head: "a", Checks: "FAILURE", ChecksAt: 5, HeadAt: 4}}
+	fresh := map[string]prPulse{"o/r#5": {Head: "a", Checks: "FAILURE"}, "o/r#6": {Head: "x", Checks: "SUCCESS"}}
+	carryGreen(old, fresh, now)
+	if p := fresh["o/r#5"]; p.ChecksAt != 5 || p.HeadAt != 4 {
+		t.Errorf("unchanged: %+v", p)
+	}
+	if p := fresh["o/r#6"]; p.ChecksAt != now.UnixMilli() || p.HeadAt != now.UnixMilli() {
+		t.Errorf("new to ws: %+v", p)
+	}
+	fresh = map[string]prPulse{"o/r#5": {Head: "b", Checks: "FAILURE"}}
+	carryGreen(old, fresh, now)
+	if p := fresh["o/r#5"]; p.ChecksAt != now.UnixMilli() || p.HeadAt != now.UnixMilli() {
+		t.Errorf("a new commit: %+v", p)
 	}
 	// A job of the control session's is answered there.
 	home, _ := os.UserHomeDir()
@@ -489,7 +515,7 @@ func TestAskedByItself(t *testing.T) {
 		if got := stepOf(rs[0], nil, root); got != "look" {
 			t.Errorf("%s with nothing for it: step %s", do, got)
 		}
-		f, ok := faultOf(rs, rs[0], root)
+		f, ok := faultOf(rs, rs[0], root, state{}, now)
 		if !ok || f.Why != why {
 			t.Errorf("%s: fault %+v, %v", do, f, ok)
 		}
@@ -499,18 +525,18 @@ func TestAskedByItself(t *testing.T) {
 	if got := stepOf(named[0], nil, root); got != "push" {
 		t.Errorf("a push that names its clone: step %s", got)
 	}
-	if _, ok := faultOf(named, named[0], root); ok {
+	if _, ok := faultOf(named, named[0], root, state{}, now); ok {
 		t.Error("a push that names its clone is at fault")
 	}
 	// One open in a window is not typed into.
 	open := mk("push")
 	open[0].Attached = true
-	if _, ok := faultOf(open, open[0], root); ok {
+	if _, ok := faultOf(open, open[0], root, state{}, now); ok {
 		t.Error("asked though it is open in a window")
 	}
 
 	rs := mk("push")
-	f, _ := faultOf(rs, rs[0], root)
+	f, _ := faultOf(rs, rs[0], root, state{}, now)
 	var told []string
 	if err := askAgain(path, "fix", f, now, func(text string) error { told = append(told, text); return nil }); err != nil {
 		t.Fatal(err)
@@ -565,5 +591,297 @@ func TestLeftToPost(t *testing.T) {
 	}
 	if got := leftToPost(dir); len(got) != 1 || got[0] != "o/r#7" {
 		t.Errorf("after one was posted: %v", got)
+	}
+}
+
+// Replies for a pull request are found in whichever workspace drafted
+// them: a project's task writes them in its own, and its manager's row
+// names the pull request.
+func TestToPostLooksEverywhere(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "sandbox", "workspace")
+	for _, n := range []string{"proj", "task-fix", "other"} {
+		_ = os.MkdirAll(filepath.Join(root, n), 0o755)
+	}
+	if err := os.WriteFile(filepath.Join(root, "task-fix", "replies-r-7.md"), []byte("https://github.com/o/r/pull/7#discussion_r11\nrenamed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A staged review elsewhere, of that number in some repository, is
+	// not taken for this pull request's.
+	_ = os.MkdirAll(filepath.Join(root, "other", "pr7-review"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "other", "pr7-review", "body.md"), []byte("ok\n"), 0o644)
+	name, dir, ds, _, _, staged := toPost(root, "o/r#7", []string{"proj"})
+	if name != "task-fix" || dir != filepath.Join(root, "task-fix") || len(ds) != 1 || staged {
+		t.Errorf("found in %q (%d drafts, staged %v)", name, len(ds), staged)
+	}
+	if name, _, ds, _, _, _ := toPost(root, "o/r#8", []string{"proj"}); name != "proj" || len(ds) != 0 {
+		t.Errorf("nothing anywhere: %q, %d", name, len(ds))
+	}
+}
+
+// What the first review of the Inbox found, each with its case.
+func TestReviewedInboxRules(t *testing.T) {
+	now := time.Now()
+	names := func(with []row) string {
+		var out []string
+		for _, r := range with {
+			out = append(out, handledKey(r))
+		}
+		slices.Sort(out)
+		return strings.Join(out, " ")
+	}
+	// A project's own step deals with the project alone, not with the
+	// pull requests under it; a task's step deals with the pull request
+	// it reviews, though that is listed under the project.
+	rs := []row{
+		{Kind: "workspace", Workspace: "proj", Project: "proj", State: "stopped", Eff: "review", Declared: "review", Do: "read", Line: "the plan", NextStep: "plan.md", DeclaredAt: now},
+		{Kind: "github", PR: "o/r#20", State: "review", Reason: "Review requested by @ann", Workspace: "proj", Project: "proj", Since: now},
+		{Kind: "github", PR: "o/r#10", State: "review", Reason: "Review requested by @ann", Workspace: "proj", Project: "proj", Since: now},
+		{Kind: "session", Workspace: "r-pr-10", Sandbox: "r-pr-10", State: "idle", Eff: "review", Declared: "review", Do: "read", Line: "notes", TaskOf: "proj", DeclaredAt: now},
+	}
+	classify(rs, state{}, now)
+	proj, _ := find(rs, "proj")
+	if got := names(handledWith(rs, proj, "")); got != "proj" {
+		t.Errorf("a project's own step: %q", got)
+	}
+	task, _ := find(rs, "r-pr-10")
+	if got := names(handledWith(rs, task, "")); got != "o/r#10 r-pr-10" {
+		t.Errorf("a task's step: %q", got)
+	}
+
+	// A session's word wins over what GitHub shows only when it was said
+	// after ws saw that happen: a commit is dated before it is pushed.
+	pr := row{Kind: "github", PR: "o/r#5", State: "re-review", Reason: "New commits since your review", Commits: true, Since: now.Add(-3 * time.Hour), SeenAt: now.Add(-time.Hour)}
+	sess := row{Kind: "session", Workspace: "fix", Sandbox: "fix", State: "idle", Eff: "waiting", Declared: "waiting", Line: "on its reviewer", SaidPR: "o/r#5", DeclaredAt: now.Add(-2 * time.Hour)}
+	if got := look([]row{pr, sess}, state{}, now)["o/r#5"]; !needsUser(got.Level) {
+		t.Errorf("pushed after its session spoke: %s (%s)", got.Level, got.Note)
+	}
+	sess.DeclaredAt = now.Add(-30 * time.Minute)
+	if got := look([]row{pr, sess}, state{}, now)["o/r#5"]; needsUser(got.Level) {
+		t.Errorf("its session spoke after the push: %s", got.Level)
+	}
+
+	// A row is kept out as "its session is asked" only when it is: not
+	// when the watcher asked about another fault within the day.
+	f := auditFinding{Row: "fix", Why: "it names no step"}
+	at := row{Workspace: "fix", DeclaredAt: now}
+	if !willAsk(nil, f, at, now) || !willAsk(map[string]auditTold{"fix": {Key: auditKey(f, at), At: now.UnixMilli()}}, f, at, now) {
+		t.Error("not asked yet, or asked about this: not held")
+	}
+	if willAsk(map[string]auditTold{"fix": {Key: "another @x", At: now.Add(-time.Hour).UnixMilli()}}, f, at, now) {
+		t.Error("asked about another fault an hour ago: held")
+	}
+	if !willAsk(map[string]auditTold{"fix": {Key: "another @x", At: now.Add(-25 * time.Hour).UnixMilli()}}, f, at, now) {
+		t.Error("asked about another fault yesterday: not held")
+	}
+
+	// Enter asks a faulty row's session once: back still at fault, it is
+	// opened. A blocked job and a row that leads others are never asked.
+	root := t.TempDir()
+	bad := []row{{Kind: "session", Workspace: "fix", Sandbox: "fix", State: "idle", Eff: "review", Declared: "review", Do: "push", Line: "fix staged", DeclaredAt: now, Since: now}}
+	bad[0].Cause = causeOf(bad[0], root)
+	classify(bad, state{}, now)
+	if _, ok := faultOf(bad, bad[0], root, state{}, now); !ok {
+		t.Fatal("a push that names nothing is not asked about")
+	}
+	if _, ok := faultOf(bad, bad[0], root, state{Asked: map[string]int64{"fix": now.Add(-2 * time.Hour).UnixMilli()}}, now); ok {
+		t.Error("asked again two hours after the first asking")
+	}
+	lead := bad[0]
+	lead.Lead = true
+	if _, ok := faultOf([]row{lead}, lead, root, state{}, now); ok {
+		t.Error("a row that leads others is asked")
+	}
+	if _, ok := faultOf(bad, row{Kind: "job", Workspace: "fix", State: "blocked"}, root, state{}, now); ok {
+		t.Error("a blocked job is asked")
+	}
+}
+
+// Ctrl+\ at a terminal does not end ws: the key leaves a session, and is
+// pressed outside one too.
+func TestQuitKeyOff(t *testing.T) {
+	if os.Getenv("WS_TEST_QUIT") == "1" {
+		signal.Ignore(syscall.SIGQUIT)
+		_ = syscall.Kill(os.Getpid(), syscall.SIGQUIT)
+		time.Sleep(200 * time.Millisecond)
+		fmt.Println("still here")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestQuitKeyOff$")
+	cmd.Env = append(os.Environ(), "WS_TEST_QUIT=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "still here") || strings.Contains(string(out), "goroutine ") {
+		t.Errorf("SIGQUIT ended it: %v\n%s", err, one(string(out), 300))
+	}
+	// And what it starts is not ended by the key either.
+	cmd = exec.Command(os.Args[0], "-test.run=^TestQuitKeyOffChild$")
+	cmd.Env = append(os.Environ(), "WS_TEST_QUIT=2")
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "child done") {
+		t.Errorf("a child was ended: %v\n%s", err, one(string(out), 300))
+	}
+}
+
+func TestQuitKeyOffChild(t *testing.T) {
+	if os.Getenv("WS_TEST_QUIT") != "2" {
+		return
+	}
+	signal.Ignore(syscall.SIGQUIT)
+	out, err := exec.Command("sh", "-c", "kill -QUIT $$; echo child done").CombinedOutput()
+	fmt.Println(string(out), err)
+}
+
+// What the third review found.
+func TestReviewedAgain(t *testing.T) {
+	now := time.Now()
+	// A merge of the base branch moves the head, not the work: the time
+	// its newest commits were seen stays. New work moves it. A "not
+	// known" written as 1 is not carried on.
+	old := map[string]prPulse{
+		"o/r#5": {Head: "a", Work: "w1", Checks: "SUCCESS", HeadAt: 100, ChecksAt: 1},
+		"o/r#6": {Head: "a", Work: "w1", Checks: "SUCCESS", HeadAt: 100, ChecksAt: 200},
+	}
+	fresh := map[string]prPulse{
+		"o/r#5": {Head: "b", Work: "w1", Checks: "SUCCESS"},
+		"o/r#6": {Head: "c", Work: "w2", Checks: "SUCCESS"},
+	}
+	carryGreen(old, fresh, now)
+	if fresh["o/r#5"].HeadAt != 100 {
+		t.Errorf("a merge of the base branch moved HeadAt: %d", fresh["o/r#5"].HeadAt)
+	}
+	if fresh["o/r#6"].HeadAt != now.UnixMilli() {
+		t.Errorf("new work did not move HeadAt: %d", fresh["o/r#6"].HeadAt)
+	}
+	same := map[string]prPulse{"o/r#5": {Head: "a", Work: "w1", Checks: "SUCCESS"}}
+	carryGreen(old, same, now)
+	if same["o/r#5"].ChecksAt != now.UnixMilli() {
+		t.Errorf("the old mark for not known was carried on: %d", same["o/r#5"].ChecksAt)
+	}
+
+	// A project's own merge step deals with the pull request it merged,
+	// not with the others under it.
+	proj := row{Kind: "session", Workspace: "proj", Project: "proj", Sandbox: "proj"}
+	rs := []row{proj,
+		{Kind: "github", PR: "o/r#20", Parent: "proj"},
+		{Kind: "github", PR: "o/r#21", Parent: "proj"},
+	}
+	var got []string
+	for _, r := range handledWith(rs, proj, "o/r#20") {
+		got = append(got, r.Name())
+	}
+	slices.Sort(got)
+	if strings.Join(got, " ") != "o/r#20 proj" {
+		t.Errorf("a project's merge step: %v", got)
+	}
+
+	// Another workspace's notes that name the pull request are not its
+	// replies: only a file of replies is taken from elsewhere.
+	root := t.TempDir()
+	for name, text := range map[string]string{
+		"aaa-notes/HANDOVER.md":   "# notes\n\n- see\n\nhttps://github.com/o/r/pull/7\nwatch this one\n",
+		"task-fix/replies-r-7.md": "https://github.com/o/r/pull/7\nDone as asked.\n",
+	} {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755)
+		_ = os.WriteFile(filepath.Join(root, name), []byte(text), 0o644)
+	}
+	_ = os.MkdirAll(filepath.Join(root, "proj"), 0o755)
+	if name, _, ds, _, _, _ := toPost(root, "o/r#7", []string{"proj"}); name != "task-fix" || len(ds) != 1 || !strings.Contains(ds[0].Body, "Done as asked") {
+		t.Errorf("replies taken from %q: %+v", name, ds)
+	}
+
+	// A status that only speaks of a gh command is not one that hands it over.
+	for _, s := range []string{"its description was updated by you with gh pr edit", "review staged (not posted with gh pr review): P posts it"} {
+		if ghByHand.MatchString(s) {
+			t.Errorf("%q is taken as a command handed over", s)
+		}
+	}
+
+	// A pull request back for its own news, over a session that ended a
+	// turn without a word: the step stays the pull request's.
+	if s := backStep([]row{{Kind: "session", Workspace: "w", Level: turn}}, ""); s != "" {
+		t.Errorf("a silent session's step taken for its pull request: %q", s)
+	}
+	if s := backStep([]row{{Kind: "session", Workspace: "w", Level: act, Eff: "asking", Declared: "asking"}}, ""); s != "decide" {
+		t.Errorf("an asking session under its pull request: %q", s)
+	}
+}
+
+// The ci step is carried out from what GitHub says of the pull request:
+// failed runs are run again, runs that wait are approved on a yes.
+func TestCIStep(t *testing.T) {
+	real := ciAPI
+	defer func() { ciAPI = real }()
+	var posts []string
+	runs := ""
+	state := "open"
+	ciAPI = func(out any, args ...string) error {
+		path := args[len(args)-1]
+		switch {
+		case args[0] == "-X":
+			posts = append(posts, path)
+			if strings.Contains(path, "/runs/13/") {
+				return fmt.Errorf("gh api %s: HTTP 403", path)
+			}
+			return nil
+		case strings.Contains(path, "/pulls/"):
+			return json.Unmarshal([]byte(`{"state":"`+state+`","user":{"login":"someone"},"head":{"sha":"`+strings.Repeat("a", 40)+`"}}`), out)
+		case strings.Contains(path, "/actions/runs?head_sha="+strings.Repeat("a", 40)):
+			return json.Unmarshal([]byte(`{"workflow_runs":[`+runs+`]}`), out)
+		}
+		return fmt.Errorf("unexpected: %v", args)
+	}
+	run := func(answer string) (note string, left bool, said string) {
+		posts = nil
+		var out strings.Builder
+		note, left, err := ciStep(&out, func(string) string { return answer }, "o/r#7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return note, left, out.String()
+	}
+	// Failed runs: their failed jobs are run again with nothing asked.
+	// One that passed, one that runs, and a cancelled one that a later
+	// run of the same workflow took over are left alone.
+	runs = `{"id":11,"name":"build","status":"completed","conclusion":"failure","run_attempt":2},
+		{"id":12,"name":"lint","status":"completed","conclusion":"success"},
+		{"id":14,"name":"e2e","status":"completed","conclusion":"cancelled"},
+		{"id":15,"name":"e2e","status":"in_progress"},
+		{"id":16,"name":"docs","status":"completed","conclusion":"timed_out"}`
+	note, left, said := run("n")
+	if strings.Join(posts, " ") != "repos/o/r/actions/runs/11/rerun-failed-jobs repos/o/r/actions/runs/16/rerun-failed-jobs" || left || !strings.Contains(note, "build") || !strings.Contains(note, "--on ci") || !strings.Contains(said, "attempt 2") {
+		t.Errorf("failed runs: %v, left %v, %q\n%s", posts, left, note, said)
+	}
+	// Runs that wait for approval: asked for, with the author; a no
+	// approves nothing and leaves the step.
+	runs = `{"id":21,"name":"build","status":"completed","conclusion":"action_required"}`
+	if _, left, said := run("n"); len(posts) != 0 || !left || !strings.Contains(said, "someone") {
+		t.Errorf("approval, on no: %v, left %v\n%s", posts, left, said)
+	}
+	if note, left, _ := run("y"); strings.Join(posts, " ") != "repos/o/r/actions/runs/21/approve" || left || !strings.Contains(note, "approved") {
+		t.Errorf("approval, on yes: %v, left %v, %q", posts, left, note)
+	}
+	// One that GitHub refuses: said, and the step is left.
+	runs = `{"id":13,"name":"build","status":"completed","conclusion":"failure"}`
+	if note, left, said := run("y"); !left || note != "" || !strings.Contains(said, "Not run again") {
+		t.Errorf("a refusal: left %v, %q\n%s", left, note, said)
+	}
+	// Nothing to do: nothing is sent, its session is told so, and the
+	// row is dealt with.
+	runs = `{"id":12,"name":"lint","status":"completed","conclusion":"success"}`
+	if note, left, _ := run("y"); len(posts) != 0 || left || !strings.Contains(note, "needs the user now") {
+		t.Errorf("nothing to do: %v, left %v, %q", posts, left, note)
+	}
+	// Merged or closed: nothing is run again.
+	state, runs = "closed", `{"id":11,"name":"build","status":"completed","conclusion":"failure"}`
+	if _, left, _ := run("y"); len(posts) != 0 || left {
+		t.Errorf("closed: %v, left %v", posts, left)
+	}
+
+	// Enter on a row that says ci runs ws ci, not the browser; and a
+	// rerun command is not handed to the user.
+	r := row{Kind: "session", Workspace: "w", Do: "ci", SaidPR: "o/r#7"}
+	if got := strings.Join(doCommand("ci", r, nil), " "); got != "ci o/r#7" {
+		t.Errorf("the ci step runs %q", got)
+	}
+	if !ghRunByHand.MatchString("gh run rerun 51108606516 --failed --repo o/r") || ghRunByHand.MatchString("its run was run again") {
+		t.Error("ghRunByHand")
 	}
 }

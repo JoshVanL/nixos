@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -78,8 +79,10 @@ func prRead(workspace, file string) (title, body string, labels []string, err er
 	first, rest, _ := strings.Cut(strings.TrimLeft(string(b), "\n"), "\n")
 	title = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(first), "# "))
 	body = strings.TrimSpace(rest)
-	if line, after, _ := strings.Cut(body, "\n"); labelsLine.MatchString(line) {
-		for _, l := range strings.Split(labelsLine.FindStringSubmatch(line)[1], ",") {
+	// Only the very next line: a description, which follows a blank
+	// line, may itself begin with "Labels:".
+	if line, after, _ := strings.Cut(rest, "\n"); labelsLine.MatchString(strings.TrimSpace(line)) {
+		for _, l := range strings.Split(labelsLine.FindStringSubmatch(strings.TrimSpace(line))[1], ",") {
 			if l = strings.TrimSpace(l); l != "" && !slices.Contains(labels, l) {
 				labels = append(labels, l)
 			}
@@ -136,31 +139,11 @@ func (p pushSpec) openPR(workspace, url string, ask func(id, prompt string, cs .
 	if have != "" {
 		fmt.Fprintf(out, "Its pull request is open already: %s\n", plain(have))
 		note := fmt.Sprintf("the pull request of %s %s is open already, %s", p.Clone, p.Branch, plain(have))
-		// The labels its file names that it lacks: added on a yes of
-		// their own.
-		if len(labels) > 0 {
-			got, err := ghPull("pr", "view", have, "--json", "labels", "--jq", ".labels[].name")
-			if err != nil {
-				fmt.Fprintf(out, "%sIts labels could not be read (%s): none added.%s\n", red, one(plain(got), 200), reset)
-				return note, prAlready
-			}
-			on := strings.Split(got, "\n")
-			var missing []string
-			for _, l := range labels {
-				if !slices.ContainsFunc(on, func(o string) bool { return strings.EqualFold(strings.TrimSpace(o), l) }) {
-					missing = append(missing, l)
-				}
-			}
-			if len(missing) > 0 {
-				a := ask(askID("labels", have, strings.Join(missing, "\x00")), fmt.Sprintf("It lacks the labels its session names: %s. Add them, in your name? [y]es  [n]o: ", plain(strings.Join(missing, ", "))), choice{"y", "Add the labels"})
-				if a == "y" || a == "yes" {
-					note += labelled(out, have, missing)
-				} else {
-					fmt.Fprintln(out, "Not labelled.")
-				}
-			}
+		more, kept := p.updatePR(have, title, body, labels, ask, out)
+		if kept {
+			return note + more, prKept
 		}
-		return note, prAlready
+		return note + more, prAlready
 	}
 	into := p.Into
 	if p.Base != "" {
@@ -213,6 +196,9 @@ func (p pushSpec) openPR(workspace, url string, ask func(id, prompt string, cs .
 const (
 	prOpened = iota
 	prAlready
+	// Open already, and the user left its text or its labels as they
+	// are, against what its session wrote.
+	prKept
 	prDeclined
 	prFailed
 )
@@ -251,4 +237,92 @@ func labelled(out io.Writer, link string, labels []string) string {
 	}
 	fmt.Fprintf(out, "%sNot labelled: %s%s\nAdd those on the pull request's page; the rest are on it.\n", red, strings.Join(failed, "; "), reset)
 	return "; these labels could not be added, and the user was told: " + strings.Join(failed, "; ")
+}
+
+// updatePR brings a pull request that is open already in line with the
+// file its session wrote: its title and description where they differ,
+// and the labels it lacks, each on a yes of its own. It gives what to
+// tell the session.
+func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(id, prompt string, cs ...choice) string, out io.Writer) (note string, kept bool) {
+	got, err := ghPull("pr", "view", link, "--json", "title,body,labels")
+	var is struct {
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(got), &is)
+	}
+	if err != nil {
+		fmt.Fprintf(out, "%sIt could not be read (%s): left as it is.%s\n", red, one(plain(got), 200), reset)
+		return "", false
+	}
+	same := func(a, b string) bool {
+		return strings.TrimSpace(strings.ReplaceAll(a, "\r\n", "\n")) == strings.TrimSpace(strings.ReplaceAll(b, "\r\n", "\n"))
+	}
+	if !same(is.Title, title) || !same(is.Body, body) {
+		fmt.Fprintf(out, "\n%sIts title and description differ from %s.%s They would become:\n%s%s%s\n\n%s\n", bold, plain(p.PR), reset, bold, plain(title), reset, indent(plain(body)))
+		a := ask(askID("editpr", link, title, body), "Replace its title and description with this, in your name? [y]es  [n]o: ", choice{"y", "Replace the description"})
+		switch {
+		case a != "y" && a != "yes":
+			fmt.Fprintln(out, "Left as it is.")
+			note += "; the user kept its title and description as they are on GitHub"
+			kept = true
+		default:
+			if failed := editPR(link, title, body); failed != "" {
+				fmt.Fprintf(out, "%sNot replaced: %s%s\n", red, failed, reset)
+				note += "; its description could not be replaced (" + failed + ")"
+			} else {
+				fmt.Fprintf(out, "%sReplaced.%s\n", green, reset)
+				note += "; its title and description are now as in " + plain(p.PR)
+			}
+		}
+	}
+	// The labels its file names that it lacks.
+	var missing []string
+	for _, l := range labels {
+		if !slices.ContainsFunc(is.Labels, func(o struct {
+			Name string `json:"name"`
+		}) bool {
+			return strings.EqualFold(strings.TrimSpace(o.Name), l)
+		}) {
+			missing = append(missing, l)
+		}
+	}
+	if len(missing) > 0 {
+		// Said before the question: from the phone only what is printed
+		// is shown with it.
+		fmt.Fprintf(out, "\n%sIt lacks labels its session names:%s %s\n", bold, reset, plain(strings.Join(missing, ", ")))
+		a := ask(askID("labels", link, strings.Join(missing, "\x00")), "Add them, in your name? [y]es  [n]o: ", choice{"y", "Add the labels"})
+		if a == "y" || a == "yes" {
+			note += labelled(out, link, missing)
+		} else {
+			fmt.Fprintln(out, "Not labelled.")
+			note += "; the user did not add the labels " + plain(strings.Join(missing, ", "))
+			kept = true
+		}
+	}
+	return note, kept
+}
+
+// editPR replaces a pull request's title and description; "" when done.
+func editPR(link, title, body string) string {
+	tmp, err := os.CreateTemp("", "ws-pr-*.md")
+	if err != nil {
+		return err.Error()
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, err = tmp.WriteString(body + "\n")
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err.Error()
+	}
+	if got, err := ghPull("pr", "edit", link, "--title", title, "--body-file", tmp.Name()); err != nil {
+		return one(plain(got), 200)
+	}
+	return ""
 }

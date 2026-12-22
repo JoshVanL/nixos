@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -31,6 +32,7 @@ import (
 const recent = 14 * 24 * time.Hour
 
 func main() {
+	quitKeyOff()
 	followLive()
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -339,7 +341,12 @@ activity.`,
 						keys[i] = pr
 					}
 					_, parked := st.Parked[keys[i]]
+					// A pull request is recorded in lower case, a workspace
+					// as it is written.
 					_, dealt := st.Handled[strings.ToLower(keys[i])]
+					if _, as := st.Handled[keys[i]]; as {
+						dealt = true
+					}
 					if !parked && !dealt {
 						return fmt.Errorf("not hidden: %s", name)
 					}
@@ -347,6 +354,7 @@ activity.`,
 				for _, k := range keys {
 					delete(st.Parked, k)
 					delete(st.Handled, strings.ToLower(k))
+					delete(st.Handled, k)
 				}
 				return st.save(statePath)
 			})
@@ -2204,6 +2212,11 @@ With no arguments, print what was last said.`,
 				// that cannot be read would leave the list guessing.
 				// A pull request is opened by ws after the user's yes, not
 				// by a command handed to them (openpr.go).
+				// Nor is its description changed, or a comment posted, by a
+				// command handed to them: ws does both after their yes.
+				if m := ghByHand.FindStringSubmatch(*next + " " + line); m != nil && !strings.EqualFold(m[1], "create") && (args[0] == "blocked" || args[0] == "review" || args[0] == "asking") {
+					return errors.New(ghByHandHint(m[1]))
+				}
 				if strings.Contains(*next, "gh pr create") || strings.Contains(line, "gh pr create") {
 					return fmt.Errorf("do not hand the user a gh pr create command: name the pull request with its push, and ws opens it after their yes.\n  ws status %s \"...\" --do push %s\nThe pr file is at the top of the workspace: line 1 \"# <title>\", then the description. It works the same when the branch is pushed already", args[0], pushForm)
 				}
@@ -2226,6 +2239,11 @@ With no arguments, print what was last said.`,
 				}
 				// Nothing staged for the user to send out names Claude as an
 				// author or links to a session (attribution.go).
+				// Nor is a failed job run again by a command handed to
+				// them: ws does it on their Enter (cistep.go).
+				if (args[0] == "blocked" || args[0] == "review" || args[0] == "asking") && ghRunByHand.MatchString(*next+" "+line) && (step != "ci" || *pr == "") {
+					return errors.New("do not hand the user a gh run rerun command: say --do ci --pr <owner/repo#number>, and ws runs the failed jobs of that pull request's newest commit again on their Enter (and asks them before it approves runs that wait for approval). Leave the command out of --next.")
+				}
 				if err := stagedAttribution(dir, step, specs); err != nil {
 					return err
 				}
@@ -2404,6 +2422,7 @@ own review workspace. With none running, this starts one on the pull request
 						return err
 					}
 					fmt.Printf("started %s, where %s is worked on, with its earlier conversation; R again in a moment to hand it the work\n", name, pr)
+					stepLeft("its session was only started")
 					return nil
 				}
 				if !running {
@@ -2420,6 +2439,7 @@ own review workspace. With none running, this starts one on the pull request
 						return nil
 					case "resumed": // at its prompt in a moment, not yet now
 						fmt.Printf("started %s with its earlier conversation; R again in a moment to hand it the work\n", name)
+						stepLeft("its session was only started")
 						return nil
 					}
 					if h, err = findHolder(root, name); err != nil {
@@ -2466,9 +2486,34 @@ without your key press.`,
 				if err != nil {
 					return err
 				}
-				return post(w, args[0], sc)
+				// The row it was asked from (ws do), when that is a
+				// workspace: looked in first.
+				var from []string
+				if n := os.Getenv(postFromEnv); plainWorkspace(n) && dirID(filepath.Join(w.root, n)) != "" {
+					from = append(from, n)
+				}
+				return post(w, args[0], sc, from...)
 			},
 		}),
+		&cobra.Command{
+			Use:   "ci <pull request>",
+			Short: "Run a pull request's failed CI jobs again, and approve its runs that wait, as you",
+			Long: `What a session means when it says you must act on CI (ws status --do ci):
+
+  ws ci dapr/dapr#9120
+
+It reads the workflow runs at the pull request's newest commit from GitHub.
+Those that failed have their failed jobs run again at once: that changes
+nothing but CI. Those that wait for approval (a first contribution from a
+fork) run someone else's code, so they are listed with the author and
+approved only after your y. Its session is then told, so that it waits on
+CI. Enter on such a row in the list does this (ws do).
+
+It runs only on a terminal, and sessions cannot use it.`,
+			Args:              cobra.ExactArgs(1),
+			ValidArgsFunction: onePR,
+			RunE:              func(_ *cobra.Command, args []string) error { return ci(w, args[0]) },
+		},
 		&cobra.Command{
 			Use:               "diff <pull request>",
 			Short:             "Show a pull request's diff",
@@ -2544,13 +2589,31 @@ Nothing is posted or pushed without your y at this terminal.`,
 					}
 					r = row{Kind: "workspace", Workspace: args[0], State: "-"}
 				}
+				// A pull request's row that is back for what its session
+				// asks: the step, what is shown and where an answer goes are
+				// the session's.
+				if r.Kind == "github" && r.Back && backStep(kidsOf(rs, r), root) != "" {
+					for _, k := range kidsOf(rs, r) {
+						if k.Kind != "github" && needsUser(k.Level) {
+							r = k
+							break
+						}
+					}
+				}
 				step := stepOf(r, kidsOf(rs, r), root)
 				asked := step
 				// The row is dealt with once its step has ended, whatever
 				// that did (handled.go): it leaves the Inbox until
 				// something new happens. Not when the step failed.
 				dealt := func(step string) {
-					with := handledWith(rs, r, stepPR(step, r, kidsOf(rs, r)))
+					pr := stepPR(step, r, kidsOf(rs, r))
+					// A project's own question, reading, push or post is
+					// its own: only a step carried out on a pull request
+					// (a merge, its CI) deals with that one's row too.
+					if r.Kind != "github" && r.Project != "" && r.Project == r.Workspace && !r.Raised && step != "merge" && step != "ci" {
+						pr = ""
+					}
+					with := handledWith(rs, r, pr)
 					now := time.Now()
 					if err := markHandled(statePath, now, causesAfter(w, with, now), with...); err != nil {
 						fmt.Printf("%sNot recorded as dealt with: %s%s\n", dim, err, reset)
@@ -2570,7 +2633,7 @@ Nothing is posted or pushed without your y at this terminal.`,
 						})
 						// The project's own row is dealt with only when
 						// something of the sitting went through.
-						if len(went) > 0 {
+						if len(went) > 0 && asked != "decide" {
 							dealt(step)
 						}
 						fmt.Printf("\n%d gone into, %d left for later.\n", len(went), len(skipped))
@@ -2589,7 +2652,7 @@ Nothing is posted or pushed without your y at this terminal.`,
 				// its session to say it properly, so that the user does not
 				// have to open it and ask. The row is out of the Inbox until
 				// it has answered.
-				if f, ok := faultOf(rs, r, root); ok {
+				if f, ok := faultOf(rs, r, root, loadStateOr(statePath), time.Now()); ok {
 					err := askAgain(statePath, r.Workspace, f, time.Now(), func(text string) error {
 						return send(root, sessionsDir, home, target(r), text)
 					})
@@ -2620,7 +2683,9 @@ Nothing is posted or pushed without your y at this terminal.`,
 				if run == nil {
 					return fmt.Errorf("%s: %s", r.Name(), actionHint(step))
 				}
-				if r.NextStep != "" && (step == "read" || step == "look" || step == "merge" || step == "ci") {
+				// Not a command it wrote for a ci step: ws carries that out
+				// itself, from what GitHub says.
+				if r.NextStep != "" && (step == "read" || step == "look" || step == "merge" || (step == "ci" && !ghRunByHand.MatchString(r.NextStep))) {
 					fmt.Printf("%s: %s\n", r.Name(), r.NextStep)
 				}
 				// Whatever the step, the pull request it is about is put
@@ -2647,11 +2712,49 @@ Nothing is posted or pushed without your y at this terminal.`,
 				defer os.Remove(left.Name())
 				cmd := exec.Command(self, run...)
 				cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-				if run[0] == "post" || run[0] == "push" {
-					cmd.Env = append(os.Environ(), stepLeftEnv+"="+left.Name())
+				// ws post is told whose row this is: that workspace's
+				// drafts are the ones shown, before any other's.
+				mine := ""
+				if r.Kind != "github" && plainWorkspace(r.Workspace) {
+					mine = r.Workspace
+				}
+				if (run[0] == "post" || run[0] == "ci") && mine != "" {
+					cmd.Env = append(os.Environ(), postFromEnv+"="+mine)
+				}
+				if run[0] == "post" || run[0] == "push" || run[0] == "review" || run[0] == "ci" {
+					cmd.Env = append(cmd.Environ(), stepLeftEnv+"="+left.Name())
 				}
 				if err := cmd.Run(); err != nil {
 					return err
+				}
+				// A row whose workspace drafted replies for more than one
+				// pull request: all of them in this sitting, each once, and
+				// no further once one was left or did not go through.
+				if _, isPR := prKey(run[len(run)-1]); run[0] == "post" && isPR && r.Kind != "github" && r.Workspace != "" && !filepath.IsAbs(r.Workspace) {
+					seen := []string{strings.ToLower(run[1])}
+					for {
+						if fi, err := os.Stat(left.Name()); err == nil && fi.Size() > 0 {
+							break
+						}
+						next := ""
+						for _, p := range leftToPost(filepath.Join(root, r.Workspace)) {
+							if !slices.Contains(seen, strings.ToLower(p)) {
+								next = p
+								break
+							}
+						}
+						if next == "" {
+							break
+						}
+						seen = append(seen, strings.ToLower(next))
+						fmt.Printf("\n%sAnd what %s drafted for %s.%s\n", bold, r.Workspace, next, reset)
+						more := exec.Command(self, "post", next)
+						more.Stdin, more.Stdout, more.Stderr = os.Stdin, os.Stdout, os.Stderr
+						more.Env = append(os.Environ(), stepLeftEnv+"="+left.Name(), postFromEnv+"="+mine)
+						if err := more.Run(); err != nil {
+							return err
+						}
+					}
 				}
 				if fi, err := os.Stat(left.Name()); err == nil && fi.Size() > 0 {
 					return nil
@@ -2780,6 +2883,12 @@ gave as your next step, and asks the session to name it.`,
 					if d.Do != "push" {
 						f.Why = "the user asked to push its work, and it names nothing to push"
 					}
+					// Not into one open in a window: what is sent would be
+					// typed into the user's line.
+					if h, herr := findHolder(root, name); herr == nil && h.Attached {
+						fmt.Printf("Its session is open in a window: ask it there what to push (ws cd %s, or t on its row).\n", name)
+						return nil
+					}
 					if err := askAgain(statePath, name, f, time.Now(), func(text string) error { return send(root, sessionsDir, home, name, text) }); err != nil {
 						fmt.Printf("Its session could not be asked (%s). By hand: ws cd %s (or t on its row in the list)\n", err, name)
 						return nil
@@ -2801,7 +2910,9 @@ gave as your next step, and asks the session to name it.`,
 				pushed, left, heads, err := pushWorkspaceAll(dir, d.Push, os.Stdin, os.Stdout, sc, resolveKey(marked))
 				// Refused for naming Claude as an author or linking to a
 				// session: its session is told, to put it right.
-				if len(pushRefused) > 0 {
+				// Not on the phone's run that only shows the page.
+				dry := sc != nil && sc.dry
+				if len(pushRefused) > 0 && !dry {
 					text := "[ws] ws push refused your work: " + strings.Join(pushRefused, "; ") + ". Nothing that goes out in the user's name names Claude as an author or links to a session: take it out (reword the commit, or correct the file), and say with ws status when it is ready again."
 					if e := send(root, sessionsDir, home, name, text); e != nil {
 						fmt.Printf("%sThe session was not told (%s).%s\n", dim, e, reset)
@@ -2809,7 +2920,7 @@ gave as your next step, and asks the session to name it.`,
 						fmt.Println("Its session is told to take that out.")
 					}
 				}
-				if len(pushed) > 0 {
+				if len(pushed) > 0 && !dry {
 					// So that it moves its status on and watches CI.
 					text := "[ws] The user committed and pushed: " + strings.Join(pushed, "; ") + ". Your branch is at that commit now. Say where this stands with ws status."
 					if e := send(root, sessionsDir, home, name, text); e != nil {
@@ -2819,7 +2930,9 @@ gave as your next step, and asks the session to name it.`,
 				// All of it pushed: the row leaves the list now, not when
 				// its session has said so.
 				if err == nil && left == 0 {
-					setAside(w, name)
+					if !dry {
+						setAside(w, name)
+					}
 				} else {
 					stepLeft("not all of it was pushed")
 				}
@@ -2841,13 +2954,31 @@ gave as your next step, and asks the session to name it.`,
 				// each step is a run of its own.
 				if err == nil && left == 0 && sc == nil {
 					stagedIn.forget(dir)
+					var later []string
 					for _, pr := range leftToPost(dir) {
+						// Only for a pull request whose branch is on the
+						// remote now as the clone has it: replies that say
+						// a fix is made wait for that fix.
+						if at := prBranch(pr); at == "" || !slices.Contains(heads, at) {
+							later = append(later, pr)
+							continue
+						}
 						fmt.Printf("\n%sPushed. Now what %s drafted to post for %s.%s\n", bold, name, pr, reset)
 						if e := post(w, pr, nil, name); e != nil {
 							fmt.Printf("%sNot posted: %s%s\nP on its row, or ws post %s, for what is left.\n", red, e, reset, pr)
 							stepLeft("what it drafted was not posted")
 							break
 						}
+						if postQuit {
+							break
+						}
+					}
+					stagedIn.forget(dir)
+					// What is drafted for anything else stays its own step.
+					if len(later) > 0 {
+						fmt.Printf("\n%s also drafted replies for %s, whose branch was not pushed now: P on its row, or ws post <pull request>.\n", name, strings.Join(later, ", "))
+					} else if !postQuit && stagedForGitHub(dir) {
+						fmt.Printf("\n%s also has something drafted to post: P on its row, or ws post <pull request>.\n", name)
 					}
 				}
 				return err
@@ -3444,6 +3575,8 @@ func blockedJobs() []job {
 	if json.Unmarshal(b, &all) != nil {
 		return nil
 	}
+	// None blocked is an answer too, and not the same as no answer.
+	out = []job{}
 	for _, j := range all {
 		if j.State == "blocked" {
 			out = append(out, j)
@@ -3708,10 +3841,13 @@ type row struct {
 	// It says merge, and its pull request, the user's own, is not
 	// approved yet: how its review stands.
 	AwaitsReview string
-	Tracker      bool      // an update for the tracker is all its workspace has to post (linearpost.go)
-	Context      int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
-	Raised       bool      // its level was raised by one of its GitHub rows
-	RaisedSince  time.Time // how long the rows that raised it have waited
+	// When ws saw what a pull request's row is listed for happen, where
+	// that is later than Since (handled.go, seenAt).
+	SeenAt      time.Time
+	Tracker     bool      // an update for the tracker is all its workspace has to post (linearpost.go)
+	Context     int64     // tokens of conversation its session carries, when that is nearly full (stall.go)
+	Raised      bool      // its level was raised by one of its GitHub rows
+	RaisedSince time.Time // how long the rows that raised it have waited
 }
 
 // reviewWorkspace reports whether ws is the workspace cdpr makes for
@@ -3844,7 +3980,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 				d.PR = reviews.get(filepath.Join(root, ws), time.Hour, func() string { return reviewOf(filepath.Join(root, ws)) })
 			}
 			r.Eff, r.Note = effective(state, r.Since, d, ok, gh, now)
-			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix+"CI ") && ciKnown(root, ws, d) {
+			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix+"CI ") && ciKnown(root, d) {
 				r.Eff, r.Note = "waiting", ""
 			}
 			if r.Eff == "review" && strings.HasPrefix(r.Note, overPrefix) && overQuiet(root, ws, d, gh, st, true, now) {
@@ -3928,6 +4064,7 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 	}
 
 	heads := cloneHeads{}
+	sawAt := loadPRWatch(root).Pulses
 	for _, it := range gh.Items {
 		// Done hides a pull request until it has new activity.
 		if at, ok := st.Parked[it.PR]; ok && !it.Since.After(time.UnixMilli(at)) {
@@ -3937,6 +4074,19 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 			Kind: "github", State: it.State, PR: it.PR, URL: it.URL, Title: it.Title, Reason: it.Reason,
 			Since: it.Since, Workspace: projectOf(ps, gh.Mine, it.PR, it.HeadRef), Move: it.Reason + ": " + it.Title,
 			Bot: it.Bot, Approved: it.Approved, Commits: it.Commits,
+		}
+		// When ws saw it happen, where it did: a commit is dated when it
+		// was made, and is pushed, and tested, later.
+		for pr, p := range sawAt {
+			if !strings.EqualFold(pr, it.PR) {
+				continue
+			}
+			if it.State == "ci-fail" && p.ChecksAt != 0 {
+				r.SeenAt = time.UnixMilli(p.ChecksAt)
+			}
+			if it.Commits && p.HeadAt != 0 {
+				r.SeenAt = time.UnixMilli(p.HeadAt)
+			}
 		}
 		// Only a project that owns the pull request groups it; a workspace
 		// that merely has its branch checked out does not.
@@ -4705,4 +4855,17 @@ func ago(d time.Duration) string {
 		return fmt.Sprintf("%dh", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+// quitKeyOff makes Ctrl+\ do nothing outside a session. It is the key that
+// leaves a session (tmux.conf). Pressed once more after that, or before a
+// session is on the screen, the terminal turns it into SIGQUIT for every
+// process in front, which ends a Go program with a dump of all it was
+// doing: the list and the command it ran were both gone. Only at a
+// terminal: a service keeps the dump, which is how a hung one is read.
+// What ws starts from here inherits it.
+func quitKeyOff() {
+	if term(os.Stdin) {
+		signal.Ignore(syscall.SIGQUIT)
+	}
 }
