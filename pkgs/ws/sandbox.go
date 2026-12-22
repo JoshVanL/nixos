@@ -28,6 +28,9 @@ type config struct {
 	TrashKeepDays         int                 `json:"trashKeepDays"`         // days a removed workspace stays in the trash (gc.go); 0 for ever
 	Models                map[string]string   `json:"models"`                // by kind of session (manager, task, verifier): the model it runs on; none for Claude Code's own
 	IdleStopHours         float64             `json:"idleStopHours"`         // hours at its prompt after which a session is stopped (idle.go); 0 for never
+	ManagerFreshHours     float64             `json:"managerFreshHours"`     // hours a manager of a project that keeps a log works in one conversation before ws starts it on a fresh one (campaign.go); 0 for never
+	ProjectWaitCap        int                 `json:"projectWaitCap"`        // rows of one project that may wait on the user before its manager starts no new task (limits.go); 0 for no limit
+	ProjectTokensPerDay   float64             `json:"projectTokensPerDay"`   // millions of weighed tokens one project may use a day before its manager starts no new task; 0 for no limit
 	MaxLive               int                 `json:"maxLive"`               // sandboxes that run at once; 0 for no limit
 	ForkOwner             string              `json:"forkOwner"`             // whose forks get a "fork" remote on each clone; "" for none
 	ForkNames             map[string]string   `json:"forkNames"`             // by upstream (owner/name): what the fork is called, where that is not the upstream's name
@@ -360,6 +363,14 @@ func sandbox(cfg config, home, dir string) error {
 	// A verifier also sees the workspace it verifies, read-only (verify.go).
 	if vst, err := loadState(filepath.Join(home, "sandbox", ".ws", "state.json")); err == nil {
 		if mount := verifyMount(vst, readProjects(filepath.Dir(dir)), dir); mount != nil {
+			args = slices.Insert(args, slices.Index(args, "--chdir"), mount...)
+		}
+	}
+	// A project's manager and its tasks see the project's own folder
+	// beside ws's state (shared.go): its repositories to read, and its
+	// files, which only the manager writes.
+	if sst, err := loadState(filepath.Join(home, "sandbox", ".ws", "state.json")); err == nil {
+		if mount := sharedMount(sst, readProjects(filepath.Dir(dir)), filepath.Join(home, "sandbox", ".ws", "state.json"), dir); mount != nil {
 			args = slices.Insert(args, slices.Index(args, "--chdir"), mount...)
 		}
 	}

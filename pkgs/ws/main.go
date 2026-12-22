@@ -917,6 +917,112 @@ session that reads it to weigh and not to follow.`,
 		},
 	}
 
+	// The design step as the phone's page runs it (serve.go): never from
+	// a session, and never without the page's mark.
+	agreeCmd := withFlags(scriptFlags, &cobra.Command{
+		Use:    "agree <project>",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("agreeing to a design is the user's")
+			}
+			sc, err := scriptOf(c)
+			if err != nil {
+				return err
+			}
+			if sc == nil {
+				return fmt.Errorf("at a terminal: ws project agree %s, or Enter on its row", args[0])
+			}
+			name := parkKey(root, args[0])
+			return agreeScripted(os.Stdout, w, name, sc, time.Now(), func(text string) error { return send(root, sessionsDir, home, name, text) })
+		},
+	})
+	acceptCmd := &cobra.Command{
+		Use:   "accept <task>",
+		Short: "Take a task's work into its project, for its other tasks to build on: committed, not pushed",
+		Long: `A project's manager takes a task's finished work into the project. What
+the task staged to push (ws status ... --do push --push ...) is committed
+as ws push would commit it, in your name and with the same checks, the
+task's clone is given that commit, and the branch is copied into the
+project's own repository for it, which has no remote and which every task
+of the project can read ($WS_PROJECT_REPOS/<owner>/<name>.git). Files in
+the task's results/ folder are copied to $WS_PROJECT_FILES/results/<task>/.
+Nothing is pushed: that still waits for you, from the task's row.
+
+--wave says which wave the work is of. --tests marks it as the project's
+acceptance tests: the files it changes are then the project's, and later
+work that changes them is refused unless --tests-changed gives the reason.`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			task := parkKey(root, args[0])
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			project := managerOf(root, task, readProjects(root), st)
+			if project == "" {
+				return fmt.Errorf("%s is not a task of a project", task)
+			}
+			// Through a project's door: only that project's tasks.
+			if p := os.Getenv(fromProjectEnv); p != "" && project != p {
+				return fmt.Errorf("%s is not a task of %s: a manager reaches only its own tasks", task, p)
+			}
+			var opt acceptOpts
+			opt.Wave, _ = c.Flags().GetInt("wave")
+			opt.Tests, _ = c.Flags().GetBool("tests")
+			opt.Reason, _ = c.Flags().GetString("tests-changed")
+			recs, err := accept(w, project, task, opt, time.Now(), os.Stderr)
+			var told []string
+			for _, r := range recs {
+				if r.Repo != "" {
+					fmt.Printf("accepted %s: %s %s at %s, in %s/%s.git\n", task, r.Repo, r.Branch, r.Commit[:min(len(r.Commit), 9)], projectRepos(statePath, project), r.Repo)
+					told = append(told, fmt.Sprintf("%s is committed as %s on %s in your clone", r.Repo, r.Commit[:min(len(r.Commit), 9)], r.Branch))
+				}
+				if r.Files > 0 {
+					fmt.Printf("accepted %s: %s of results, in %s/%s/%s\n", task, plural(r.Files, "file"), projectFiles(statePath, project), resultsDir, task)
+				}
+			}
+			// Its clone moved under it: said to it, unless the user has
+			// it open in a window.
+			if len(told) > 0 {
+				if h, herr := findHolder(root, task); herr != nil || !h.Attached {
+					_ = send(root, sessionsDir, home, task, "[ws] Your project's manager accepted your work into the project: "+strings.Join(told, "; ")+". Other tasks of the project build on it from there. It is not pushed: your step for the user stands as you said it, and you need not say it again. Do not amend or rebase that commit; further changes go on top of it, uncommitted, with a new message file.")
+				}
+			}
+			return err
+		},
+	}
+	acceptCmd.Flags().Int("wave", 0, "the wave the work is of")
+	acceptCmd.Flags().Bool("tests", false, "it is the project's acceptance tests")
+	acceptCmd.Flags().String("tests-changed", "", "why this work is let change the acceptance tests")
+	waveCmd := &cobra.Command{
+		Use:   "wave <project> <number>",
+		Short: "Run a wave's tests on what is accepted for it, in a fresh session",
+		Long: `Start a fresh session, in a sandbox of its own, that checks out what was
+accepted for the wave from the project's repositories and runs what the
+wave's "done when" line names. Its manager is told what it finds, and ws
+project shows it. Run once for each set of commits accepted, one wave at a
+time.`,
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			project := parkKey(root, args[0])
+			if p := os.Getenv(fromProjectEnv); p != "" && project != p {
+				return fmt.Errorf("a manager runs the tests of its own project's waves: ws wave %s <number>", p)
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				return fmt.Errorf("%q is not a wave's number", args[1])
+			}
+			said, err := checkWave(w, cfg, project, n, time.Now())
+			if said != "" {
+				fmt.Println(said + ".")
+			}
+			return err
+		},
+	}
 	verifyCmd := &cobra.Command{
 		Use:   "verify <task> [what it was asked to do]",
 		Short: "Have a fresh session check a task's work before it reaches you",
@@ -1043,7 +1149,7 @@ workspace.`,
 			if project != "" {
 				// Locked like the record above: another ws verify, saving
 				// the state it read before this, must not undo it.
-				if err := verifyLocked(statePath, func() error { return setTasks(w, project, []string{name}, true) }); err != nil {
+				if err := verifyLocked(statePath, func() error { return setTasksHeld(w, project, []string{name}, true) }); err != nil {
 					return err
 				}
 			}
@@ -1054,7 +1160,9 @@ workspace.`,
 			// Started as the user's own command, not through the door:
 			// only ws verify speaks to a verifier.
 			cmd := exec.Command(self, "start", name, "-p", verifyPrompt(root, task, asked, rec.ID))
-			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, fromProjectEnv+"=") })
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+				return strings.HasPrefix(kv, fromProjectEnv+"=") || strings.HasPrefix(kv, viaDoorEnv+"=")
+			})
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			if err := cmd.Run(); err != nil {
 				return err
@@ -1349,31 +1457,40 @@ The name is the one in the NAME column. "ws snooze <name> 0" ends a snooze.`,
 			if pr, ok := prKey(name); ok {
 				name = pr
 			}
-			st, err := loadState(statePath)
-			if err != nil {
-				return err
-			}
 			now := time.Now()
-			for k, until := range st.Snoozed { // drop the ones that ended
-				if until < now.UnixMilli() {
-					delete(st.Snoozed, k)
+			// Looked at first, and the state changed under the lock after:
+			// what another wrote meanwhile is kept.
+			if d > 0 {
+				// Live: the row may be a session that has just started.
+				gh, _ := loadGitHub()
+				rs, err := w.fast(now, loadProjects(root), gh)
+				if err != nil {
+					return err
+				}
+				if !slices.ContainsFunc(rs, func(r row) bool { return r.Name() == name }) {
+					return fmt.Errorf("no row named %q (see `ws -a`)", name)
 				}
 			}
-			if d <= 0 {
-				delete(st.Snoozed, name)
+			return verifyLocked(statePath, func() error {
+				st, err := loadState(statePath)
+				if err != nil {
+					return err
+				}
+				if st.Snoozed == nil {
+					st.Snoozed = map[string]int64{}
+				}
+				for k, until := range st.Snoozed { // drop the ones that ended
+					if until < now.UnixMilli() {
+						delete(st.Snoozed, k)
+					}
+				}
+				if d <= 0 {
+					delete(st.Snoozed, name)
+				} else {
+					st.Snoozed[name] = now.Add(d).UnixMilli()
+				}
 				return st.save(statePath)
-			}
-			// Live: the row may be a session that has just started.
-			gh, _ := loadGitHub()
-			rs, err := w.fast(now, loadProjects(root), gh)
-			if err != nil {
-				return err
-			}
-			if !slices.ContainsFunc(rs, func(r row) bool { return r.Name() == name }) {
-				return fmt.Errorf("no row named %q (see `ws -a`)", name)
-			}
-			st.Snoozed[name] = now.Add(d).UnixMilli()
-			return st.save(statePath)
+			})
 		},
 	}
 
@@ -1672,6 +1789,11 @@ workspace is made when it is not there yet. With --pr, the pull requests
 given are its first wave, and their workspaces its tasks: for a batch of
 pull requests that belong together (a list someone asked to have reviewed).
 
+Without --pr the project starts in its design phase: its manager is started
+on writing DESIGN.md and the waves, a second session reads the design, and
+it then comes to your list to agree to. Nothing of the project or its tasks
+is pushed before that. --no-design leaves that phase out.
+
   ws project new docs-round 'Review the docs pull requests Marc asked for' --pr diagridio/docs#1719 --pr diagridio/docs#1730`,
 		Args:              cobra.MinimumNArgs(2),
 		ValidArgsFunction: workspaceNames,
@@ -1690,13 +1812,136 @@ pull requests that belong together (a list someone asked to have reviewed).
 					return err
 				}
 			}
-			if err := newProject(root, args[0], strings.Join(args[1:], " "), prs); err != nil {
+			// A project with nothing to land yet starts with its design
+			// (campaign.go): its manager is started on it here, and
+			// nothing of it is pushed until the user has agreed to it.
+			noDesign, _ := c.Flags().GetBool("no-design")
+			design := len(prs) == 0 && !noDesign
+			name := parkKey(root, args[0])
+			// A project whose design is not agreed to is not made anew by
+			// a session: that would be a way around the user's yes.
+			// Nor is one ws keeps a record of, nor a workspace ws starts
+			// by itself (a design's reader, a wave's tests): a session
+			// would choose what that one is told.
+			if fromSession() {
+				st := loadStateOr(statePath)
+				_, known := st.Designs[name]
+				switch {
+				case st.phaseOf(name) == phaseDesign && exists(root, name):
+					return fmt.Errorf("%s is a project in its design phase already: only the user makes it anew", name)
+				case known:
+					return fmt.Errorf("%s is a project ws keeps a record of already: only the user makes it anew", name)
+				case exists(root, name) && (st.Tasks[name] != "" || st.Verifies[name].Task != "" || strings.HasSuffix(name, verifySuffix) || managerOf(root, name, readProjects(root), st) != ""):
+					return fmt.Errorf("%s is a task or a verifier of a project already: only the user makes it a project", name)
+				case wsMadeName(st, name) || strings.HasSuffix(name, readerSuffix) || strings.HasSuffix(name, waveSuffix):
+					return fmt.Errorf("%s is the name of a session ws starts by itself for a project: choose another", name)
+				}
+			}
+			if err := newProject(root, args[0], strings.Join(args[1:], " "), prs, design); err != nil {
 				return err
 			}
-			return setManagers(w, args[:1], true)
+			if err := setManagers(w, args[:1], true); err != nil {
+				return err
+			}
+			// Nothing is carried over from a project that had the name
+			// before.
+			if err := resetDesign(w, name, design, time.Now()); err != nil || !design {
+				return err
+			}
+			self, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "%s is in its design phase. Its manager writes the design now; it comes to your Inbox, read by a second session first, for you to agree to.\n", name)
+			cmd := exec.Command(self, "start", name, "-p", designPrompt)
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+				return strings.HasPrefix(kv, fromProjectEnv+"=") || strings.HasPrefix(kv, viaDoorEnv+"=")
+			})
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
 		},
 	}
 	newCmd.Flags().StringArray("pr", nil, "a pull request of its first wave (owner/repo#123 or its link); give it once for each")
+	newCmd.Flags().Bool("no-design", false, "no design phase: its manager plans the waves and starts")
+	limitCmd := &cobra.Command{
+		Use:   "limit <project>",
+		Short: "Set what one project may take: what waits on you, its tokens a day, its models",
+		Long: `Set a project's own limits, in place of the machine's (projectWaitCap,
+projectTokensPerDay). Its manager starts no new task while that many of
+the project's rows wait on you, or once the project has used that many
+tokens today (in millions, as ws weighs them: written 5, cache written
+1.25, sent 1, cache read 0.1). Tasks that exist carry on. 0 is no limit.
+
+--model sets the model for one kind of the project's sessions, used when a
+session next starts: manager=<model>, task=<model> or verifier=<model>.
+
+  ws project limit payload-encryption --waiting 4 --tokens 150 --model task=sonnet`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(c *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("a project's limits are the user's to set, in their own shell")
+			}
+			var waiting *int
+			var tokens *float64
+			if c.Flags().Changed("waiting") {
+				n, _ := c.Flags().GetInt("waiting")
+				waiting = &n
+			}
+			if c.Flags().Changed("tokens") {
+				n, _ := c.Flags().GetFloat64("tokens")
+				tokens = &n
+			}
+			models, _ := c.Flags().GetStringArray("model")
+			name := parkKey(root, args[0])
+			if err := setLimits(w, name, waiting, tokens, models, time.Now()); err != nil {
+				return err
+			}
+			return showProjects(w, name, false, os.Stdout, screen{now: time.Now()})
+		},
+	}
+	limitCmd.Flags().Int("waiting", 0, "rows of the project that may wait on you before no new task is started; 0 for no limit")
+	limitCmd.Flags().Float64("tokens", 0, "millions of weighed tokens a day; 0 for no limit")
+	limitCmd.Flags().StringArray("model", nil, "kind=model, for manager, task or verifier; kind= alone takes it away")
+	projectCmd.AddCommand(limitCmd)
+	// The user's yes to a design, and the second reader's start: on the
+	// host only. A door refuses both (door.go, manager.go).
+	projectCmd.AddCommand(&cobra.Command{
+		Use:               "agree <project>",
+		Short:             "Agree to a project's design: its build phase starts",
+		Long:              "The user's yes to the design in a project's DESIGN.md, as it is now: the project leaves its design phase, its manager is told and its work may be pushed. Enter on the project's row in the list asks for this after showing the design.",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("agreeing to a design is the user's, in their own shell")
+			}
+			name := parkKey(root, args[0])
+			told, err := designAgreed(w, name, nil, time.Now(), func(text string) error { return send(root, sessionsDir, home, name, text) })
+			switch {
+			case err != nil:
+				return err
+			case told:
+				fmt.Printf("%s is in its build phase, and its manager is told.\n", name)
+			default:
+				fmt.Printf("%s is in its build phase. Its manager could not be told just now: ws tells it as soon as it can be.\n", name)
+			}
+			return nil
+		},
+	})
+	projectCmd.AddCommand(&cobra.Command{
+		Use:               "reader <project>",
+		Short:             "Give a project's design to a second reader, a fresh session that looks for what is wrong with it",
+		Long:              "ws does this by itself when a project in its design phase puts its design to you (ws watch). The reader works in a workspace of its own on a copy of the design, and its verdict is shown beside the design.",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("a second reader is started by ws, not by a session")
+			}
+			return readDesign(w, cfg, parkKey(root, args[0]), time.Now())
+		},
+	})
 	projectCmd.AddCommand(newCmd)
 	// Whether a project's session is its manager. Said here, on the host:
 	// a PROJECT.md alone, which a session can write, opens no door.
@@ -2208,6 +2453,20 @@ With no arguments, print what was last said.`,
 				if len(args) > 1 {
 					line = args[1]
 				}
+				// A project that keeps a log is carried on from it: its
+				// manager writes today's entry before it speaks, and puts
+				// no design to the user that cannot be agreed to
+				// (campaign.go).
+				if why := logRule(dir, time.Now()); why != "" && os.Getenv("WS_DOOR") != "" {
+					return errors.New(why)
+				}
+				if *do == "read" && os.Getenv("WS_DOOR") != "" && keepsLog(dir) && filepath.Base(fileIn(filepath.Dir(dir), filepath.Base(dir), *next+" "+line)) == designFile {
+					if b, err := os.ReadFile(filepath.Join(dir, "PROJECT.md")); err == nil {
+						if faults := designFaults(dir, parseProject(filepath.Base(dir), string(b))); len(faults) > 0 {
+							return fmt.Errorf("the design is not ready to put to the user:\n  - %s\nPut that right, then say this again", strings.Join(faults, "\n  - "))
+						}
+					}
+				}
 				// Checked before anything is written: a status with a step
 				// that cannot be read would leave the list guessing.
 				// A pull request is opened by ws after the user's yes, not
@@ -2533,6 +2792,9 @@ It runs only on a terminal, and sessions cannot use it.`,
 		evalCommand(home, os.Stdout, w, cfg, accs),
 		inboxCommand(w, os.Stdout),
 		verifyCmd,
+		acceptCmd,
+		agreeCmd,
+		waveCmd,
 		foundCmd,
 		intakeCmd,
 		sourceCmd,
@@ -2661,9 +2923,24 @@ Nothing is posted or pushed without your y at this terminal.`,
 					}
 					fmt.Printf("%sIts session could not be asked (%s).%s\n", dim, err, reset)
 				}
+				// A project putting its design to the user: shown with what
+				// its second reader said, and agreed to here (campaign.go).
+				designed := isDesignStep(root, loadStateOr(statePath), r, step)
+				if designed {
+					switch designPanel(os.Stdout, bufio.NewReader(os.Stdin), w, r, pageFile, func(text string) error {
+						return send(root, sessionsDir, home, target(r), text)
+					}) {
+					case panelDone:
+						dealt(step)
+						return nil
+					case panelLeft:
+						return nil
+					}
+					step = "look"
+				}
 				// What there is to read, decide or look at is shown first
 				// (steppanel.go); the session is opened only when asked.
-				{
+				if !designed {
 					switch showStep(os.Stdout, bufio.NewReader(os.Stdin), root, r, step, pageFile, func(text string) error {
 						// One ws stopped is started for it, as for any message.
 						return send(root, sessionsDir, home, target(r), text)
@@ -2870,6 +3147,13 @@ gave as your next step, and asks the session to name it.`,
 					return fmt.Errorf("%s is not a workspace", args[0])
 				}
 				dir = filepath.Join(root, name)
+				// Nothing of a project whose design is not agreed to yet.
+				pinTasks(w)
+				if why := pushGate(root, loadStateOr(statePath), readProjects(root), name); why != "" {
+					stepLeft("its project is in its design phase")
+					fmt.Println(why + ".")
+					return nil
+				}
 				d, _ := loadDeclared(dir)
 				if len(d.Push) == 0 {
 					stepLeft("nothing was named to push")
@@ -2941,8 +3225,15 @@ gave as your next step, and asks the session to name it.`,
 				// already, so that a run that could not resolve them can
 				// be made again.
 				switch {
-				case len(marked) == 0, dry:
+				case len(marked) == 0:
 				case err == nil && left == 0 && len(heads) > 0:
+					// On the phone, a run that only shows the page resolves
+					// nothing. When all was pushed before, nothing else is
+					// asked there, so resolving is: done on the answer, never
+					// on the look.
+					if sc != nil && (dry || len(pushed) == 0) && sc.ask(os.Stdout, askID("resolve", resolveKey(marked)), choice{"y", "Resolve the review threads the change settles"}) != "y" {
+						break
+					}
 					resolveMarked(os.Stdout, dir, marked, heads)
 				case len(pushed) > 0:
 					fmt.Printf("No review thread was resolved: not all of it was pushed. Run ws push again when the rest is out.\n")
@@ -3619,11 +3910,16 @@ type state struct {
 	// Set by rows from the configuration, not kept: whether sessions are
 	// told of changes on their pull requests.
 	wakes       bool
-	Managers    map[string]bool       `json:"managers,omitempty"`    // projects whose session is a manager, with a door (manager.go)
-	Verifies    map[string]verifyRec  `json:"verifies,omitempty"`    // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
-	VerifyQueue map[string]verifyWait `json:"verifyQueue,omitempty"` // by task: verifiers asked for that wait their turn (verify.go)
-	Links       map[string][]tie      `json:"links,omitempty"`       // by workspace: what it is in the company's tracker, as the user linked it (link.go)
-	View        string                `json:"view,omitempty"`        // the list last shown: see screen.view
+	Managers    map[string]bool                `json:"managers,omitempty"`     // projects whose session is a manager, with a door (manager.go)
+	Accepts     map[string][]acceptRec         `json:"accepts,omitempty"`      // by project: what its manager accepted into it (shared.go)
+	Protected   map[string]map[string][]string `json:"protected,omitempty"`    // by project and repository: the files of its acceptance tests
+	WaveChecks  map[string]waveCheck           `json:"wave_checks,omitempty"`  // by project and wave ("p/2"): the run of the wave's tests
+	CheckerDirs map[string]string              `json:"checker_dirs,omitempty"` // by project: the workspace ws made for its waves' tests
+	Designs     map[string]designRec           `json:"designs,omitempty"`      // by project: its phase, what the user agreed to, its second reader and its manager's conversation (campaign.go)
+	Verifies    map[string]verifyRec           `json:"verifies,omitempty"`     // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
+	VerifyQueue map[string]verifyWait          `json:"verifyQueue,omitempty"`  // by task: verifiers asked for that wait their turn (verify.go)
+	Links       map[string][]tie               `json:"links,omitempty"`        // by workspace: what it is in the company's tracker, as the user linked it (link.go)
+	View        string                         `json:"view,omitempty"`         // the list last shown: see screen.view
 }
 
 // reminder is something the user asked to be told about later.
@@ -4228,7 +4524,9 @@ func rows(root string, ps map[string]project, sessions []session, jobs []job, hs
 	classify(out, st, now, priFactsOf(root, ps, st))
 	// A row whose step cannot be carried out from the row is not in the
 	// Inbox while its session is asked to say it properly.
-	if hideUnclear(out, root, st, now) {
+	held := hideUnclear(out, root, st, now)
+	// Nor is a design while its second reader has it (campaign.go).
+	if holdDesigns(out, root, ps, st, now) || held {
 		arrange(out)
 	}
 	return out

@@ -325,6 +325,8 @@ func watch(w world, home string) {
 	stuckW := newStuckWatch(w.root, w.statePath)
 	var idleAt time.Time
 	var idling atomic.Bool
+	var campaignAt time.Time
+	var campaigning atomic.Bool
 	var tokenAt time.Time
 	var tokenChecking atomic.Bool
 	var tokenStates, tokenUnsure atomic.Value
@@ -336,6 +338,11 @@ func watch(w world, home string) {
 	// The scoreboard: what happened, and when the day's summary last went.
 	jr := &journaler{}
 	fl := &flower{statePath: w.statePath}
+	digestStamp := filepath.Join(filepath.Dir(w.statePath), "digest-sent")
+	var digestSent time.Time
+	if fi, err := os.Stat(digestStamp); err == nil {
+		digestSent = fi.ModTime()
+	}
 	summaryStamp := filepath.Join(filepath.Dir(w.statePath), "summary-sent")
 	var summarySent time.Time
 	if fi, err := os.Stat(summaryStamp); err == nil {
@@ -520,6 +527,46 @@ func watch(w world, home string) {
 				}
 			}()
 		}
+		// A design that is ready goes to its second reader, and a manager
+		// whose conversation is old is started on a fresh one from the
+		// project's files (campaign.go): one of each a round, beside the
+		// loop.
+		if now.Sub(campaignAt) > 30*time.Second && campaigning.CompareAndSwap(false, true) {
+			campaignAt = now
+			go func() {
+				defer campaigning.Store(false)
+				if name, err := designRound(w, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "design: %s\n", err)
+				} else if name != "" {
+					fmt.Fprintf(os.Stderr, "design: %s's design is with its second reader\n", name)
+				}
+				if name, err := verdictRound(w, home); err != nil {
+					fmt.Fprintf(os.Stderr, "design: %s\n", err)
+				} else if name != "" {
+					fmt.Fprintf(os.Stderr, "design: %s is told what its second reader found\n", name)
+				}
+				if name, err := agreedRound(w, home); err != nil {
+					fmt.Fprintf(os.Stderr, "design: %s\n", err)
+				} else if name != "" {
+					fmt.Fprintf(os.Stderr, "design: %s is told the user agreed\n", name)
+				}
+				if what, err := waveRound(w, home); err != nil {
+					fmt.Fprintf(os.Stderr, "wave: %s\n", err)
+				} else if what != "" {
+					fmt.Fprintf(os.Stderr, "wave: the manager of %s is told what its tests found\n", what)
+				}
+				if name, err := retroRound(w, home, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "retro: %s\n", err)
+				} else if name != "" {
+					fmt.Fprintf(os.Stderr, "retro: %s is asked what the project taught\n", name)
+				}
+				if did, err := freshRound(w, loadConfig(), home, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "fresh: %s\n", err)
+				} else if did != "" {
+					fmt.Fprintf(os.Stderr, "fresh: %s\n", did)
+				}
+			}()
+		}
 		if now.Sub(reloadAt) > 30*time.Second && !reloading.Load() {
 			reloadAt = now
 			reloading.Store(true)
@@ -655,6 +702,15 @@ func watch(w world, home string) {
 					fmt.Fprintf(os.Stderr, "flow: %s\n", err)
 				}
 				flowed.forget(w.statePath)
+			}
+		}
+		// The day's line for each project that runs for weeks, on days
+		// off too (limits.go).
+		if digestDue(cfg.Progress.SummaryAt, now, digestSent) {
+			digestSent = now
+			_ = os.WriteFile(digestStamp, nil, 0o644)
+			if lines := digest(w.root, ps, st, rs, tokensOf(w.statePath), now); len(lines) > 0 {
+				notes = append(notes, "Projects today: "+strings.Join(lines, " | "))
 			}
 		}
 		if summaryDue(cfg.Progress.SummaryAt, now, summarySent) {

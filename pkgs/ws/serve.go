@@ -558,7 +558,8 @@ func (s *server) rowPage(rw http.ResponseWriter, req *http.Request) {
 		p.Step, p.StepNote, p.AtDesk = step, phoneStep(step, target(r)), deskOnly(step)
 		if s.actCommand(rs, r) != nil {
 			p.ActHref = "/act?k=" + url.QueryEscape(rowKey(r))
-			p.ActLabel = map[string]string{"post": "See it and post", "push": "See it, commit and push"}[step]
+			p.ActLabel = map[string]string{"post": "See it and post", "push": "See it, commit and push", "read": "Read the design and agree"}[step]
+			p.AtDesk = false
 		}
 	}
 	// Its screen and its keys: its own session's, or for a pull request
@@ -1116,6 +1117,10 @@ func termHTML(s string) template.HTML {
 func (s *server) actCommand(rs []row, r row) []string {
 	kids := kidsOf(rs, r)
 	step := stepOf(r, kids, s.w.root)
+	// A project's design put to the user: read and agreed to from here.
+	if isDesignStep(s.w.root, loadStateOr(s.w.statePath), r, step) && plainWorkspace(r.Workspace) {
+		return []string{"agree", r.Workspace}
+	}
 	if step == "post" || step == "push" {
 		// The target is a pull request by its name, or the row's own
 		// workspace: what a session wrote as its pull request is not a
@@ -1175,7 +1180,7 @@ func (s *server) act(rw http.ResponseWriter, req *http.Request) {
 	}
 	cmd := s.actCommand(rs, r)
 	if cmd == nil {
-		http.Redirect(rw, req, "/row?k="+url.QueryEscape(key)+"&note="+url.QueryEscape("Nothing is left to post or push for it."), http.StatusSeeOther)
+		http.Redirect(rw, req, "/row?k="+url.QueryEscape(key)+"&note="+url.QueryEscape("Nothing is left to post, push or agree to for it."), http.StatusSeeOther)
 		return
 	}
 	d := s.data(r.Name(), "")

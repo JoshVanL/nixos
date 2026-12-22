@@ -28,6 +28,17 @@ import (
 // The door sets it on the host; a sandbox only hands over arguments.
 const fromProjectEnv = "WS_FROM_PROJECT"
 
+// viaDoorEnv marks a command a session ran through a door, whichever
+// door: what is the user's alone is refused there, whatever the door let
+// through.
+const viaDoorEnv = "WS_VIA_DOOR"
+
+// fromSession reports whether this ws was run by a session and not by the
+// user: in a sandbox, or on the host through a door.
+func fromSession() bool {
+	return os.Getenv(viaDoorEnv) != "" || os.Getenv(fromProjectEnv) != "" || os.Getenv("WS_DOOR") != "" || os.Getenv("CDGO_SANDBOX") != ""
+}
+
 // managerPrefix marks what a manager typed into a task, which would
 // otherwise read as the user's own words.
 func managerPrefix(project string) string {
@@ -133,6 +144,10 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 		verifier := func(ws string) bool {
 			return st.Verifies[ws].Task != "" || strings.HasSuffix(ws, verifySuffix)
 		}
+		// A design's second reader is made, started and spoken to by ws
+		// alone: its name is no task's, for any project that has a
+		// design, before it exists as much as after.
+		reader := func(ws string) bool { return wsMadeName(st, ws) }
 		task := func() (bool, string) {
 			switch {
 			case target == "":
@@ -159,6 +174,9 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 		case "next", "send":
 			// A verifier is spoken to by ws verify alone: what it is
 			// told must not be its manager's to choose.
+			if reader(target) {
+				return no(target + " is a session ws starts by itself (a design's second reader, a wave's tests): ws alone speaks to it, and tells you what it finds")
+			}
 			if verifier(target) {
 				return no(target + " is a verifier: ws verify <task> asks it, and ws log shows what it found")
 			}
@@ -178,8 +196,24 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 				return true, ""
 			}
 			return task()
+		case "accept":
+			// A task's work taken into the project (shared.go): its own
+			// tasks' only, and never a session ws started by itself.
+			if reader(target) || verifier(target) {
+				return no(target + " is not a task whose work is accepted")
+			}
+			return task()
+		case "wave":
+			// The tests of one of its own waves.
+			if target != name || len(args) != 3 {
+				return no("ws wave " + name + " <the wave's number>")
+			}
+			return true, ""
 		case "log", "peek", "verify":
 			return task()
+		// A pull request a wave names is work the user asked for: its
+		// review or preparation is not held to the project's limits,
+		// which are on what a manager takes on by itself (ws start).
 		case "view", "diff", "review", "prep":
 			pr, isPR := prKey(target)
 			if _, named := p.names(pr); !isPR || !named {
@@ -188,6 +222,8 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 			return true, ""
 		case "start":
 			switch {
+			case reader(target):
+				return no(target + " is the name of a session ws starts by itself (a design's second reader, a wave's tests): it tells you what that finds")
 			case verifier(target):
 				return no(target + " is a verifier's name: ws verify <task> starts one")
 			case target == "" || target != filepath.Base(target) || strings.HasPrefix(target, "."):
@@ -195,6 +231,12 @@ func projectDoorAllows(w world, name string) func([]string) (bool, string) {
 			case hostHolder(target) || ps[target].Name != "":
 				return no(target + " is not a task: it is a session of its own")
 			case !exists(w.root, target): // a new task, which ws records as this project's
+				// Not while more of the project waits on the user than
+				// they get through, or past its tokens for the day
+				// (limits.go).
+				if why := newTaskGate(w, name, st); why != "" {
+					return no(why)
+				}
 				return true, ""
 			}
 			return task()
@@ -244,6 +286,11 @@ func projectDoorPath(dir string) string {
 
 // setManagers records projects as managers, or no longer.
 func setManagers(w world, names []string, on bool) error {
+	return verifyLocked(w.statePath, func() error { return setManagersHeld(w, names, on) })
+}
+
+// setManagersHeld is setManagers with the state's lock held.
+func setManagersHeld(w world, names []string, on bool) error {
 	ps := readProjects(w.root)
 	st, err := loadState(w.statePath)
 	if err != nil {
@@ -273,6 +320,11 @@ func setManagers(w world, names []string, on bool) error {
 
 // setTasks records workspaces as tasks of a project, or takes them out.
 func setTasks(w world, name string, workspaces []string, add bool) error {
+	return verifyLocked(w.statePath, func() error { return setTasksHeld(w, name, workspaces, add) })
+}
+
+// setTasksHeld is setTasks with the state's lock held.
+func setTasksHeld(w world, name string, workspaces []string, add bool) error {
 	name = strings.TrimRight(name, "/")
 	ps := readProjects(w.root)
 	// Taking a task out works for a project that is gone, too.
@@ -304,7 +356,7 @@ func setTasks(w world, name string, workspaces []string, add bool) error {
 			return fmt.Errorf("%s is a project itself, and cannot be a task of another", ws)
 		// Of a project that still exists: what one that is gone left
 		// behind is free.
-		case st.Tasks[ws] != "" && st.Tasks[ws] != name && ps[st.Tasks[ws]].Name != "":
+		case st.Tasks[ws] != "" && st.Tasks[ws] != name && (ps[st.Tasks[ws]].Name != "" || st.phaseOf(st.Tasks[ws]) == phaseDesign):
 			return fmt.Errorf("%s is already a task of %s: ws project drop %s %s first", ws, st.Tasks[ws], st.Tasks[ws], ws)
 		}
 		if st.TaskDirs == nil {
@@ -340,6 +392,14 @@ func controlDoorAllows(w world) func([]string) (bool, string) {
 		if ok, why := doorAllows(args); !ok {
 			return ok, why
 		}
+		// A project whose design is not agreed to keeps its tasks and its
+		// manager: taking either away would let work past the user's yes.
+		if len(args) > 2 && args[0] == "project" && (args[1] == "drop" || args[1] == "manage") {
+			st, err := loadState(w.statePath)
+			if err != nil || slices.ContainsFunc(args[2:], func(a string) bool { return st.phaseOf(strings.TrimRight(a, "/")) == phaseDesign }) {
+				return false, "ws project " + args[1] + " on a project in its design phase is the user's, in their own shell"
+			}
+		}
 		if len(args) == 0 || !slices.Contains([]string{"send", "next", "start", "review", "prep"}, args[0]) {
 			return true, ""
 		}
@@ -362,7 +422,9 @@ func controlDoorAllows(w world) func([]string) (bool, string) {
 		// A verifier is spoken to by ws verify alone, whoever asks: what
 		// it is told must not be chosen by a session that reads what
 		// other sessions write.
-		if vst, _ := loadState(w.statePath); slices.Contains([]string{"send", "next", "start"}, args[0]) && (vst.Verifies[target].Task != "" || strings.HasSuffix(target, verifySuffix)) {
+		if vst, _ := loadState(w.statePath); slices.Contains([]string{"send", "next", "start"}, args[0]) && wsMadeName(vst, target) {
+			return false, target + " is the name of a session ws starts by itself for a project (a design's second reader, a wave's tests)"
+		} else if slices.Contains([]string{"send", "next", "start"}, args[0]) && (vst.Verifies[target].Task != "" || strings.HasSuffix(target, verifySuffix)) {
 			return false, target + " is a verifier: ws verify <task> asks it, and ws log shows what it found"
 		}
 		st, _ := loadState(w.statePath)

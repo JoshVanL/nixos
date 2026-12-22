@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner forkNames ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours maxLive models wakeSessions reviewAuthors;
+    inherit (cfg) groups forkOwner forkNames ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours managerFreshHours projectWaitCap projectTokensPerDay maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     evals.live = { inherit (cfg.evals.live) enable maxTokens trials reserve; };
@@ -104,6 +104,36 @@ in {
       '';
     };
 
+    managerFreshHours = mkOption {
+      type = types.either types.ints.unsigned types.float;
+      default = 24;
+      description = ''
+        Hours the manager of a project that keeps a log (LOG.md) works in
+        one conversation before ws starts it on a fresh one. ws first asks
+        it to write down what the next one needs, and replaces the
+        conversation once it has and is idle. 0 replaces none.
+      '';
+    };
+    projectWaitCap = mkOption {
+      type = types.ints.unsigned;
+      default = 6;
+      description = ''
+        How many rows of one project (its own, its tasks' and its pull
+        requests') may wait on the user before its manager starts no new
+        task. Tasks that exist carry on. `ws project limit` sets it for
+        one project. 0 for no limit.
+      '';
+    };
+    projectTokensPerDay = mkOption {
+      type = types.either types.ints.unsigned types.float;
+      default = 100;
+      description = ''
+        Millions of tokens one project may use a day before its manager
+        starts no new task, weighed as ws weighs them (written 5, cache
+        written 1.25, sent 1, cache read 0.1). `ws project limit` sets it
+        for one project. 0 for no limit.
+      '';
+    };
     maxLive = mkOption {
       type = types.ints.unsigned;
       default = 30;

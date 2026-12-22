@@ -280,15 +280,18 @@ func modelFlag(dir string, given []string) string {
 	m := chosenModel(dir)
 	if m == "" {
 		models := loadConfig().Models
-		if len(models) == 0 {
-			return ""
-		}
 		root, name := filepath.Dir(dir), filepath.Base(dir)
 		kind := "task"
 		if _, ok := loadProjects(root)[name]; ok {
 			kind = "manager"
-		} else if st, err := loadState(statePathOf(root)); strings.HasSuffix(name, verifySuffix) || (err == nil && st.Verifies[name].Task != "") {
+		} else if st, err := loadState(statePathOf(root)); strings.HasSuffix(name, verifySuffix) || (err == nil && (st.Verifies[name].Task != "" || wsMadeName(st, name))) {
 			kind = "verifier"
+		}
+		// The project's own choice for this kind of session comes first.
+		if st, err := loadState(statePathOf(root)); err == nil {
+			if pm := projectModel(root, name, kind, st); pm != "" {
+				models = map[string]string{kind: pm}
+			}
 		}
 		if m = models[kind]; m == "" {
 			m = models["task"]

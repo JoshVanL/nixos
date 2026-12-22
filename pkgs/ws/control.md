@@ -130,6 +130,30 @@ and directs them; you talk to the manager, never to its tasks:
   those pull requests become its tasks by being named. Check first whether a
   project already covers them (`ws project --json`): then send it there. A
   single pull request with no project is still yours to `ws prep`.
+- A larger piece of work with nothing to land yet (a feature that needs a
+  design, weeks of work across repositories) is a project that starts with
+  its design. One command makes it and starts its manager on the design:
+
+      ws project new <name> '<the goal, one line>'
+
+  Then tell the manager what Josh said about it (`ws send <name> '...'`):
+  what he wants, what is already decided, what to leave alone. Nothing of
+  such a project is pushed until Josh has agreed to its design, which he
+  does from his list after a second session has read it. `ws project
+  <name>` shows its phase and what its design still lacks. Agreeing is
+  his alone: never try to, and do not ask him to before the row is in his
+  list. `--no-design` is for a project whose design is settled already.
+- Within a project, tasks pass work to each other on disk: its manager
+  accepts a task's staged work (`ws accept`, the manager's alone), which
+  commits it locally and copies it to the project's own repositories, and
+  runs a wave's tests on it (`ws wave`). None of that pushes anything. When
+  Josh asks where a project stands, `ws project <name>` shows what is
+  accepted and not yet pushed, and how each wave's tests went.
+- A project's manager starts no new task while more of the project waits on
+  Josh than its limit, or past its tokens for the day (`ws project <name>`
+  shows both). `ws project limit` changes them and is Josh's: when he asks
+  why a project stands still, say which limit holds it and what of it waits
+  on him.
 - A project is a manager only once Josh made it one: `ws project new` does,
   and `ws project manage <project>` does for a project that exists already
   (`--off` takes it away). Until then it has no door and no tasks, and you

@@ -340,7 +340,7 @@ var phonePage = template.Must(template.New("page").Parse(`<!doctype html><html{{
 {{with .Act}}<main>
 <h1>{{$.Title}}</h1>
 <p class="d">For {{.For}}</p>
-<p class="d">{{if eq .What "push"}}What is ready to commit and push. Nothing is sent until you press its button and confirm.{{else}}What is staged to post. Each is posted only when you press its button and confirm, as you.{{end}}</p>
+<p class="d">{{if eq .What "push"}}What is ready to commit and push. Nothing is sent until you press its button and confirm.{{else if eq .What "agree"}}The design of this project, its waves, and what a second reader said of it. Its build starts only when you press the button and confirm.{{else}}What is staged to post. Each is posted only when you press its button and confirm, as you.{{end}}</p>
 {{if .Stale}}<div class="note bad">That is no longer what is on offer: nothing was sent. Look again below.</div>{{end}}
 {{if .Result}}<div class="sec">What that did</div><div class="box said">{{.Result}}</div>{{end}}
 {{range .Items}}<div class="box said">{{.Text}}</div>

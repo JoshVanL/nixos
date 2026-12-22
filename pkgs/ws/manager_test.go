@@ -389,7 +389,7 @@ func TestNewProjectWithPulls(t *testing.T) {
 		}
 	}
 	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
-	if err := newProject(root, "round", "Review Marc's docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}); err != nil {
+	if err := newProject(root, "round", "Review Marc's docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := setManagers(w, []string{"round"}, true); err != nil {
@@ -515,10 +515,10 @@ func TestManagerOfPR(t *testing.T) {
 		}
 	}
 	w := world{root: root, statePath: filepath.Join(home, "sandbox", ".ws", "state.json")}
-	if err := newProject(root, "round", "Docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}); err != nil {
+	if err := newProject(root, "round", "Docs", []string{"diagridio/docs#1719", "diagridio/docs#1730"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := newProject(root, "solo", "Alone", []string{"o/r#7"}); err != nil {
+	if err := newProject(root, "solo", "Alone", []string{"o/r#7"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := setManagers(w, []string{"round", "solo"}, true); err != nil {

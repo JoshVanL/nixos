@@ -56,6 +56,10 @@ func doorAllows(args []string) (bool, string) {
 	if strings.HasPrefix(first, "-") && !listOnly(args, []string{"--json", "-1", "-w", "-a", "-p", "-s", "--refresh"}) {
 		return false, "after the list's options comes nothing else: a command goes first (ws project --json)"
 	}
+	// A design is agreed to, and its second reader started, on the host.
+	if first == "project" && slices.ContainsFunc(args[1:], func(a string) bool { return a == "agree" || a == "reader" || a == "limit" }) {
+		return false, "ws project agree, reader and limit are the user's, in their own shell"
+	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists
 	}
@@ -127,6 +131,10 @@ func devDoorAllows(args []string) (bool, string) {
 	if first == "inbox" && !listOnly(args[1:], []string{"--audit", "--json"}) {
 		return false, "ws inbox takes only --audit and --json"
 	}
+	// A design is agreed to, and its second reader started, on the host.
+	if first == "project" && slices.ContainsFunc(args[1:], func(a string) bool { return a == "agree" || a == "reader" || a == "limit" }) {
+		return false, "ws project agree, reader and limit are the user's, in their own shell"
+	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists
 	}
@@ -178,7 +186,7 @@ func serveDoor(l net.Listener, self string, allows func([]string) (bool, string)
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 				cmd := exec.CommandContext(ctx, self, args...)
 				cmd.Stdout, cmd.Stderr = conn, &errs
-				cmd.Env = append(os.Environ(), env...)
+				cmd.Env = append(append(os.Environ(), env...), viaDoorEnv+"=1")
 				if err := cmd.Run(); err != nil {
 					code = 1
 					if ee, ok := err.(*exec.ExitError); ok {

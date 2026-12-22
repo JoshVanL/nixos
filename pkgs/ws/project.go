@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,10 +30,17 @@ import (
 type wave struct {
 	Text string
 	Done bool
-	PRs  []string // owner/repo#number
+	// The number it is given in its line ("2. SDK support"), else its
+	// place: what is accepted for a wave stays with it when waves are
+	// added or split above it.
+	Num int
+	PRs []string // owner/repo#number
 	// For a pull request named with "(on ...)": the pull requests it is
 	// on, which merge before it (deps.go).
 	After map[string][]string
+	// What proves it done, from the "done when:" line under it
+	// (campaign.go).
+	DoneWhen string
 }
 
 type project struct {
@@ -71,6 +79,10 @@ func parseProject(name, s string) project {
 		if backlog && len(t) > 2 && (t[0] == '-' || t[0] == '*') && t[1] == ' ' && !strings.HasPrefix(strings.ToLower(t[2:]), "[x]") {
 			p.Backlog++
 		}
+		if m := doneWhenRE.FindStringSubmatch(t); waves != 0 && m != nil && len(p.Waves) > 0 {
+			p.Waves[len(p.Waves)-1].DoneWhen = oneLine(m[1])
+			continue
+		}
 		if waves == 0 || len(t) < 6 || (t[0] != '-' && t[0] != '*') || t[1] != ' ' || t[2] != '[' || t[4] != ']' {
 			continue
 		}
@@ -88,7 +100,25 @@ func parseProject(name, s string) project {
 			text = rest[:loc[0]]
 		}
 		w.Text = strings.Trim(oneLine(text), " :,;-(")
+		if m := waveNumRE.FindStringSubmatch(w.Text); m != nil {
+			w.Num, _ = strconv.Atoi(m[1])
+		}
+		if w.Num <= 0 || p.hasWave(w.Num) {
+			w.Num = 0 // given one below, after the highest a line names
+		}
 		p.Waves = append(p.Waves, w)
+	}
+	// A wave whose line gives no number takes one after the highest given:
+	// its place among the others can change, a number in use cannot.
+	next := 0
+	for _, w := range p.Waves {
+		next = max(next, w.Num)
+	}
+	for i := range p.Waves {
+		if p.Waves[i].Num == 0 {
+			next++
+			p.Waves[i].Num = next
+		}
 	}
 	return p
 }
@@ -332,11 +362,12 @@ func (m myPR) describe() string {
 }
 
 // newProject makes a workspace a project, writing its PROJECT.md.
-func newProject(root, name, goal string, prs []string) error {
+func newProject(root, name, goal string, prs []string, design bool) error {
 	name = parkKey(root, name)
 	if filepath.IsAbs(name) || strings.Contains(name, "/") || !exists(root, name) {
 		return fmt.Errorf("no workspace named %q", name)
 	}
+	name0 := name
 	path := filepath.Join(root, name, "PROJECT.md")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if os.IsExist(err) {
@@ -355,8 +386,27 @@ func newProject(root, name, goal string, prs []string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	// What a project of weeks is carried on from (campaign.go). Never
+	// written over: a workspace may hold them already.
+	notes := map[string]string{}
+	if design {
+		notes = map[string]string{
+			logFile:       "# Log\n\nOne entry for each day the project was worked on, newest last: a heading with the date (## 22/12/2026), then what moved, what waits on whom and what is next.\n",
+			decisionsFile: "# Decisions\n\nEach decision with its date and its reason, newest last. What is settled here is not reopened without something new.\n",
+		}
+	}
+	for name, text := range notes {
+		if f, err := os.OpenFile(filepath.Join(root, name0, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err == nil {
+			_, _ = f.WriteString(text)
+			_ = f.Close()
+		}
+	}
 	if len(prs) > 0 {
 		fmt.Fprintf(os.Stderr, "wrote %s\nIts session is the manager: say what is wanted, and it gives each pull request to a task:\n  ws start %s -p '...'\n", path, name)
+		return nil
+	}
+	if design {
+		fmt.Fprintf(os.Stderr, "wrote %s\n", path)
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s\nHave its session plan the waves (this reaches the sandbox already running there, or starts it):\n"+
@@ -531,6 +581,19 @@ func showProjects(w world, name string, asJSON bool, out io.Writer, s screen) er
 				return enc.Encode(v)
 			}
 			s.progress = progressOf(w.statePath, s.now)
+			if st, err := loadState(w.statePath); err == nil && !asJSON {
+				for _, l := range designLines(w.root, ps[v.Name], st) {
+					fmt.Fprintln(out, l)
+				}
+				for _, l := range append(acceptLines(st, ps[v.Name]), waveLines(st, ps[v.Name])...) {
+					fmt.Fprintln(out, l)
+				}
+				if rs, err := w.collectFast(s.now); err == nil {
+					for _, l := range limitLines(loadConfig(), ps[v.Name], st.Designs[v.Name], rs, tokensOf(w.statePath), s.now) {
+						fmt.Fprintln(out, l)
+					}
+				}
+			}
 			printProject(out, v, s)
 		}
 		return nil
@@ -641,4 +704,22 @@ func printProject(out io.Writer, v projectView, s screen) {
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, s.paint(dim, l))
 	}
+}
+
+// waveNumRE is the number a wave's line gives it.
+var waveNumRE = regexp.MustCompile(`^(\d{1,4})[.):]`)
+
+// waveNum is a project's wave by its number.
+func (p project) waveNum(n int) (wave, bool) {
+	for _, w := range p.Waves {
+		if w.Num == n {
+			return w, true
+		}
+	}
+	return wave{}, false
+}
+
+func (p project) hasWave(n int) bool {
+	_, ok := p.waveNum(n)
+	return ok
 }

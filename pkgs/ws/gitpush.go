@@ -54,6 +54,10 @@ type pushSpec struct {
 	PR   string `json:"pr,omitempty"`
 	Into string `json:"into,omitempty"`
 	Base string `json:"base,omitempty"`
+	// local is a commit that stays on this machine (ws accept): what the
+	// remote has is read from what the clone last fetched of it and of
+	// its origin, and the remote is not asked. Never set by a session.
+	local bool
 }
 
 const pushForm = "--push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file>][,pr=<file>,into=<owner/repo>[,base=<branch>]]"
@@ -489,7 +493,21 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	// goes over SSH. A private one does not answer, and is asked as it is.
 	read := w.URL
 	heads, e := "", fmt.Errorf("not asked")
-	if m := sshGitHub.FindStringSubmatch(w.URL); m != nil {
+	if p.local {
+		// Branches of the remote as refs/heads, those of origin beside
+		// them under a name no branch to push has.
+		var lines []string
+		for _, of := range [][2]string{{p.Remote, "refs/heads/"}, {"origin", "refs/of-origin/"}} {
+			remote, as := of[0], of[1]
+			if as == "refs/of-origin/" && p.Remote == "origin" {
+				continue
+			}
+			b, _ := w.in("for-each-ref", "--format=%(objectname)%09"+as+"%(refname:lstrip=3)", "refs/remotes/"+remote)
+			lines = append(lines, nonEmptyLines(b)...)
+		}
+		heads, e = strings.Join(lines, "\n"), nil
+	}
+	if m := sshGitHub.FindStringSubmatch(w.URL); m != nil && !p.local {
 		open := "https://github.com/" + m[1]
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		cmd := exec.CommandContext(ctx, gitPath(), "--git-dir="+w.gitDir, "-c", "credential.helper=", "-c", "core.askPass=", "ls-remote", "--heads", open)
@@ -527,7 +545,7 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 			}
 		}
 	}
-	if tip == "" && len(tips) > 0 && len(known) == 0 {
+	if tip == "" && len(tips) > 0 && len(known) == 0 && !p.local {
 		// A branch new to a remote the clone has not fetched of late (a
 		// fork synced since): its main branch is fetched, into ws's own
 		// repository and not the clone, to have something to compare with.
@@ -716,34 +734,46 @@ func (w pushWork) commits(withNew bool) string {
 	return w.tree
 }
 
-// send commits what was staged (with the new files too when asked) and
-// pushes the branch. It returns the commit pushed.
-func (w pushWork) send(withNew bool, out io.Writer) (sha string, err error) {
-	run := func(stdin []byte, args ...string) error {
-		cmd := w.git(args...)
-		pushRan = append(pushRan, cmd.Args)
-		fmt.Fprintf(out, "%s$ git %s%s\n", dim, plain(strings.Join(args, " ")), reset)
-		cmd.Stdout, cmd.Stderr = out, out
-		if stdin != nil {
-			cmd.Stdin = bytes.NewReader(stdin)
-		} else {
-			cmd.Stdin = os.Stdin // for a passphrase or a key's touch
-		}
-		return cmd.Run()
-	}
+// commit commits what was staged (with the new files too when asked), in
+// ws's own repository, and returns the commit it is then at: the one the
+// clone was at when nothing was staged. Nothing leaves the machine.
+func (w pushWork) commit(withNew bool, out io.Writer) (sha string, err error) {
 	if tree := w.commits(withNew); tree != "" {
 		// The index becomes exactly what was staged and shown; the
 		// working files are not read again.
-		if err := run(nil, "read-tree", tree); err != nil {
+		if err := w.run(out, nil, "read-tree", tree); err != nil {
 			return "", fmt.Errorf("git read-tree: %w", err)
 		}
 		// The message that was shown, as bytes, kept as it is but for
 		// blank lines at its ends: a line starting with # is part of it.
-		if err := run(w.Text, "commit", "-q", "-s", "--no-verify", "--cleanup=whitespace", "-F", "-"); err != nil {
+		if err := w.run(out, w.Text, "commit", "-q", "-s", "--no-verify", "--cleanup=whitespace", "-F", "-"); err != nil {
 			return "", fmt.Errorf("git commit: %w", err)
 		}
 	}
-	if err := run(nil, "push", "--no-verify", pushOver(w.URL), "HEAD:refs/heads/"+w.Branch); err != nil {
+	return w.out("", "rev-parse", "HEAD")
+}
+
+// run is a git command of w.git that is shown as it runs.
+func (w pushWork) run(out io.Writer, stdin []byte, args ...string) error {
+	cmd := w.git(args...)
+	pushRan = append(pushRan, cmd.Args)
+	fmt.Fprintf(out, "%s$ git %s%s\n", dim, plain(strings.Join(args, " ")), reset)
+	cmd.Stdout, cmd.Stderr = out, out
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	} else {
+		cmd.Stdin = os.Stdin // for a passphrase or a key's touch
+	}
+	return cmd.Run()
+}
+
+// send commits what was staged (with the new files too when asked) and
+// pushes the branch. It returns the commit pushed.
+func (w pushWork) send(withNew bool, out io.Writer) (sha string, err error) {
+	if _, err := w.commit(withNew, out); err != nil {
+		return "", err
+	}
+	if err := w.run(out, nil, "push", "--no-verify", pushOver(w.URL), "HEAD:refs/heads/"+w.Branch); err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
 	return w.out("", "rev-parse", "HEAD")
@@ -943,6 +973,9 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 				at = "branch " + plain(w.Local)
 			}
 			fmt.Fprintf(out, "The clone is on %s%s%s, at %s %s\n", bold, at, reset, w.was[:min(10, len(w.was))], one(w.Subject, 90))
+			if note := acceptedNote(workspace, w, commits); note != "" {
+				fmt.Fprintln(out, note)
+			}
 			if w.Local != w.Branch {
 				fmt.Fprintf(out, "%s%sThat is not the branch it would be pushed as (%s). Check this is the commit that was meant: a session that names the wrong clone sends the wrong work.%s\n", bold, yellow, plain(w.Branch), reset)
 			}
