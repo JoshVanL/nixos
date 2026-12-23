@@ -17,6 +17,17 @@ How to apply, before any `go test ./tests/integration/...` run:
 3. Never build all seven "to be safe": each is minutes of every core of Josh's laptop. Every binary the test uses must come from the session-unique dir with its env var set.
 4. After code changes of your own, rebuild only the binaries your change is compiled into before re-running tests; the framework will not rebuild them when the env vars are set.
 
+# Changes: integration tests with every change, and backports
+
+NEVER change implementation without new integration tests in the same change. A fix comes with an integration test that fails without it; a feature with integration tests of what it does. Unit tests beside them are welcome and are not a replacement. Where the repository has no integration tests at all, say so in the brief and add the nearest it has. Writing them is not running the suite: run only the ones you wrote (the section above says how for Dapr), CI runs the rest.
+
+A change meant for a release branch is NEVER backported by hand first. In this order:
+
+1. It lands on the main branch (`master` or `main`), and that same pull request holds its release notes entry, written as the repository writes them (look at how the last backported change did it; in dapr/dapr they are under `docs/release_notes/`). No release notes entry merged to the main branch, no backport.
+2. Its pull request names the repository's backport labels, one per release branch (the `labels:` line of the pull request file, see below). Once it merges, the Dapr bot opens the backport pull requests itself. Do not open one yourself, and do not cherry-pick onto a branch of the fork.
+3. When the bot could not cherry-pick cleanly, it opens the backport pull request with a placeholder commit, on a branch of the repository itself, not of the fork (for example dapr/cli#1766, branch `backport-1765-to-release-1.19`), and its description gives the steps. Follow that description: `git fetch origin`, check out its branch, `git cherry-pick -x -m 1 <the merged commit it names>`, resolve the conflicts, `git add` them and `git cherry-pick --continue` (that commit is yours to make, as a merge's is). The work goes to `origin`, to the bot's branch, NEVER to the fork and never as a new pull request: `--do push --push clone=<directory>,remote=origin,branch=<the bot's branch>`, with no `message`.
+4. The description's `git reset --hard` and `git push --force-with-lease` replace the placeholder commit, and `ws` does not force a push. Cherry-pick on top of the placeholder commit instead, so that the push only adds to the branch, and say in the brief that the placeholder is still under it.
+
 # Workspaces: HANDOVER.md
 
 When the `CDGO_WORKSPACE` environment variable is set, keep `$CDGO_WORKSPACE/HANDOVER.md` current. A dashboard reads it to show what each workspace is for.
