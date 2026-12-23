@@ -58,6 +58,12 @@ type pushSpec struct {
 	// remote has is read from what the clone last fetched of it and of
 	// its origin, and the remote is not asked. Never set by a session.
 	local bool
+	// at is the commit the branch is at on the remote once pushed, for
+	// telling a pull request of it that has merged (openpr.go).
+	at string
+	// labelsOnly leaves a pull request's title and description alone:
+	// for one that has merged.
+	labelsOnly bool
 }
 
 const pushForm = "--push clone=<directory>,remote=<remote>,branch=<branch>[,message=<file>][,pr=<file>,into=<owner/repo>[,base=<branch>]]"
@@ -214,6 +220,8 @@ type pushWork struct {
 	Ahead     []string // commits the remote branch lacks, newest first, a line each, at most aheadShown
 	AheadAll  int      // how many it lacks in all
 	NewBranch bool     // the remote has no such branch yet
+	Replaces  string   // the remote branch's tip that a yes replaces (a forced push, replace.go); "" for a push that only adds
+	Lost      []string // the commits that leave the remote branch then, newest first, a line each
 	gitDir    string   // ws's own repository
 	was       string   // the commit the clone is at
 	base      string   // what the remote has of this branch's history: its tip, or where a new branch leaves the remote's others
@@ -319,35 +327,7 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 		return w, fmt.Errorf("%q is not a valid branch name", p.Branch)
 	}
 	if p.Message != "" {
-		// Opened once, through a root: a link in the workspace may point
-		// at any file of the user's, which would then be published, and
-		// one checked by name could be swapped for such a link before it
-		// is read.
-		root, e := os.OpenRoot(workspace)
-		if e != nil {
-			return w, e
-		}
-		f, e := root.Open(p.Message)
-		root.Close()
-		if e != nil {
-			return w, fmt.Errorf("the message file %s is missing, or not inside the workspace", p.Message)
-		}
-		fi, e := f.Stat()
-		if e == nil && fi.Mode().IsRegular() {
-			w.Text, e = io.ReadAll(io.LimitReader(f, 64<<10+1))
-		}
-		f.Close()
-		if e != nil || !fi.Mode().IsRegular() || len(bytes.TrimSpace(w.Text)) == 0 || len(w.Text) > 64<<10 {
-			return w, fmt.Errorf("the message file %s is not a plain file, is empty, too long or cannot be read", p.Message)
-		}
-		// Shown as text and committed as text: nothing in it that a
-		// terminal would act on. A carriage return alone is such a thing:
-		// what follows it is drawn over what stood before it.
-		w.Text = bytes.ReplaceAll(w.Text, []byte("\r\n"), []byte("\n"))
-		if control(string(w.Text), "\n\t") {
-			return w, fmt.Errorf("the message file %s has control characters in it, which a commit message has no use for", p.Message)
-		}
-		if err := attributionIn("the commit message "+p.Message, string(w.Text)); err != nil {
+		if w.Text, err = pushMessage(workspace, p.Message); err != nil {
 			return w, err
 		}
 	}
@@ -578,7 +558,16 @@ func (p pushSpec) check(workspace string) (w pushWork, err error) {
 	switch {
 	case tip != "":
 		if !strings.Contains(strings.Join(known, " "), tip) || w.git("merge-base", "--is-ancestor", tip, "HEAD").Run() != nil {
-			return w, fmt.Errorf("%s", never)
+			// Only a bot's backport branch, and only when nothing of
+			// substance leaves it (replace.go).
+			lost, why := w.replaceable(tip, read, known)
+			if errors.Is(why, errNotBackport) {
+				return w, fmt.Errorf("%s", never)
+			}
+			if why != nil {
+				return w, fmt.Errorf("%s: %s %s has commits this clone does not build on, and ws replaces a backport branch only when nothing is lost by it: %w", p.Clone, p.Remote, p.Branch, why)
+			}
+			w.Replaces, w.Lost = tip, lost
 		}
 		w.base, w.lacks = tip, []string{tip + "..HEAD"}
 	case len(tips) == 0:
@@ -773,7 +762,13 @@ func (w pushWork) send(withNew bool, out io.Writer) (sha string, err error) {
 	if _, err := w.commit(withNew, out); err != nil {
 		return "", err
 	}
-	if err := w.run(out, nil, "push", "--no-verify", pushOver(w.URL), "HEAD:refs/heads/"+w.Branch); err != nil {
+	args := []string{"push", "--no-verify"}
+	if w.Replaces != "" {
+		// Only over the commit that was shown: a branch that moved since
+		// is refused by the remote.
+		args = append(args, "--force-with-lease=refs/heads/"+w.Branch+":"+w.Replaces)
+	}
+	if err := w.run(out, nil, append(args, pushOver(w.URL), "HEAD:refs/heads/"+w.Branch)...); err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
 	return w.out("", "rev-parse", "HEAD")
@@ -929,7 +924,7 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 		fmt.Fprintf(out, "\n%s[%d/%d] %s%s -> %s %s\n", bold, i+1, len(specs), plain(spec.Clone), reset, plain(spec.Remote), plain(spec.Branch))
 		fmt.Fprintf(out, "%sLooking at what %s has, to show what a push would add. Nothing is pushed before your y; if your key asks for a PIN or a touch now, it is to read a private repository.%s\n", dim, plain(spec.Remote), reset)
 		// Whether its branch is on GitHub as the clone has it, after this.
-		there, sent := false, false
+		there, sent, head := false, false, ""
 		// A pull request that cannot be opened as written is said before
 		// anything is pushed for it.
 		if spec.PR != "" {
@@ -990,6 +985,10 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 				fmt.Fprint(out, " (new there)")
 			}
 			fmt.Fprintln(out)
+			if w.Replaces != "" {
+				fmt.Fprintf(out, "%s%sThis is a forced push: it replaces what the branch has there (%s), and is refused if the branch has moved since.%s\n", bold, yellow, w.Replaces[:min(10, len(w.Replaces))], reset)
+				fmt.Fprintf(out, "Commits that leave the branch (%d), each empty or with its change in a commit pushed:\n%s\n", len(w.Lost), indent(plain(strings.Join(w.Lost, "\n"))))
+			}
 			if w.AheadAll > 0 {
 				fmt.Fprintf(out, "Commits the remote lacks (%d):\n%s\n", w.AheadAll, indent(strings.Join(w.Ahead, "\n")))
 				if more := w.AheadAll - len(w.Ahead); more > 0 {
@@ -1042,7 +1041,14 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 					withNew = false
 				}
 			}
-			id := askID("push", spec.Clone, spec.Remote, spec.Branch, w.URL, w.was, w.base, w.tree, w.treeNew, strconv.Itoa(w.AheadAll), string(w.Text), also)
+			id := askID("push", spec.Clone, spec.Remote, spec.Branch, w.URL, w.was, w.base, w.tree, w.treeNew, strconv.Itoa(w.AheadAll), string(w.Text), also, w.Replaces)
+			// A push that replaces commits is answered where all of it
+			// can be read.
+			if sc != nil && w.Replaces != "" {
+				fmt.Fprintln(out, "A forced push is answered at the terminal, not from the phone: ws push there.")
+				left++
+				return true
+			}
 			var choices []choice
 			if plainYes {
 				choices = append(choices, choice{"y", "Commit and push"})
@@ -1074,7 +1080,7 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 						return true
 					}
 					fmt.Fprintf(out, "%sPushed.%s\n", green, reset)
-					there, sent = true, true
+					there, sent, head = true, true, sha
 					note := fmt.Sprintf("%s to %s %s, as commit %s", spec.Clone, spec.Remote, spec.Branch, short(sha, 12))
 					if !w.lineUp(sha) {
 						// The session is told how, in what it is sent.
@@ -1099,6 +1105,9 @@ func pushWorkspaceAll(workspace string, specs []pushSpec, in io.Reader, out io.W
 		}()
 		// The pull request it names, once its branch is there.
 		if done && there && spec.PR != "" {
+			if spec.at = head; spec.at == "" {
+				spec.at = w.was
+			}
 			note, how := spec.openPR(workspace, w.URL, func(id, prompt string, cs ...choice) string {
 				if sc != nil {
 					return sc.ask(out, id, cs...)
@@ -1207,3 +1216,48 @@ func (w pushWork) originTips() []string {
 	}
 	return known
 }
+
+// pushMessage reads the commit message a session named, as it would be
+// committed. Checked when it is staged and again when it is pushed.
+func pushMessage(workspace, file string) ([]byte, error) {
+	// Opened once, through a root: a link in the workspace may point at
+	// any file of the user's, which would then be published, and one
+	// checked by name could be swapped for such a link before it is read.
+	root, e := os.OpenRoot(workspace)
+	if e != nil {
+		return nil, e
+	}
+	f, e := root.Open(file)
+	root.Close()
+	if e != nil {
+		return nil, fmt.Errorf("the message file %s is missing, or not inside the workspace", file)
+	}
+	defer f.Close()
+	fi, e := f.Stat()
+	if e != nil || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("the message file %s is not a plain file, or cannot be read", file)
+	}
+	text, e := io.ReadAll(io.LimitReader(f, pushMessageMost+1))
+	switch {
+	case e != nil:
+		return nil, fmt.Errorf("the message file %s cannot be read", file)
+	case len(bytes.TrimSpace(text)) == 0:
+		return nil, fmt.Errorf("the message file %s is empty", file)
+	case len(text) > pushMessageMost:
+		return nil, fmt.Errorf("the message file %s is longer than %d KB, which no commit message needs: say what the commit does, not all that the commits it carries said", file, pushMessageMost>>10)
+	}
+	// Shown as text and committed as text: nothing in it that a terminal
+	// would act on. A carriage return alone is such a thing: what follows
+	// it is drawn over what stood before it.
+	text = bytes.ReplaceAll(text, []byte("\r\n"), []byte("\n"))
+	if control(string(text), "\n\t") {
+		return nil, fmt.Errorf("the message file %s has control characters in it, which a commit message has no use for", file)
+	}
+	if err := attributionIn("the commit message "+file, string(text)); err != nil {
+		return nil, err
+	}
+	return text, nil
+}
+
+// pushMessageMost is the longest commit message ws commits.
+const pushMessageMost = 64 << 10

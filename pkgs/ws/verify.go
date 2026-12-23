@@ -103,7 +103,7 @@ func verifyPrompt(root, task, asked, id string) string {
 	b.WriteString(`Check it as someone who has to answer for it, starting from nothing it concluded:
 
 1. Read what it staged: the uncommitted changes and new commits in its clones (git -C <clone> status, diff, log), or the review and replies it drafted (pr*-review/, replies-*.md at the top of its workspace).
-2. Does it do what was asked, all of it, and nothing that was not asked? Is what its brief claims true?
+2. Does it do what was asked, all of it, and nothing that was not asked? Is what its brief claims true? When PLAN.md is at the top of its workspace, the task was planned first: check the work against the plan too, the tests it names above all, and whether each of its "Departures" is sound.
 3. Check it by reading, and run nothing heavy: no build, no tests, no linter, no containers. CI does that once it is pushed, and this machine is shared with many other sessions. What you may run is what reads: git, grep, gh pr view, gh pr checks. If its brief says tests passed, do not run them again: check that those tests exist and cover the change, and say in your verdict that the run itself was not repeated. If the pull request has CI results, read them.
 4. For a drafted review or replies: is each claim right against the code? Open the lines it cites.
 

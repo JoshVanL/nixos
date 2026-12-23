@@ -611,3 +611,37 @@ func TestForgetShared(t *testing.T) {
 		t.Error("another project's files went with it")
 	}
 }
+
+// Work is not taken from a task that had a turn since it said so, which
+// may have changed it; the turn that answers ws's own word of an accept
+// does not stand in the way.
+func TestAcceptMidTurn(t *testing.T) {
+	a := newAcc(t)
+	t1, c1 := a.task("t1")
+	a.git(c1, "checkout", "-q", "-b", "feat-a")
+	a.write(filepath.Join(c1, "a.go"), "package a\n")
+	a.git(c1, "add", "a.go")
+	a.stage(t1, "feat-a", "a: add it")
+	d, _ := loadDeclared(t1)
+	d.TurnAt, d.StopAt = d.At+10, d.At+20
+	if err := d.save(t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err == nil || !strings.Contains(err.Error(), "has worked on since") {
+		t.Fatalf("accepted after a turn that may have changed it: %v", err)
+	}
+	// The turn ws's own word of an accept set off.
+	st := loadStateOr(a.w.statePath)
+	st.Accepts = map[string][]acceptRec{"proj": {{Task: "t1", At: d.TurnAt - 1000, Files: 1}}}
+	if err := st.save(a.w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err != nil || len(recs) == 0 {
+		t.Fatalf("after the turn that answered ws's own message: %v %+v", err, recs)
+	}
+	// While that turn still runs: not yet.
+	d, _ = loadDeclared(t1)
+	if !toldAccepted(loadStateOr(a.w.statePath), "proj", "t1", d.TurnAt) || toldAccepted(st, "proj", "t1", d.TurnAt+int64(time.Hour/time.Millisecond)) {
+		t.Error("which turn is ws's own")
+	}
+}

@@ -560,6 +560,16 @@ func watch(w world, home string) {
 				} else if name != "" {
 					fmt.Fprintf(os.Stderr, "retro: %s is asked what the project taught\n", name)
 				}
+				if did, err := lookoutRound(w, loadConfig(), time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "lookout: %s\n", err)
+				} else if did != "" {
+					fmt.Fprintf(os.Stderr, "lookout: %s\n", did)
+				}
+				if ws, err := planRound(w, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "plan: %s\n", err)
+				} else if ws != "" {
+					fmt.Fprintf(os.Stderr, "plan: %s has its plan, and its builder is started\n", ws)
+				}
 				if did, err := freshRound(w, loadConfig(), home, time.Now()); err != nil {
 					fmt.Fprintf(os.Stderr, "fresh: %s\n", err)
 				} else if did != "" {

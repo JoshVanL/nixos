@@ -1,0 +1,169 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPlanFirst(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: statePathOf(root)}
+	_ = os.MkdirAll(filepath.Dir(w.statePath), 0o755)
+	for _, d := range []string{"task", "proj", "ptask", "task-verify", "planned"} {
+		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# Goal\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "planned", planFile), []byte("# Plan\n"), 0o644)
+	st := state{Managers: map[string]bool{"proj": true}, Tasks: map[string]string{"ptask": "proj"}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{Models: map[string]string{"planner": "fable", "task": "opus"}}
+	seen := watching
+	defer func() { watching = seen }()
+	watching = func(world) bool { return true }
+	for _, c := range []struct {
+		ws   string
+		cfg  config
+		args []string
+		want bool
+	}{
+		{"task", cfg, nil, true},
+		{"task", config{Models: map[string]string{"task": "opus"}}, nil, false}, // no model for planning
+		{"task", cfg, []string{"--model", "sonnet"}, false},                     // the user's own choice
+		{"proj", cfg, nil, false},                                               // a manager plans for itself
+		{"ptask", cfg, nil, false},                                              // its manager's brief is its plan
+		{"task-verify", cfg, nil, false},
+		{"planned", cfg, nil, false}, // planned before
+	} {
+		if got, why := planFirst(w, c.cfg, st, filepath.Join(root, c.ws), "fix the thing", c.args); got != c.want {
+			t.Errorf("%s %v: planned first %v (%s), want %v", c.ws, c.args, got, why, c.want)
+		}
+	}
+
+	// A command of Claude Code's is not wrapped in a plan's prompt.
+	if got, _ := planFirst(w, cfg, st, filepath.Join(root, "task"), " /check-pr https://example.com/1", nil); got {
+		t.Error("a prompt that is a command is planned")
+	}
+	// With no watcher nothing would start the builder.
+	watching = func(world) bool { return false }
+	if got, _ := planFirst(w, cfg, st, filepath.Join(root, "task"), "fix the thing", nil); got {
+		t.Error("planned with no watcher to hand it over")
+	}
+	watching = func(world) bool { return true }
+
+	// The planner runs on the model for planning, the builder on the task's.
+	conf := filepath.Join(home, "ws.json")
+	_ = os.WriteFile(conf, []byte(`{"models":{"planner":"fable","task":"opus","manager":"sonnet"}}`), 0o644)
+	t.Setenv("WS_CONFIG", conf)
+	dir := filepath.Join(root, "task")
+	if got := modelFlag(dir, nil); got != " --model 'opus'" && got != " --model opus" {
+		t.Fatalf("a task's model: %q", got)
+	}
+	if err := planNote(w, "task", func(planRec, bool) (planRec, bool) {
+		return planRec{Phase: phasePlan, At: time.Now().UnixMilli(), Task: "fix the thing"}, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := modelFlag(dir, nil); !strings.Contains(got, "fable") {
+		t.Errorf("a planner's model: %q", got)
+	}
+
+	// Ready only with a plan of some length that has settled, and not
+	// while its planner waits on the user's answer.
+	now := time.Now()
+	if planReady(w, "task", now) {
+		t.Error("ready with no plan")
+	}
+	plan := filepath.Join(dir, planFile)
+	_ = os.WriteFile(plan, []byte("# Plan\ntodo\n"), 0o644)
+	old := now.Add(-5 * time.Minute)
+	_ = os.Chtimes(plan, old, old)
+	if planReady(w, "task", now) {
+		t.Error("ready with a stub of a plan")
+	}
+	_ = os.WriteFile(plan, []byte("# Plan\n"+strings.Repeat("a step of the plan\n", 30)), 0o644)
+	if planReady(w, "task", now) {
+		t.Error("ready while the plan is being written")
+	}
+	_ = os.Chtimes(plan, old, old)
+	// Its session ended by the user or a reboot may have been in the
+	// middle; stopped by ws for being idle, it was done.
+	if planReady(w, "task", now) {
+		t.Error("ready with its planner ended, not known to be done")
+	}
+	idle := loadStateOr(w.statePath)
+	idle.Idled = map[string]idled{"task": {At: now.UnixMilli()}}
+	if err := idle.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	if !planReady(w, "task", now) {
+		t.Error("not ready with a settled plan and a planner stopped for being idle")
+	}
+	// Nor while it puts something to the user to read or decide.
+	if err := setStatus(dir, "review", "two ways, which one?", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := loadDeclared(dir); true {
+		d.TurnAt = d.At - 1
+		_ = d.save(dir)
+	}
+	if planReady(w, "task", now) {
+		t.Error("ready while its planner waits for the user's decision")
+	}
+	if err := setStatus(dir, "asking", "which of the two?", "", "", "", now); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := loadDeclared(dir)
+	d.TurnAt = d.At - 1
+	_ = d.save(dir)
+	if planReady(w, "task", now) {
+		t.Error("ready while its planner asks the user something")
+	}
+	// A link in the plan's place is no plan.
+	_ = os.Remove(plan)
+	_ = os.Symlink("/etc/passwd", plan)
+	if planReady(w, "task", now) {
+		t.Error("a link was taken for the plan")
+	}
+
+	// Each prompt names the plan, and the builder is given the task as asked.
+	if p := buildPrompt("fix the thing"); !strings.Contains(p, planFile) || !strings.Contains(p, "fix the thing") || !strings.Contains(p, "Departures") {
+		t.Errorf("the builder's prompt: %s", p)
+	}
+	if p := planPrompt("fix the thing"); !strings.Contains(p, "Do not write the change yourself") || !strings.Contains(p, "fix the thing") {
+		t.Errorf("the planner's prompt: %s", p)
+	}
+	// A hand-over is one run's: a task that is not being planned, or is
+	// being handed over, is not taken.
+	if err := buildPlanned(w, cfg, "ptask", now); err == nil {
+		t.Error("a task that was never planned was built")
+	}
+	_ = planNote(w, "task", func(r planRec, ok bool) (planRec, bool) { r.Phase = phaseHandOver; return r, ok })
+	if err := buildPlanned(w, cfg, "task", now); err == nil {
+		t.Error("handed over twice")
+	}
+	// A workspace made a project since is its manager's, on its model.
+	_ = planNote(w, "proj", func(planRec, bool) (planRec, bool) { return planRec{Phase: phasePlan, Task: "x"}, true })
+	if got := modelFlag(filepath.Join(root, "proj"), nil); !strings.Contains(got, "sonnet") {
+		t.Errorf("a manager's model: %q", got)
+	}
+	if _, err := planRound(w, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadStateOr(w.statePath).Plans["proj"]; ok {
+		t.Error("a project is still being planned")
+	}
+	// A workspace that is gone is forgotten.
+	_ = os.RemoveAll(dir)
+	if _, err := planRound(w, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadStateOr(w.statePath).Plans["task"]; ok {
+		t.Error("a removed workspace is still being planned")
+	}
+}

@@ -234,6 +234,14 @@ func resetDesign(w world, project string, design bool, now time.Time) error {
 		// name before.
 		changed := forgetShared(&st, w.statePath, project, now)
 		if !design {
+			// The reader's workspace ws made before stays its own.
+			if rec, ok := st.Designs[project]; ok && rec.ReaderDir != "" {
+				if st.CheckerDirs == nil {
+					st.CheckerDirs = map[string]string{}
+				}
+				st.CheckerDirs[readerOf(project)] = rec.ReaderDir
+				changed = true
+			}
 			if _, ok := st.Designs[project]; !ok && !changed {
 				return nil
 			}
@@ -1325,7 +1333,7 @@ func agreeScripted(out io.Writer, w world, project string, sc *script, now time.
 		fmt.Fprintln(out, "\nIt cannot be agreed to before its manager has completed it.")
 		return nil
 	}
-	if sc.ask(out, askID("agree", project, string(shown), string(waves)), choice{"y", label}) != "y" || sc.dry {
+	if sc.ask(out, askID("agree", project, string(shown), string(waves), line), choice{"y", label}) != "y" || sc.dry {
 		return nil
 	}
 	told, err := designAgreed(w, project, shown, now, tell)

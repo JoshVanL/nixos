@@ -142,6 +142,32 @@ func (p pushSpec) openPR(workspace, url string, ask func(id, prompt string, cs .
 		more, how := p.updatePR(have, title, body, labels, ask, out)
 		return note + more, how
 	}
+	// One of this branch that has merged, with the branch where it was
+	// or under the same title: the work is in. No second pull request is
+	// opened for it; the labels its file names are added to the merged one.
+	if was, err := ghPull("pr", "list", "--repo", p.Into, "--head", p.Branch, "--state", "merged", "--limit", "20", "--json", "url,title,headRefOid,headRepositoryOwner,baseRefName",
+		"--jq", fmt.Sprintf(`.[] | select((.headRepositoryOwner.login // "" | ascii_downcase) == %q) | [.url, .headRefOid, .baseRefName, .title] | @tsv`, strings.ToLower(owner))); err != nil {
+		fmt.Fprintf(out, "%sNo pull request opened: GitHub could not be asked whether one of this branch has merged (%s)%s\n", red, one(plain(was), 200), reset)
+		return "", prFailed
+	} else {
+		for _, l := range strings.Split(was, "\n") {
+			f := strings.SplitN(l, "\t", 4)
+			if len(f) != 4 || !strings.HasPrefix(f[0], "https://github.com/") || (p.Base != "" && f[2] != p.Base) {
+				continue
+			}
+			// By the commit the branch is at: new commits on a branch
+			// name used before are new work, under whatever title. By
+			// title only where the commit is not known.
+			if (p.at != "" && f[1] == p.at) || (p.at == "" && strings.EqualFold(strings.TrimSpace(f[3]), strings.TrimSpace(title))) {
+				fmt.Fprintf(out, "Its pull request has merged: %s\n%sNo new one is opened for work that is in. Its title and description stay; only labels it lacks are added.%s\n", plain(f[0]), dim, reset)
+				note := fmt.Sprintf("the pull request of %s %s has merged, %s: no new one was opened, and its title and description were left", p.Clone, p.Branch, plain(f[0]))
+				q := p
+				q.labelsOnly = true
+				more, how := q.updatePR(f[0], title, body, labels, ask, out)
+				return note + more, how
+			}
+		}
+	}
 	into := p.Into
 	if p.Base != "" {
 		into += ", branch " + p.Base
@@ -265,7 +291,7 @@ func (p pushSpec) updatePR(link, title, body string, labels []string, ask func(i
 	// a question not answered yet reads as, so keeping is an answer of
 	// its own there (k), and a no leaves the question open (prKept).
 	keep := choice{"k", "Keep it as it is"}
-	if !same(is.Title, title) || !same(is.Body, body) {
+	if !p.labelsOnly && (!same(is.Title, title) || !same(is.Body, body)) {
 		// Both are shown: what a yes writes, and what it writes over,
 		// which someone may have edited on GitHub since.
 		fmt.Fprintf(out, "\n%sIts title and description differ from %s.%s\n\n%sOn GitHub now:%s\n%s\n\n%s\n\n%sThey would become:%s\n%s%s%s\n\n%s\n", bold, plain(p.PR), reset, bold, reset, plain(is.Title), indent(plain(strings.ReplaceAll(is.Body, "\r\n", "\n"))), bold, reset, bold, plain(title), reset, indent(plain(body)))

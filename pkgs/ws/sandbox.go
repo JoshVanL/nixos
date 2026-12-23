@@ -27,6 +27,7 @@ type config struct {
 	BackupKeepDays        int                 `json:"backupKeepDays"`        // days a copy outlives its workspace or clone; 0 for ever
 	TrashKeepDays         int                 `json:"trashKeepDays"`         // days a removed workspace stays in the trash (gc.go); 0 for ever
 	Models                map[string]string   `json:"models"`                // by kind of session (manager, task, verifier): the model it runs on; none for Claude Code's own
+	Lookout               bool                `json:"lookout"`               // a session of ws's own reads what is done on GitHub in the user's name (lookout.go)
 	IdleStopHours         float64             `json:"idleStopHours"`         // hours at its prompt after which a session is stopped (idle.go); 0 for never
 	ManagerFreshHours     float64             `json:"managerFreshHours"`     // hours a manager of a project that keeps a log works in one conversation before ws starts it on a fresh one (campaign.go); 0 for never
 	ProjectWaitCap        int                 `json:"projectWaitCap"`        // rows of one project that may wait on the user before its manager starts no new task (limits.go); 0 for no limit

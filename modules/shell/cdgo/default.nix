@@ -7,7 +7,7 @@ let
   # Read by `ws` (pkgs/ws), which creates the workspaces and runs the
   # sandboxes.
   wsConfig = {
-    inherit (cfg) groups forkOwner forkNames ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours managerFreshHours projectWaitCap projectTokensPerDay maxLive models wakeSessions reviewAuthors;
+    inherit (cfg) lookout groups forkOwner forkNames ownerTokens backupDir backupKeepDays trashKeepDays idleStopHours managerFreshHours projectWaitCap projectTokensPerDay maxLive models wakeSessions reviewAuthors;
     dev = { inherit (cfg.dev) dir extraRoBinds; };
     progress.summaryAt = cfg.progress.summaryAt;
     evals.live = { inherit (cfg.evals.live) enable maxTokens trials reserve; };
@@ -93,6 +93,17 @@ in {
       '';
     };
 
+    lookout = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether ws watch reads what is done on GitHub in the user's name
+        (by ws, by a session or by hand) every few minutes and starts a
+        session of its own, the lookout, on what is new. It only reads,
+        and what it finds wrong goes on the user's list as a finding.
+      '';
+    };
+
     idleStopHours = mkOption {
       type = types.either types.ints.unsigned types.float;
       default = 2;
@@ -146,11 +157,13 @@ in {
 
     models = mkOption {
       type = types.attrsOf (types.strMatching "[A-Za-z0-9][]A-Za-z0-9._[-]{0,63}");
-      default = { manager = "opus"; task = "opus"; };
+      default = { manager = "fable"; planner = "fable"; verifier = "fable"; task = "opus"; };
       example = { manager = "opus"; task = "opus"; verifier = "sonnet"; };
       description = ''
         The model a workspace's Claude session is started on, by what the
         session is for: `manager` (a project's own session), `verifier`,
+        `planner` (the session that plans a new task before another builds
+        it; with none named, a task is not planned first),
         and `task` for every other (a task, a review), which also stands
         in for a kind not named. A session started with its own
         `-- --model ...` keeps that. Empty leaves every session to Claude

@@ -491,13 +491,20 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 			return st.save(w.statePath)
 		})
 	}
+	if design && (opt.Tests || opt.Wave != 0 || opt.Reason != "") {
+		return nil, fmt.Errorf("%s is in its design phase: only a task's results are taken, and no work for a wave or as its tests", project)
+	}
 	work := d.Push
 	switch {
 	case design:
 		// Before the design is agreed to nothing is built on: what a
 		// task found out (its results) is all that is taken.
 		work = nil
-	case len(work) > 0 && d.TurnAt > d.At:
+	case len(work) > 0 && d.TurnAt > d.At && !(d.StopAt >= d.TurnAt && toldAccepted(st, project, task, d.TurnAt)):
+		// A turn begun since it said so may have changed what it staged.
+		// Not the turn that answers ws's own word that it was accepted
+		// (a clone taken, another still to take): that one has ended and
+		// had nothing to change.
 		return nil, fmt.Errorf("%s has worked on since it said its work was ready: accept it when it has said so again", task)
 	}
 	for _, spec := range work {
@@ -941,6 +948,9 @@ func waveLines(st state, p project) []string {
 // the session that runs a wave's tests. Whether or not it exists yet: no
 // other session makes, starts or speaks to one of that name.
 func wsMadeName(st state, ws string) bool {
+	if ws == lookoutName && st.CheckerDirs[lookoutName] != "" {
+		return true
+	}
 	if readerName(st, ws) {
 		return true
 	}
@@ -1007,4 +1017,16 @@ func forgetShared(st *state, statePath, project string, now time.Time) bool {
 		_ = os.Rename(store, store+".was-"+now.Format("20060102-150405"))
 	}
 	return changed
+}
+
+// toldAccepted reports whether a task's turn that began at turn (Unix
+// milliseconds) is the one ws's own message set off, when work of the
+// task was last accepted: it began within two minutes of that.
+func toldAccepted(st state, project, task string, turn int64) bool {
+	for _, rec := range st.Accepts[project] {
+		if rec.Task == task && turn >= rec.At && turn-rec.At < (2*time.Minute).Milliseconds() {
+			return true
+		}
+	}
+	return false
 }

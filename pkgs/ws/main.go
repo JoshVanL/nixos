@@ -426,6 +426,37 @@ passed to claude as they are:
 					prompt = managerPrefix(p) + prompt
 				}
 			}
+			// A new task is planned first, by a session on the model for
+			// planning, and built by another (plan.go).
+			planned := false
+			unplan := func() {
+				_ = planNote(w, filepath.Base(dir), func(planRec, bool) (planRec, bool) { return planRec{}, false })
+			}
+			// Planning that was begun and given up (its session ended, a
+			// start with --no-plan) is over: no builder follows later.
+			noPlan, _ := c.Flags().GetBool("no-plan")
+			if st, err := loadState(statePath); err == nil && st.Plans[filepath.Base(dir)].Phase != "" {
+				_, running := holderIn(root, dir)
+				_, sleeps := asleep(statePath, st, root, workspaceOf(root, dir))
+				if noPlan || (!running && !sleeps) {
+					unplan()
+				}
+			}
+			if !noPlan && prompt != "" {
+				if st, err := loadState(statePath); err == nil {
+					if ok, _ := planFirst(w, cfg, st, dir, prompt, claudeArgs); ok {
+						task := prompt
+						if err := planNote(w, filepath.Base(dir), func(planRec, bool) (planRec, bool) {
+							return planRec{Phase: phasePlan, At: time.Now().UnixMilli(), Task: task}, true
+						}); err != nil {
+							return err
+						}
+						planned = true
+						prompt = planPrompt(task)
+						fmt.Fprintf(os.Stderr, "%s is planned first (%s), then built by a session of its own. --no-plan starts it building at once.\n", filepath.Base(dir), planFile)
+					}
+				}
+			}
 			skip, _ := c.Flags().GetBool("skip-permissions")
 			if prompt != "" || len(claudeArgs) > 0 || skip {
 				noteModel(dir, claudeArgs)
@@ -465,6 +496,9 @@ passed to claude as they are:
 			}
 			name, err := start(root, dir, command)
 			if err != nil {
+				if planned {
+					unplan() // nothing plans it
+				}
 				return err
 			}
 			fmt.Printf("started %s; `ws open %s` to see it\n", name, name)
@@ -472,6 +506,7 @@ passed to claude as they are:
 		},
 	}
 	startCmd.Flags().StringP("prompt", "p", "", "start Claude in the sandbox on this prompt")
+	startCmd.Flags().Bool("no-plan", false, "do not have a new task planned first by a session of its own")
 
 	foundCmd := &cobra.Command{
 		Use:   `found ["<what you noticed>"]`,
@@ -938,6 +973,62 @@ session that reads it to weigh and not to follow.`,
 			return agreeScripted(os.Stdout, w, name, sc, time.Now(), func(text string) error { return send(root, sessionsDir, home, name, text) })
 		},
 	})
+	// The hand-over from a task's planner to its builder, as the watcher
+	// runs it (plan.go): host only.
+	// The start of the lookout on what is new on GitHub, as the watcher
+	// runs it (lookout.go): host only.
+	lookoutCmd := &cobra.Command{
+		Use:   "lookout [run]",
+		Short: "Show what waits for the lookout, which reads what is done on GitHub in your name",
+		Long:  "The lookout is a session of ws's own (" + lookoutName + "). ws watch reads what was done on GitHub in your name every few minutes, by ws, a session or by hand, and starts the lookout on what is new. It only reads, and what it finds wrong goes on your list as a finding. `ws lookout run` starts it now on what waits.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("the lookout is ws's own: not for a session")
+			}
+			if len(args) == 1 && args[0] == "run" {
+				return lookoutStart(w, cfg, time.Now())
+			}
+			if len(args) == 1 {
+				return fmt.Errorf("ws lookout, or ws lookout run")
+			}
+			st, err := loadState(statePath)
+			if err != nil {
+				return err
+			}
+			if !cfg.Lookout {
+				fmt.Println("The lookout is off (lookout in the configuration).")
+			}
+			rec := st.Lookout
+			if rec.ReadAt == 0 {
+				fmt.Println("Nothing was read from GitHub yet: ws watch does that.")
+				return nil
+			}
+			fmt.Printf("What %s did on GitHub was last read %s ago. %d things wait for the lookout.\n", plain(rec.Login), ago(time.Since(time.UnixMilli(rec.ReadAt))), len(rec.Pending))
+			for _, l := range rec.Pending {
+				fmt.Println("  " + plain(l))
+			}
+			return nil
+		},
+	}
+	buildCmd := &cobra.Command{
+		Use:               "build <task>",
+		Short:             "Start the session that builds a task whose plan is written",
+		Long:              "ws does this by itself when a task that was planned first has its PLAN.md and its planner has stopped (ws watch): the planner is ended and a session on the model for tasks is started on the plan, with a conversation of its own.",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			if fromSession() {
+				return fmt.Errorf("a task's builder is started by ws, not by a session")
+			}
+			name := parkKey(root, args[0])
+			if err := buildPlanned(w, cfg, name, time.Now()); err != nil {
+				return err
+			}
+			fmt.Printf("%s is being built from its %s\n", name, planFile)
+			return nil
+		},
+	}
 	acceptCmd := &cobra.Command{
 		Use:   "accept <task>",
 		Short: "Take a task's work into its project, for its other tasks to build on: committed, not pushed",
@@ -2494,6 +2585,15 @@ With no arguments, print what was last said.`,
 				if err := checkStep(dir, args[0], step, line, *next, os.Getenv("WS_DOOR") != ""); err != nil {
 					return err
 				}
+				// So is a commit message that would be refused.
+				for _, sp := range specs {
+					if sp.Message == "" {
+						continue
+					}
+					if _, err := pushMessage(dir, sp.Message); err != nil {
+						return fmt.Errorf("--push message: %w", err)
+					}
+				}
 				// A pull request that cannot be opened as written is said
 				// now, not after its branch is pushed.
 				for _, sp := range specs {
@@ -2801,6 +2901,8 @@ It runs only on a terminal, and sessions cannot use it.`,
 		inboxCommand(w, os.Stdout),
 		verifyCmd,
 		acceptCmd,
+		buildCmd,
+		lookoutCmd,
 		agreeCmd,
 		waveCmd,
 		foundCmd,
@@ -3923,6 +4025,8 @@ type state struct {
 	Protected   map[string]map[string][]string `json:"protected,omitempty"`    // by project and repository: the files of its acceptance tests
 	WaveChecks  map[string]waveCheck           `json:"wave_checks,omitempty"`  // by project and wave ("p/2"): the run of the wave's tests
 	CheckerDirs map[string]string              `json:"checker_dirs,omitempty"` // by project: the workspace ws made for its waves' tests
+	Plans       map[string]planRec             `json:"plans,omitempty"`        // by workspace: a task being planned before it is built (plan.go)
+	Lookout     lookoutRec                     `json:"lookout,omitzero"`       // what was done on GitHub in the user's name, for the lookout to read (lookout.go)
 	Designs     map[string]designRec           `json:"designs,omitempty"`      // by project: its phase, what the user agreed to, its second reader and its manager's conversation (campaign.go)
 	Verifies    map[string]verifyRec           `json:"verifies,omitempty"`     // by verifier workspace: the workspace it verifies, mounted read-only in it, and what was staged there (verify.go)
 	VerifyQueue map[string]verifyWait          `json:"verifyQueue,omitempty"`  // by task: verifiers asked for that wait their turn (verify.go)

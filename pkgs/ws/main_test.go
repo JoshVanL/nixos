@@ -2108,6 +2108,38 @@ func TestBackupOfAPartialClone(t *testing.T) {
 	if !exists(dst, "unpushed.partial.txt") {
 		t.Error("nothing says the bundle is without file contents")
 	}
+
+	// A changed file whose contents at HEAD the clone never had: no patch
+	// can be made, and the file is saved whole.
+	git(clone, "reset", "-q", "--soft", "pr")
+	git(clone, "read-tree", "pr")
+	if err := os.WriteFile(filepath.Join(clone, "a.txt"), []byte("one\nmine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst2 := filepath.Join(base, "backup2")
+	if _, _, err := backupClone(clone, dst2); err != nil {
+		t.Fatalf("with a change no patch can be made of: %v", err)
+	}
+	if !exists(dst2, "uncommitted.tar") || !exists(dst2, "uncommitted.partial.txt") || exists(dst2, "uncommitted.patch") {
+		t.Fatalf("the changed file was not saved whole: %v", func() []string {
+			e, _ := os.ReadDir(dst2)
+			var n []string
+			for _, x := range e {
+				n = append(n, x.Name())
+			}
+			return n
+		}())
+	}
+	// Put back over the file that is there.
+	fresh := filepath.Join(base, "fresh")
+	_ = os.MkdirAll(fresh, 0o755)
+	_ = os.WriteFile(filepath.Join(fresh, "a.txt"), []byte("one\ntheirs\n"), 0o644)
+	if n, err := untar(filepath.Join(dst2, "uncommitted.tar"), fresh, true); err != nil || n != 1 {
+		t.Fatalf("untar: %d %v", n, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(fresh, "a.txt")); string(b) != "one\nmine\n" {
+		t.Errorf("the changed file was not put back: %q", b)
+	}
 }
 
 func TestPushOddCases(t *testing.T) {

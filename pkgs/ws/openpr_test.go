@@ -100,17 +100,17 @@ func TestOpenPR(t *testing.T) {
 	}
 	// Yes: opened, into the repository and branch named, with the file's text.
 	calls, note, left, said, body := run(spec, "", "y", nil)
-	if len(calls) != 2 || left || !strings.Contains(note, "https://github.com/o/r/pull/12") || !strings.Contains(said, "Fix the flaky test") || !strings.Contains(said, "release-1.2") {
+	if len(calls) != 3 || left || !strings.Contains(note, "https://github.com/o/r/pull/12") || !strings.Contains(said, "Fix the flaky test") || !strings.Contains(said, "release-1.2") {
 		t.Fatalf("on yes: %v, %q, left %v\n%s", calls, note, left, said)
 	}
-	if got := strings.Join(calls[1][:8], " "); got != "pr create --repo o/r --head me:fix-x --title Fix the flaky test" || calls[1][len(calls[1])-1] != "release-1.2" || !strings.HasPrefix(body, "What was wrong") {
-		t.Errorf("what was run: %v, body %q", calls[1], body)
+	if got := strings.Join(calls[2][:8], " "); got != "pr create --repo o/r --head me:fix-x --title Fix the flaky test" || calls[2][len(calls[2])-1] != "release-1.2" || !strings.HasPrefix(body, "What was wrong") {
+		t.Errorf("what was run: %v, body %q", calls[2], body)
 	}
 	if strings.Contains(body, "Fix the flaky test") {
 		t.Error("the title is in the description too")
 	}
 	// No: nothing opened, and it is left.
-	if calls, note, left, _, _ := run(spec, "", "n", nil); len(calls) != 1 || note != "" || !left {
+	if calls, note, left, _, _ := run(spec, "", "n", nil); len(calls) != 2 || note != "" || !left {
 		t.Errorf("on no: %v, %q, left %v", calls, note, left)
 	}
 	// One open already, with the text its file has (as GitHub gives it,

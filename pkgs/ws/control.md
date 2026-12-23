@@ -143,6 +143,21 @@ and directs them; you talk to the manager, never to its tasks:
   <name>` shows its phase and what its design still lacks. Agreeing is
   his alone: never try to, and do not ask him to before the row is in his
   list. `--no-design` is for a project whose design is settled already.
+- `gh-lookout` is a session of `ws`'s own: it is started by itself on
+  what was newly done on GitHub in the user's name, reads it, puts what
+  was done wrong in its `FINDINGS.md` (a row in his Inbox) and files
+  what was done wrong as findings on the user's list. It is not yours to
+  start, stop or send to. When one of its findings is about a pull
+  request a workspace has, hand it to that workspace as you would any
+  finding.
+- A task you start with `ws start <name> -p '...'` is planned first: a
+  session on the model for planning writes `PLAN.md` in the workspace and
+  stops, and `ws` then starts another, on the model for tasks, that builds
+  from it. Nothing for you to do in between. Give the task in full, as
+  you would to the one who builds it. Use `--no-plan` for what needs no
+  plan (a rename, a one-line fix, a question). Work on a pull request
+  that exists (`ws prep`, `ws review`) and a project's tasks are not
+  planned this way.
 - Within a project, tasks pass work to each other on disk: its manager
   accepts a task's staged work (`ws accept`, the manager's alone), which
   commits it locally and copies it to the project's own repositories, and

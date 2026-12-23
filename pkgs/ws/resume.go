@@ -282,9 +282,12 @@ func modelFlag(dir string, given []string) string {
 		models := loadConfig().Models
 		root, name := filepath.Dir(dir), filepath.Base(dir)
 		kind := "task"
+		if st, err := loadState(statePathOf(root)); err == nil && planning(st, name) {
+			kind = "planner"
+		}
 		if _, ok := loadProjects(root)[name]; ok {
 			kind = "manager"
-		} else if st, err := loadState(statePathOf(root)); strings.HasSuffix(name, verifySuffix) || (err == nil && (st.Verifies[name].Task != "" || wsMadeName(st, name))) {
+		} else if st, err := loadState(statePathOf(root)); kind == "task" && (strings.HasSuffix(name, verifySuffix) || (err == nil && (st.Verifies[name].Task != "" || wsMadeName(st, name)))) {
 			kind = "verifier"
 		}
 		// The project's own choice for this kind of session comes first.

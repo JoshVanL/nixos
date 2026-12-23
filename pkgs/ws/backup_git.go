@@ -327,7 +327,9 @@ func backupClone(clone, dst string) (wrote, has bool, err error) {
 			// there is then no patch to write. The changed files are
 			// saved whole in its place, which needs their names only.
 			os.Remove(patch)
-			names, e2 := gitIn(clone, "diff", "HEAD", "--name-only", "--no-renames", "-z")
+			// By the index alone: comparing with HEAD's own files would
+			// need the contents that are missing.
+			names, e2 := gitIn(clone, "diff-index", "--name-only", "--no-renames", "-z", "HEAD")
 			if e2 != nil {
 				return false, true, fmt.Errorf("git diff: %w (and by name: %v)", e, e2)
 			}
@@ -430,7 +432,11 @@ func tarFiles(path, dir string, names []string) error {
 
 // untarNew unpacks a tar into dir, leaving alone every file that is already
 // there, and returns how many it wrote.
-func untarNew(path, dir string) (int, error) {
+func untarNew(path, dir string) (int, error) { return untar(path, dir, false) }
+
+// untar unpacks a tar into dir and returns how many files it wrote. With
+// over, a file that is there already is replaced; else it is left alone.
+func untar(path, dir string, over bool) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -462,6 +468,9 @@ func untarNew(path, dir string) (int, error) {
 			if err := root.MkdirAll(parent, 0o755); err != nil {
 				continue // its place leads out of the clone, or is a file
 			}
+		}
+		if over {
+			_ = root.Remove(hdr.Name) // the file itself, never what a link leads to
 		}
 		out, err := root.OpenFile(hdr.Name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(hdr.Mode).Perm())
 		if err != nil {
@@ -501,11 +510,13 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 			}
 		}
 		patch, files := filepath.Join(from, "uncommitted.patch"), filepath.Join(from, "untracked.tar")
+		// The changed files whole, saved where no patch could be made.
+		whole := filepath.Join(from, "uncommitted.tar")
 		// beside leaves the saved changes next to the clone, for the user
 		// to apply, and says which.
 		beside := func() string {
 			var left []string
-			for _, f := range []string{patch, files} {
+			for _, f := range []string{patch, whole, files} {
 				if exists("", f) && copyFile(f, clone+"."+filepath.Base(f)) == nil {
 					left = append(left, c+"."+filepath.Base(f))
 				}
@@ -571,7 +582,7 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 				_, _ = gitWrite(clone, nil, "checkout", "-q", "--detach", "refs/ws-backup/HEAD")
 			}
 		}
-		if !exists("", patch) && !exists("", files) {
+		if !exists("", patch) && !exists("", files) && !exists("", whole) {
 			continue
 		}
 		cur, _ := gitIn(clone, "rev-parse", "HEAD")
@@ -588,9 +599,17 @@ func restoreClones(w world, cfg config, name string) (notes []string) {
 				continue
 			}
 		}
+		m := 0
+		if exists("", whole) {
+			m, _ = untar(whole, clone, true)
+		}
 		n := 0
 		if exists("", files) {
 			n, _ = untarNew(files, clone)
+		}
+		if m > 0 {
+			notes = append(notes, fmt.Sprintf("%s: %d changed files put back whole (files it had removed are not removed again), %d new files put back", c, m, n))
+			continue
 		}
 		notes = append(notes, fmt.Sprintf("%s: uncommitted changes applied, %d new files put back", c, n))
 	}
