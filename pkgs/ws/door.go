@@ -152,7 +152,7 @@ func devDoorAllows(args []string) (bool, string) {
 	if first == "intake" && !listOnly(args[1:], []string{"--json"}) {
 		return false, "in the dev window ws intake only lists: run the rest in the shell beside it"
 	}
-	if first == "project" && (slices.ContainsFunc(args[1:], func(a string) bool { return slices.Contains([]string{"new", "add", "drop", "manage"}, a) })) {
+	if first == "project" && (slices.ContainsFunc(args[1:], func(a string) bool { return slices.Contains([]string{"new", "add", "drop", "manage", "design"}, a) })) {
 		return false, "ws project " + args[1] + " is not available to the dev window; run it in the shell beside it"
 	}
 	return true, ""

@@ -1349,3 +1349,37 @@ func agreeScripted(out io.Writer, w world, project string, sc *script, now time.
 	}
 	return nil
 }
+
+// designAgainPrompt is what the manager of a project that was at work
+// before it had a design phase is told when it is given one.
+func designAgainPrompt() string {
+	_, rest, _ := strings.Cut(designPrompt, "1. "+designFile)
+	return "The user has given this project a design phase: from now nothing more of it or of its tasks is pushed until he has agreed to its design. What has landed stays as it is, and so does what your tasks have in their clones: they may go on working there, and stage nothing more for him until then. Read PROJECT.md, your notes and where each task stands (ws --json), then write, at the top of your workspace:\n\n" +
+		"1. " + designFile + rest + "\n\nThis project is under way, so say in " + designFile + " briefly what is built and landed already, and in full what is left and anything of the built part you would now do otherwise. In PROJECT.md leave the waves that are ticked as they are; give every wave its number and its \"done when:\" line; the acceptance tests of the whole are the first wave not yet ticked, unless they exist already, which you then name. " + logFile + " and " + decisionsFile + " are new to you: " + logFile + " has an entry for each day you work, and ws starts you on a new conversation from time to time that knows only the files, so write down now what you know and is in none of them."
+}
+
+// designExisting gives a project that is under way a design phase: its
+// session is its manager, it gets the files a project is carried on
+// from, and nothing more of it is pushed until the user agrees to its
+// design. Its PROJECT.md, what was accepted of it and what its tasks
+// hold are left as they are.
+func designExisting(w world, name string, now time.Time) error {
+	if _, ok := readProjects(w.root)[name]; !ok {
+		return fmt.Errorf("%s is not a project (it has no PROJECT.md): ws project new %s '<the goal>' makes one, with its design phase", name, name)
+	}
+	st, err := loadState(w.statePath)
+	if err != nil {
+		return err
+	}
+	if st.phaseOf(name) == phaseDesign {
+		return fmt.Errorf("%s is in its design phase already: ws project %s says what its design still lacks", name, name)
+	}
+	if st.Tasks[name] != "" {
+		return fmt.Errorf("%s is a task of %s: a design phase is its project's", name, st.Tasks[name])
+	}
+	projectNotes(w.root, name)
+	if err := setManagers(w, []string{name}, true); err != nil {
+		return err
+	}
+	return setPhase(w, name, phaseDesign, nil, now)
+}

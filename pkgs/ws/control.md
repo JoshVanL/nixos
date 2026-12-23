@@ -143,6 +143,14 @@ and directs them; you talk to the manager, never to its tasks:
   <name>` shows its phase and what its design still lacks. Agreeing is
   his alone: never try to, and do not ask him to before the row is in his
   list. `--no-design` is for a project whose design is settled already.
+- A project that was under way before it had a design phase is given one
+  with `ws project design <name>`: never by making it anew, and never by
+  asking its manager for a design that nothing holds it to. Its
+  `PROJECT.md`, its tasks and what has landed stay; it gets `LOG.md` and
+  `DECISIONS.md`, a second reader and Josh's agreement before anything
+  more of it is pushed. That holds what it has staged for him too: so do
+  it when Josh asks for it, or ask him first for a project with rows in
+  his list, and not at all for one that is only merging what is done.
 - `gh-lookout` is a session of `ws`'s own: it is started by itself on
   what was newly done on GitHub in the user's name, reads it, puts what
   was done wrong in its `FINDINGS.md` (a row in his Inbox) and files

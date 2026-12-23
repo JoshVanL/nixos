@@ -386,20 +386,8 @@ func newProject(root, name, goal string, prs []string, design bool) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	// What a project of weeks is carried on from (campaign.go). Never
-	// written over: a workspace may hold them already.
-	notes := map[string]string{}
 	if design {
-		notes = map[string]string{
-			logFile:       "# Log\n\nOne entry for each day the project was worked on, newest last: a heading with the date (## 22/12/2026), then what moved, what waits on whom and what is next.\n",
-			decisionsFile: "# Decisions\n\nEach decision with its date and its reason, newest last. What is settled here is not reopened without something new.\n",
-		}
-	}
-	for name, text := range notes {
-		if f, err := os.OpenFile(filepath.Join(root, name0, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err == nil {
-			_, _ = f.WriteString(text)
-			_ = f.Close()
-		}
+		projectNotes(root, name0)
 	}
 	if len(prs) > 0 {
 		fmt.Fprintf(os.Stderr, "wrote %s\nIts session is the manager: say what is wanted, and it gives each pull request to a task:\n  ws start %s -p '...'\n", path, name)
@@ -722,4 +710,18 @@ func (p project) waveNum(n int) (wave, bool) {
 func (p project) hasWave(n int) bool {
 	_, ok := p.waveNum(n)
 	return ok
+}
+
+// projectNotes gives a project the files it is carried on from over weeks
+// (campaign.go). Never written over: a workspace may hold them already.
+func projectNotes(root, name string) {
+	for file, text := range map[string]string{
+		logFile:       "# Log\n\nOne entry for each day the project was worked on, newest last: a heading with the date (## 22/12/2026), then what moved, what waits on whom and what is next.\n",
+		decisionsFile: "# Decisions\n\nEach decision with its date and its reason, newest last. What is settled here is not reopened without something new.\n",
+	} {
+		if f, err := os.OpenFile(filepath.Join(root, name, file), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err == nil {
+			_, _ = f.WriteString(text)
+			_ = f.Close()
+		}
+	}
 }

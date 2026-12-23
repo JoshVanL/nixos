@@ -1962,6 +1962,44 @@ is pushed before that. --no-design leaves that phase out.
 	}
 	newCmd.Flags().StringArray("pr", nil, "a pull request of its first wave (owner/repo#123 or its link); give it once for each")
 	newCmd.Flags().Bool("no-design", false, "no design phase: its manager plans the waves and starts")
+	designCmd := &cobra.Command{
+		Use:   "design <project>",
+		Short: "Give a project that is under way a design phase",
+		Long: `Put a project that exists into its design phase, as one made with
+ws project new starts in: its manager writes DESIGN.md and the waves with
+what each is done by, a second session reads the design, and it comes to
+your list to agree to. Until you have, nothing more of the project or its
+tasks is pushed: do this to a project that has work staged for you only
+after that is pushed. Its PROJECT.md, its tasks and what has landed stay as
+they are. It also gets LOG.md and DECISIONS.md, from which its manager is
+started afresh from time to time, and its session becomes its manager when
+it was not.
+
+  ws project design payload-encryption`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: workspaceNames,
+		RunE: func(_ *cobra.Command, args []string) error {
+			name := parkKey(root, args[0])
+			// A project's own sessions do not decide what it is held to.
+			if p := os.Getenv(fromProjectEnv); p != "" {
+				return fmt.Errorf("a project's design phase is given by the user or the control session, not from within a project")
+			}
+			if err := designExisting(w, name, time.Now()); err != nil {
+				return err
+			}
+			self, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "%s is in its design phase. Its manager writes the design now; it comes to your Inbox, read by a second session first, for you to agree to. Nothing more of it or its tasks is pushed until then.\n", name)
+			cmd := exec.Command(self, "start", name, "-p", designAgainPrompt())
+			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+				return strings.HasPrefix(kv, fromProjectEnv+"=") || strings.HasPrefix(kv, viaDoorEnv+"=")
+			})
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
+		},
+	}
 	limitCmd := &cobra.Command{
 		Use:   "limit <project>",
 		Short: "Set what one project may take: what waits on you, its tokens a day, its models",
@@ -2003,6 +2041,7 @@ session next starts: manager=<model>, task=<model> or verifier=<model>.
 	limitCmd.Flags().Float64("tokens", 0, "millions of weighed tokens a day; 0 for no limit")
 	limitCmd.Flags().StringArray("model", nil, "kind=model, for manager, task or verifier; kind= alone takes it away")
 	projectCmd.AddCommand(limitCmd)
+	projectCmd.AddCommand(designCmd)
 	// The user's yes to a design, and the second reader's start: on the
 	// host only. A door refuses both (door.go, manager.go).
 	projectCmd.AddCommand(&cobra.Command{

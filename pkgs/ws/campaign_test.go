@@ -672,3 +672,64 @@ func TestAgreeFromThePhone(t *testing.T) {
 		t.Errorf("an incomplete design is offered: %s", out.String())
 	}
 }
+
+// A project that was under way is given its design phase without being
+// made anew: its PROJECT.md and its tasks stay, and its pushes are held.
+func TestDesignExisting(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: statePathOf(root)}
+	_ = os.MkdirAll(filepath.Dir(w.statePath), 0o755)
+	for _, d := range []string{"proj", "t1", "plain"} {
+		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	waves := "# Encrypt payloads\n\n## Waves\n- [x] 1. Sealing: o/r#1\n- [ ] 2. Opening: o/r#2\n"
+	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte(waves), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "proj", logFile), []byte("# My own log\n"), 0o644)
+	st := state{Tasks: map[string]string{"t1": "proj"}, TaskDirs: map[string]string{"t1": dirID(filepath.Join(root, "t1"))}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := designExisting(w, "plain", now); err == nil || !strings.Contains(err.Error(), "not a project") {
+		t.Errorf("a workspace that is no project: %v", err)
+	}
+	if err := designExisting(w, "t1", now); err == nil {
+		t.Errorf("a task was given a design phase")
+	}
+	if err := designExisting(w, "proj", now); err != nil {
+		t.Fatal(err)
+	}
+	st = loadStateOr(w.statePath)
+	if st.phaseOf("proj") != phaseDesign || !st.Managers["proj"] || st.Tasks["t1"] != "proj" {
+		t.Errorf("after: phase %q, manager %v, tasks %v", st.phaseOf("proj"), st.Managers["proj"], st.Tasks)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "proj", "PROJECT.md")); string(b) != waves {
+		t.Errorf("its PROJECT.md was changed: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "proj", logFile)); string(b) != "# My own log\n" {
+		t.Errorf("its log was written over: %q", b)
+	}
+	if !exists(root, "proj/"+decisionsFile) {
+		t.Error("it has no " + decisionsFile)
+	}
+	// Its own pushes and its tasks' are held until the user agrees.
+	for _, ws := range []string{"proj", "t1"} {
+		if why := pushGate(root, loadStateOr(w.statePath), readProjects(root), ws); why == "" {
+			t.Errorf("%s could be pushed in the design phase", ws)
+		}
+	}
+	if err := designExisting(w, "proj", now); err == nil || !strings.Contains(err.Error(), "already") {
+		t.Errorf("given twice: %v", err)
+	}
+	if p := designAgainPrompt(); !strings.Contains(p, "1. "+designFile+":") || !strings.Contains(p, "done when:") || !strings.Contains(p, "under way") {
+		t.Errorf("the prompt: %s", p)
+	}
+	// Not from the dev window, and not from within a project.
+	if ok, _ := devDoorAllows([]string{"project", "design", "proj"}); ok {
+		t.Error("the dev window may give a project a design phase")
+	}
+	if ok, _ := projectDoorAllows(w, "proj")([]string{"project", "design", "proj"}); ok {
+		t.Error("a manager may give its own project a design phase")
+	}
+}
