@@ -2037,10 +2037,11 @@ is pushed before that. --no-design leaves that phase out.
 		Long: `Put a project that exists into its design phase, as one made with
 ws project new starts in: its manager writes DESIGN.md and the waves with
 what each is done by, a second session reads the design, and it comes to
-your list to agree to. Until you have, nothing more of the project or its
-tasks is pushed: do this to a project that has work staged for you only
-after that is pushed. Its PROJECT.md, its tasks and what has landed stay as
-they are. It also gets LOG.md and DECISIONS.md, from which its manager is
+your list to agree to. Until you have, nothing new of the project or its
+tasks is pushed. Work on its pull requests that are open now goes on being
+pushed (answers to reviews, fixes for CI): run it again on a project in its
+design phase to note those that are open then. Its PROJECT.md, its tasks and
+what has landed stay as they are. It also gets LOG.md and DECISIONS.md, from which its manager is
 started afresh from time to time, and its session becomes its manager when
 it was not.
 
@@ -2052,6 +2053,24 @@ it was not.
 			// A project's own sessions do not decide what it is held to.
 			if p := os.Getenv(fromProjectEnv); p != "" {
 				return fmt.Errorf("a project's design phase is given by the user or the control session, not from within a project")
+			}
+			// One in its design phase already: its pull requests that
+			// are open are noted, so that work on them is pushed.
+			if loadStateOr(statePath).phaseOf(name) == phaseDesign {
+				// What is let past the design phase is the user's to say.
+				if fromSession() {
+					return fmt.Errorf("%s is in its design phase already. Which of its pull requests are still pushed to is the user's to say, in their own shell: ws project design %s", name, name)
+				}
+				heads, err := keepOpen(w, name)
+				if err != nil {
+					return err
+				}
+				if len(heads) == 0 {
+					fmt.Printf("%s is in its design phase already, and its waves name no pull request of yours that is open: nothing of it is pushed until you agree to its design.\n", name)
+					return nil
+				}
+				fmt.Printf("%s is in its design phase already. Work on its pull requests that are open is pushed all the same: %s. Nothing else of it is, until you agree to its design.\n", name, strings.Join(heads, ", "))
+				return nil
 			}
 			undo, wasManager, err := designExisting(w, name, time.Now())
 			if err != nil {

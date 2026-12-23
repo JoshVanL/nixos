@@ -80,3 +80,13 @@ func TestAccountStay(t *testing.T) {
 		t.Error("still watched after --off")
 	}
 }
+
+func TestStayUntilNoSuchDay(t *testing.T) {
+	now := time.Date(2027, 1, 10, 9, 0, 0, 0, time.Local)
+	if at, err := stayUntil("29/02 10:00", now); err == nil {
+		t.Errorf("29/02 in a year without one: %s", at)
+	}
+	if _, err := stayUntil("28/02 10:00", now); err != nil {
+		t.Error(err)
+	}
+}

@@ -56,6 +56,9 @@ func campaignRoot(t *testing.T, design, waves string) (world, string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// Written a while ago: a design still being written is not read.
+		old := time.Now().Add(-time.Hour)
+		_ = os.Chtimes(filepath.Join(dir, name), old, old)
 	}
 	if err := setPhase(w, "proj", phaseDesign, nil, time.Now()); err != nil {
 		t.Fatal(err)
@@ -177,11 +180,11 @@ func TestSecondReader(t *testing.T) {
 	p := readProjects(w.root)["proj"]
 	st := loadStateOr(w.statePath)
 	// Not before its manager has put it to the user.
-	if readerDue(w.root, p, st, now) {
+	if readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Error("a design nobody put to the user is given to a reader")
 	}
 	say("review", "the design is ready", "read", designFile, now)
-	if !readerDue(w.root, p, st, now) {
+	if !readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Fatal("a design put to the user is not given to a reader")
 	}
 	// The row waits for the reader, for a while.
@@ -201,7 +204,7 @@ func TestSecondReader(t *testing.T) {
 	rec := st.Designs["proj"]
 	rec.Read, rec.ReadAt, rec.ReadID, rec.Reads, rec.ReadDay = readPrint(dir), now.UnixMilli(), "abc123", 1, now.Format("2006-01-02")
 	st.Designs["proj"] = rec
-	if readerDue(w.root, p, st, now) {
+	if readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Error("a design is given to its reader twice as it is")
 	}
 	reader := filepath.Join(w.root, readerOf("proj"))
@@ -214,6 +217,7 @@ func TestSecondReader(t *testing.T) {
 	}
 	// A verdict on another request is not this one's.
 	verdict("passes: all of it (check zzz999)", now.Add(2*time.Minute))
+	_ = os.Chtimes(filepath.Join(dir, designFile), now.Add(-time.Hour), now.Add(-time.Hour))
 	if line, _, _ := readerVerdict(w.root, "proj", rec, readPrint(dir)); line != "" {
 		t.Errorf("another request's verdict is taken: %q", line)
 	}
@@ -236,16 +240,24 @@ func TestSecondReader(t *testing.T) {
 	}
 	// The design changed: the verdict is of another text, and it is read again.
 	_ = os.WriteFile(filepath.Join(dir, designFile), []byte(testDesign+"\nA downgrade keeps the reader for both versions.\n"), 0o644)
+	_ = os.Chtimes(filepath.Join(dir, designFile), now.Add(-time.Hour), now.Add(-time.Hour))
 	if line, _, _ := readerVerdict(w.root, "proj", rec, readPrint(dir)); line != "" {
 		t.Errorf("a verdict of the old text is shown for the new: %q", line)
 	}
-	if !readerDue(w.root, p, st, now) {
+	// Not before its manager was told what the reader said of the last.
+	if readerDue(w.root, p, st, now.Add(readerSettle)) {
+		t.Error("read again before its manager heard the last verdict")
+	}
+	told := st.Designs["proj"]
+	told.VerdictTold = told.ReadID
+	st.Designs["proj"] = told
+	if !readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Error("a changed design is not read again")
 	}
 	// Not more often than the day's limit.
 	rec.Reads = readerMost
 	st.Designs["proj"] = rec
-	if readerDue(w.root, p, st, now) {
+	if readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Error("read again past the day's limit")
 	}
 	if !readerDue(w.root, p, st, now.Add(24*time.Hour)) {
@@ -533,13 +545,13 @@ func TestReaderDueOnlyWhenSaid(t *testing.T) {
 	// Whatever state it is said in, the design goes to a reader.
 	for _, state := range []string{"review", "blocked"} {
 		say(state, false)
-		if !readerDue(w.root, p, st, now) {
+		if !readerDue(w.root, p, st, now.Add(readerSettle)) {
 			t.Errorf("said as %s: not given to a reader", state)
 		}
 	}
 	// A manager at work again since it said so is still changing it.
 	say("review", true)
-	if readerDue(w.root, p, st, now) {
+	if readerDue(w.root, p, st, now.Add(readerSettle)) {
 		t.Error("a design its manager is at work on is given to a reader")
 	}
 	// A reader that failed to start is not tried again at once.
@@ -547,7 +559,7 @@ func TestReaderDueOnlyWhenSaid(t *testing.T) {
 	rec := st.Designs["proj"]
 	rec.ReadTried = now.Add(-time.Minute).UnixMilli()
 	st.Designs["proj"] = rec
-	if readerDue(w.root, p, st, now) || !readerDue(w.root, p, st, now.Add(readerRetry)) {
+	if readerDue(w.root, p, st, now.Add(readerSettle)) || !readerDue(w.root, p, st, now.Add(readerRetry)) {
 		t.Error("a failed start is not waited out, or is waited out for ever")
 	}
 }
@@ -747,5 +759,141 @@ func TestDesignExisting(t *testing.T) {
 	}
 	if ok, _ := projectDoorAllows(w, "proj")([]string{"project", "design", "proj"}); ok {
 		t.Error("a manager may give its own project a design phase")
+	}
+}
+
+// A reader is started on a design that has settled, is left to finish
+// the text it has, and reads a design three times at most.
+func TestReaderRounds(t *testing.T) {
+	w, dir := campaignRoot(t, testDesign, testWaves)
+	now := time.Now()
+	if err := setStatus(dir, "review", "the design is ready", designFile, "", "", now); err != nil {
+		t.Fatal(err)
+	}
+	_ = setAction(dir, "read", nil)
+	d, _ := loadDeclared(dir)
+	d.TurnAt = d.At - 1
+	_ = d.save(dir)
+	p := readProjects(w.root)["proj"]
+	st := loadStateOr(w.statePath)
+	if !readerDue(w.root, p, st, now.Add(readerSettle)) {
+		t.Fatal("a settled design is not given to a reader")
+	}
+	// Said ready a moment ago: not yet, since it may be said again.
+	if readerDue(w.root, p, st, now.Add(time.Second)) || !readerWanted(w.root, p, st, now) {
+		t.Error("a design said ready a moment ago is given to a reader")
+	}
+	// The reader has an earlier text and has not answered: left to finish.
+	rec := st.Designs["proj"]
+	rec.Read, rec.ReadID, rec.ReadAt, rec.Rounds = "an earlier text", "c1", now.Add(-5*time.Minute).UnixMilli(), 1
+	st.Designs["proj"] = rec
+	if !readerAtWork(w.root, "proj", rec, now) || readerDue(w.root, p, st, now.Add(readerSettle)) {
+		t.Error("a reader at work is started again")
+	}
+	r := row{Kind: "session", Workspace: "proj", Project: "proj", Sandbox: "proj", State: "idle", Eff: "review", Declared: "review", Do: "read", Line: "the design is ready", NextStep: designFile, DeclaredAt: now.Add(-20 * time.Minute), Level: act}
+	rs := []row{r}
+	holdDesigns(rs, w.root, readProjects(w.root), st, now)
+	if rs[0].Level != quiet {
+		t.Error("the design is shown to the user while its reader is at work on the text before it")
+	}
+	// Overdue: no longer waited for.
+	if readerAtWork(w.root, "proj", rec, now.Add(readerBusy)) || !readerDue(w.root, p, st, now.Add(readerBusy)) {
+		t.Error("a reader that never answers is waited for for ever")
+	}
+	// Read three times: not again, and the user is shown what was said last.
+	rec.ReadID, rec.Rounds, rec.LastLine = "", readerRounds, "fails: wave 3 has no test"
+	st.Designs["proj"] = rec
+	if readerWanted(w.root, p, st, now) {
+		t.Error("read a fourth time")
+	}
+	if s := lastVerdict(rec); !strings.Contains(s, "wave 3 has no test") || !strings.Contains(s, "reading 3 of 3") {
+		t.Errorf("the last verdict: %q", s)
+	}
+	if p := readerPrompt("proj", "c2", 1); strings.Contains(p, "EARLIER.md") || !strings.Contains(p, "Find all of it in this one reading") {
+		t.Errorf("the first reading's prompt: %s", p)
+	}
+	if p := readerPrompt("proj", "c2", 3); !strings.Contains(p, "EARLIER.md") || !strings.Contains(p, "last reading") {
+		t.Errorf("the last reading's prompt: %s", p)
+	}
+}
+
+func TestDesignDecisions(t *testing.T) {
+	design := "# Design\n\n## Decisions for you\n\n1. Key backend A or B? I recommend B.\n\n### Detail\nmore\n\n## Problem\n\nnot this\n"
+	if got := designDecisions([]byte(design)); !strings.Contains(got, "Key backend A or B?") || !strings.Contains(got, "more") || strings.Contains(got, "not this") {
+		t.Errorf("the decisions: %q", got)
+	}
+	if got := designDecisions([]byte("# Design\n\n## Problem\n\nx\n")); got != "" {
+		t.Errorf("with no such section: %q", got)
+	}
+}
+
+// In a design phase given to a project under way, work on its pull
+// requests that were open goes on being pushed; nothing else is.
+func TestOpenBefore(t *testing.T) {
+	w, _ := campaignRoot(t, testDesign, "# Goal\n\n## Waves\n- [ ] 1. First: o/r#1, o/r#2\n  done when: the tests pass\n")
+	task := filepath.Join(w.root, "t1")
+	_ = os.MkdirAll(task, 0o755)
+	st := loadStateOr(w.statePath)
+	st.Tasks, st.TaskDirs = map[string]string{"t1": "proj"}, map[string]string{"t1": dirID(task)}
+	p := readProjects(w.root)["proj"]
+	mine := []myPR{{PR: "o/r#1", HeadRef: "fix-a", State: "OPEN"}, {PR: "o/r#2", HeadRef: "fix-b", State: "MERGED"}, {PR: "o/other#9", HeadRef: "fix-c", State: "OPEN"}}
+	heads := openPRs(p, mine)
+	if len(heads) != 1 || heads[0] != "o/r#1" {
+		t.Fatalf("the open heads: %v", heads)
+	}
+	minePRs = func() []myPR { return mine }
+	remoteURL = func(clone, remote string) string {
+		return "git@github.com:me/" + filepath.Base(clone) + ".git"
+	}
+	t.Cleanup(func() {
+		minePRs = func() []myPR { gh, _ := loadGitHub(); return gh.Mine }
+		remoteURL = func(string, string) string { return "" }
+	})
+	rec := st.Designs["proj"]
+	rec.OpenPRs = heads
+	st.Designs["proj"] = rec
+	stage := func(push ...string) {
+		t.Helper()
+		if err := setStatus(task, "review", "ready", "", "", "", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := setAction(task, "push", push); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ps := readProjects(w.root)
+	stage("clone=r,remote=fork,branch=fix-a")
+	if why := pushGate(w.root, st, ps, "t1"); why != "" {
+		t.Errorf("work on a pull request that was open is held: %s", why)
+	}
+	stage("clone=r,remote=fork,branch=fix-a", "clone=r2,remote=fork,branch=new-work")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("new work is pushed with it")
+	}
+	stage("clone=r,remote=fork,branch=new-work")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("new work is pushed in the design phase")
+	}
+	// Not what opens a pull request, not another repository's branch of
+	// that name, and not once the pull request is no longer open.
+	stage("clone=r,remote=fork,branch=fix-a,pr=pr.md,into=o/r")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("a push that opens a pull request goes through")
+	}
+	stage("clone=other,remote=fork,branch=fix-a")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("a branch of that name in another repository goes through")
+	}
+	mine[0].State = "MERGED"
+	stage("clone=r,remote=fork,branch=fix-a")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("pushed to a pull request that has merged")
+	}
+	mine[0].State = "OPEN"
+	rec.OpenPRs = nil
+	st.Designs["proj"] = rec
+	stage("clone=r,remote=fork,branch=fix-a")
+	if pushGate(w.root, st, ps, "t1") == "" {
+		t.Error("pushed with no pull request noted as open")
 	}
 }

@@ -317,7 +317,11 @@ func lookoutStart(w world, cfg config, now time.Time) error {
 				return e
 			}
 			// Kept as the batch to hand over: the next try takes it.
-			st.Lookout.Tried, st.Lookout.Started = now.UnixMilli(), 0
+			// That try did not happen.
+			st.Lookout.Tried = now.UnixMilli()
+			if st.Lookout.Tries > 0 {
+				st.Lookout.Tries--
+			}
 			return st.save(w.statePath)
 		})
 		return err
@@ -392,11 +396,11 @@ func lookoutRound(w world, cfg config, now time.Time) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("what was done on GitHub could not be read: %w", err)
 		}
-		if fresh == 0 && len(rec.Pending) == 0 {
+		if fresh == 0 && len(rec.Pending) == 0 && len(rec.Last) == 0 {
 			return "", nil
 		}
 	}
-	if len(rec.Pending) == 0 || now.Sub(time.UnixMilli(rec.Tried)) < lookoutRetry || now.Sub(time.UnixMilli(rec.Started)) < lookoutSettle {
+	if (len(rec.Pending) == 0 && len(rec.Last) == 0) || now.Sub(time.UnixMilli(rec.Tried)) < lookoutRetry || now.Sub(time.UnixMilli(rec.Started)) < lookoutSettle {
 		return "", nil
 	}
 	// Not while it is at work on the last ones, nor under the user.

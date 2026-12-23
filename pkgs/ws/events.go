@@ -633,7 +633,7 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 		}
 		_ = prw.save(w.root)
 	}
-	found, fevs := gatherFound(w.root, loadProjects(w.root), st, prw.Found, now, func(project string) string {
+	reach := func(project string) string {
 		switch {
 		case st.NoWake[project]:
 			return reachNever
@@ -643,7 +643,25 @@ func (wt *watcher) wakeSessions(w world, home string, gh ghCache, hs []holder, n
 			return reachLater
 		}
 		return reachNow
-	})
+	}
+	found, fevs := gatherFound(w.root, loadProjects(w.root), st, prw.Found, now, reach)
+	// What the lookout found about a pull request goes to the session
+	// that has it, to check and put right: not to the user to pass on.
+	for i, fd := range found {
+		if fd.Workspace != lookoutName || fd.PR == "" || !wsMadeName(st, lookoutName) {
+			continue
+		}
+		owner := prOwner(w.root, loadProjects(w.root), gh, fd.PR)
+		// Only to one that runs or is started for it: else it stays on
+		// the user's list.
+		if owner == "" || owner == lookoutName || reach(owner) != reachNow {
+			continue
+		}
+		found[i].Project = owner
+		prw.Pending[owner] = trimPending(append(prw.Pending[owner], prEvent{PR: fd.PR, Note: true, At: now,
+			What: "The lookout, a session that reads what is done on GitHub in the user's name, says of " + fd.PR + ": " + fmt.Sprintf("%q", fd.What) + ". Check that against the pull request as it is now. Where it is right, put it right as you would a review comment (the change staged, a reply or a corrected description drafted) and say where you stand with ws status; where it is wrong or settled already, say so in a line and go on"}), now)
+		log = append(log, fmt.Sprintf("%s: handed what the lookout found about %s", owner, fd.PR))
+	}
 	if len(found) > 0 {
 		if err := saveFound(foundPath(w.statePath), found); err != nil {
 			log = append(log, "found: "+err.Error())
@@ -1015,4 +1033,17 @@ func reviewedToTell(w world, st state, hs []holder, gh ghCache, prw *prWatch, no
 		}
 	}
 	return out
+}
+
+// prOwner is the workspace that has a pull request: its own task's, else
+// the project's that names it; "" for none.
+func prOwner(root string, ps map[string]project, gh ghCache, pr string) string {
+	head := gh.Pulses[pr].HeadRef
+	if own := prWorkspace(root, ghItem{PR: pr, HeadRef: head}, nil); own != "" && exists(root, own) {
+		return own
+	}
+	if p := projectOf(ps, gh.Mine, pr, head); p != "" && exists(root, p) {
+		return p
+	}
+	return ""
 }

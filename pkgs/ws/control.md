@@ -148,9 +148,16 @@ and directs them; you talk to the manager, never to its tasks:
   asking its manager for a design that nothing holds it to. Its
   `PROJECT.md`, its tasks and what has landed stay; it gets `LOG.md` and
   `DECISIONS.md`, a second reader and Josh's agreement before anything
-  more of it is pushed. That holds what it has staged for him too: so do
-  it when Josh asks for it, or ask him first for a project with rows in
-  his list, and not at all for one that is only merging what is done.
+  new of it is pushed. Work on the pull requests its waves name that are open then
+  (answers to reviews, fixes for CI) is still pushed. For a project in its
+  design phase already, noting them is Josh's, in his own shell. A
+  review of someone's pull request is not given a design phase.
+- A design is read by its second reader three times at most, and a
+  reader at work is never started again. What a design needs Josh to
+  decide is in its row's line and at the top of `DESIGN.md` ("Decisions
+  for you"): when he asks what a design waits on, read him those.
+- What the lookout finds about a pull request is handed by `ws` to the
+  session that has it. Do not pass it on yourself.
 - To have Josh told when the live Claude account changes, never start a
   session to watch it (a sandbox cannot see which account is live):
   `ws account stay <name> --until '<DD/MM HH:MM>'` has `ws` itself say

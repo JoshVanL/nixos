@@ -71,7 +71,11 @@ func stayUntil(s string, now time.Time) (time.Time, error) {
 		}
 		switch layout {
 		case "02/01 15:04":
+			day := t.Day()
 			t = t.AddDate(now.Year(), 0, 0)
+			if t.Day() != day {
+				return time.Time{}, fmt.Errorf("%s is no day of this year", s)
+			}
 			if t.Before(now) {
 				t = t.AddDate(1, 0, 0)
 			}
