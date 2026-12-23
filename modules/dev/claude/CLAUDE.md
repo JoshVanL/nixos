@@ -17,6 +17,10 @@ How to apply, before any `go test ./tests/integration/...` run:
 3. Never build all seven "to be safe": each is minutes of every core of Josh's laptop. Every binary the test uses must come from the session-unique dir with its env var set.
 4. After code changes of your own, rebuild only the binaries your change is compiled into before re-running tests; the framework will not rebuild them when the env vars are set.
 
+# Dapr: where an integration test's helpers go
+
+In a Dapr integration test, a helper function goes in one of two places: in line in the test that uses it, or in the integration test framework (`tests/integration/framework/`), where every suite can use it. Never as a helper file or a shared function inside a suite's own package (`tests/integration/suite/...`). When more than one test needs it, it belongs in the framework.
+
 # Changes: integration tests with every change, and backports
 
 NEVER change implementation without new integration tests in the same change. A fix comes with an integration test that fails without it; a feature with integration tests of what it does. Unit tests beside them are welcome and are not a replacement. Where the repository has no integration tests at all, say so in the brief and add the nearest it has. Writing them is not running the suite: run only the ones you wrote (the section above says how for Dapr), CI runs the rest.
