@@ -2104,8 +2104,10 @@ session next starts: manager=<model>, task=<model> or verifier=<model>.
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: workspaceNames,
 		RunE: func(c *cobra.Command, args []string) error {
-			if fromSession() {
-				return fmt.Errorf("a project's limits are the user's to set, in their own shell")
+			// From the control session the user is asked to allow it; never
+			// from a project's own sessions, which the limits hold.
+			if os.Getenv(fromProjectEnv) != "" {
+				return fmt.Errorf("a project's limits are the user's to set, not its own sessions'")
 			}
 			var waiting *int
 			var tokens *float64

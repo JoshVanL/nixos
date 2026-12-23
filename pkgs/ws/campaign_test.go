@@ -897,3 +897,19 @@ func TestOpenBefore(t *testing.T) {
 		t.Error("pushed with no pull request noted as open")
 	}
 }
+
+// The control session sets a project's limits as the command itself,
+// which the user is asked to allow; a design's yes stays the user's.
+func TestControlDoorLimit(t *testing.T) {
+	for args, want := range map[string]bool{
+		"project limit proj --waiting 0 --tokens 0": true,
+		"project proj limit":                        false,
+		"project agree proj":                        false,
+		"project reader proj":                       false,
+		"project":                                   true,
+	} {
+		if ok, why := doorAllows(strings.Fields(args)); ok != want {
+			t.Errorf("the control door, ws %s: %v (%s)", args, ok, why)
+		}
+	}
+}

@@ -187,7 +187,8 @@ and directs them; you talk to the manager, never to its tasks:
   accepted and not yet pushed, and how each wave's tests went.
 - A project's manager starts no new task while more of the project waits on
   Josh than its limit, or past its tokens for the day (`ws project <name>`
-  shows both). `ws project limit` changes them and is Josh's: when he asks
+  shows both). `ws project limit <name> ...` changes them; run it only when
+  Josh asked for that change, and he is asked to allow it: when he asks
   why a project stands still, say which limit holds it and what of it waits
   on him.
 - A project is a manager only once Josh made it one: `ws project new` does,

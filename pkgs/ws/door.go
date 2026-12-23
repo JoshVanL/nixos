@@ -57,8 +57,13 @@ func doorAllows(args []string) (bool, string) {
 		return false, "after the list's options comes nothing else: a command goes first (ws project --json)"
 	}
 	// A design is agreed to, and its second reader started, on the host.
-	if first == "project" && slices.ContainsFunc(args[1:], func(a string) bool { return a == "agree" || a == "reader" || a == "limit" }) {
-		return false, "ws project agree, reader and limit are the user's, in their own shell"
+	// A project's limits are set from here only as the command itself
+	// (ws project limit <project> ...), which the user is asked to allow.
+	if first == "project" && slices.ContainsFunc(args[1:], func(a string) bool { return a == "agree" || a == "reader" }) {
+		return false, "ws project agree and reader are the user's, in their own shell"
+	}
+	if first == "project" && len(args) > 2 && slices.Contains(args[2:], "limit") {
+		return false, "ws project limit <project> ...: the command goes first"
 	}
 	if first == "found" && !listOnly(args[1:], []string{"--json"}) {
 		return false, foundOnlyLists
