@@ -151,6 +151,12 @@ and directs them; you talk to the manager, never to its tasks:
   more of it is pushed. That holds what it has staged for him too: so do
   it when Josh asks for it, or ask him first for a project with rows in
   his list, and not at all for one that is only merging what is done.
+- To have Josh told when the live Claude account changes, never start a
+  session to watch it (a sandbox cannot see which account is live):
+  `ws account stay <name> --until '<DD/MM HH:MM>'` has `ws` itself say
+  so, on his desktop and phone, at once and every 15 minutes while
+  another account is live. `ws account stay --off` ends it. It does not
+  switch back, and neither do you unless he asks.
 - `gh-lookout` is a session of `ws`'s own: it is started by itself on
   what was newly done on GitHub in the user's name, reads it, puts what
   was done wrong in its `FINDINGS.md` (a row in his Inbox) and files

@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1750,6 +1751,69 @@ saved back into its own profile.`,
 				return nil
 			},
 		},
+		withFlags(func(c *cobra.Command) {
+			c.Flags().Bool("off", false, "stop watching")
+			c.Flags().String("until", "", "when it ends: 24/12 12:00, 24/12/2026 12:00 or 12:00, local time (default: until --off)")
+		}, &cobra.Command{
+			Use:   "stay [<name>]",
+			Short: "Be told, loudly and on the phone, whenever another account than this one is live",
+			Long: `Name the account that is to stay the live login. While another one is
+live (ws switched by itself, a session logged in, or you did), ws watch says
+so at once with an urgent notification, on the desktop and on the phone,
+and again every 15 minutes until it is live again. It does not switch back:
+ws account use <name> does. With no name, it says what is watched.
+
+  ws account stay personal --until '24/12 12:00'
+  ws account stay --off`,
+			Args:              cobra.MaximumNArgs(1),
+			ValidArgsFunction: accountNames,
+			RunE: func(c *cobra.Command, args []string) error {
+				now := time.Now()
+				if off, _ := c.Flags().GetBool("off"); off {
+					if len(args) > 0 {
+						return fmt.Errorf("--off takes no name")
+					}
+					if err := accs.setStay(stay{}); err != nil {
+						return err
+					}
+					fmt.Println("No account is watched.")
+					return nil
+				}
+				if len(args) == 0 {
+					s, ok := accs.staying(now)
+					if !ok {
+						fmt.Println("No account is watched: ws account stay <name> [--until '24/12 12:00']")
+						return nil
+					}
+					till := "until ws account stay --off"
+					if s.Until != 0 {
+						till = "until " + time.Unix(s.Until, 0).Format("02/01/2006 15:04")
+					}
+					fmt.Printf("%s is to stay live, %s. Live now: %s.\n", s.Name, till, cmp.Or(accs.liveName(), "an account with no profile"))
+					return nil
+				}
+				if !slices.Contains(accs.names(), args[0]) {
+					return fmt.Errorf("no account named %q: ws account lists them", args[0])
+				}
+				s := stay{Name: args[0]}
+				if u, _ := c.Flags().GetString("until"); u != "" {
+					t, err := stayUntil(u, now)
+					if err != nil {
+						return err
+					}
+					s.Until = t.Unix()
+				}
+				if err := accs.setStay(s); err != nil {
+					return err
+				}
+				live := accs.liveName()
+				fmt.Printf("%s is to stay live: ws watch tells you, here and on the phone, whenever another account is. Live now: %s.\n", s.Name, cmp.Or(live, "an account with no profile"))
+				if live != s.Name {
+					fmt.Printf("It is not live now, so the first alert comes within a minute. ws account use %s makes it live.\n", s.Name)
+				}
+				return nil
+			},
+		}),
 		withFlags(func(c *cobra.Command) {
 			c.Flags().Bool("off", false, "stop switching by itself")
 		}, &cobra.Command{

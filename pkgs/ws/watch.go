@@ -333,6 +333,8 @@ func watch(w world, home string) {
 	tokenSeen := ""
 	tokenTold := map[string]bool{}
 	var switchAt2, switched time.Time
+	var stayAt time.Time
+	var staying atomic.Bool
 	var switching atomic.Bool
 	switchNote := make(chan string, 2)
 	// The scoreboard: what happened, and when the day's summary last went.
@@ -414,6 +416,28 @@ func watch(w world, home string) {
 				}
 			}
 		default:
+		}
+		// The account that is to stay live (stay.go): said, loudly and to
+		// the phone whatever the desk is doing, while another one is.
+		if now.Sub(stayAt) > time.Minute && staying.CompareAndSwap(false, true) {
+			stayAt = now
+			go func() {
+				defer staying.Store(false)
+				if _, ok := accs.staying(time.Now()); !ok {
+					return
+				}
+				title, body := accs.stayCheck(accs.liveName(), time.Now())
+				if title == "" {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "account: %s: %s\n", title, body)
+				_ = exec.Command("notify-send", "--app-name=ws", "--urgency=critical", "--", title, body).Run()
+				if cfg.Phone.Enable && cfg.Phone.URL != "" {
+					if _, err := pushAll(w.statePath, cfg.Phone.URL, "critical", pushNote{Title: title, Body: body, URL: "/"}); err != nil {
+						fmt.Fprintf(os.Stderr, "phone: %s\n", err)
+					}
+				}
+			}()
 		}
 		// The account to be on (account.go): looked at every minute from
 		// the readings there are, with nothing asked of Anthropic, so that
