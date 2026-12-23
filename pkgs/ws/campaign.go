@@ -1355,31 +1355,114 @@ func agreeScripted(out io.Writer, w world, project string, sc *script, now time.
 func designAgainPrompt() string {
 	_, rest, _ := strings.Cut(designPrompt, "1. "+designFile)
 	return "The user has given this project a design phase: from now nothing more of it or of its tasks is pushed until he has agreed to its design. What has landed stays as it is, and so does what your tasks have in their clones: they may go on working there, and stage nothing more for him until then. Read PROJECT.md, your notes and where each task stands (ws --json), then write, at the top of your workspace:\n\n" +
-		"1. " + designFile + rest + "\n\nThis project is under way, so say in " + designFile + " briefly what is built and landed already, and in full what is left and anything of the built part you would now do otherwise. In PROJECT.md leave the waves that are ticked as they are; give every wave its number and its \"done when:\" line; the acceptance tests of the whole are the first wave not yet ticked, unless they exist already, which you then name. " + logFile + " and " + decisionsFile + " are new to you: " + logFile + " has an entry for each day you work, and ws starts you on a new conversation from time to time that knows only the files, so write down now what you know and is in none of them."
+		"1. " + designFile + rest + "\n\nThis project is under way, so say in " + designFile + " briefly what is built and landed already, and in full what is left and anything of the built part you would now do otherwise. In PROJECT.md leave the waves that are ticked as they are; never change the number or the place of a wave that is there, since what was accepted goes by its number (a wave written without one has the number of its place: write that); give each wave its \"done when:\" line; new waves get numbers after the highest. The acceptance tests of the whole, unless they exist already (name them then), are a new wave with the next number, and you say in its line that it is built first. " + logFile + " and " + decisionsFile + " are new to you: " + logFile + " has an entry for each day you work, and ws starts you on a new conversation from time to time that knows only the files, so write down now what you know and is in none of them."
 }
 
 // designExisting gives a project that is under way a design phase: its
 // session is its manager, it gets the files a project is carried on
 // from, and nothing more of it is pushed until the user agrees to its
 // design. Its PROJECT.md, what was accepted of it and what its tasks
-// hold are left as they are.
-func designExisting(w world, name string, now time.Time) error {
+// hold are left as they are. undo puts it back as it was, for when its
+// manager could not be told.
+func designExisting(w world, name string, now time.Time) (undo func(), wasManager bool, err error) {
 	if _, ok := readProjects(w.root)[name]; !ok {
-		return fmt.Errorf("%s is not a project (it has no PROJECT.md): ws project new %s '<the goal>' makes one, with its design phase", name, name)
+		return nil, false, fmt.Errorf("%s is not a project (it has no PROJECT.md): ws project new %s '<the goal>' makes one, with its design phase", name, name)
 	}
 	st, err := loadState(w.statePath)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	if st.phaseOf(name) == phaseDesign {
-		return fmt.Errorf("%s is in its design phase already: ws project %s says what its design still lacks", name, name)
+		return nil, false, fmt.Errorf("%s is in its design phase already: ws project %s says what its design still lacks", name, name)
 	}
 	if st.Tasks[name] != "" {
-		return fmt.Errorf("%s is a task of %s: a design phase is its project's", name, st.Tasks[name])
+		return nil, false, fmt.Errorf("%s is a task of %s: a design phase is its project's", name, st.Tasks[name])
 	}
+	before, had := st.Designs[name]
+	wasManager = st.Managers[name]
 	projectNotes(w.root, name)
 	if err := setManagers(w, []string{name}, true); err != nil {
-		return err
+		return nil, wasManager, err
 	}
-	return setPhase(w, name, phaseDesign, nil, now)
+	err = verifyLocked(w.statePath, func() error {
+		st, err := loadState(w.statePath)
+		if err != nil {
+			return err
+		}
+		if st.Designs == nil {
+			st.Designs = map[string]designRec{}
+		}
+		// A design of its own from here: nothing read or agreed before
+		// counts for it. The reader's workspace ws made stays its own.
+		rec := designRec{Phase: phaseDesign, Since: now.UnixMilli(), ReaderDir: st.Designs[name].ReaderDir}
+		if rec.ReaderDir == "" {
+			rec.ReaderDir = st.CheckerDirs[readerOf(name)]
+		}
+		st.Designs[name] = rec
+		return st.save(w.statePath)
+	})
+	if err != nil {
+		return nil, wasManager, err
+	}
+	// The tasks its waves name now are its tasks whatever the waves say
+	// later: their pushes are held with its own.
+	pinTasks(w)
+	undo = func() {
+		_ = verifyLocked(w.statePath, func() error {
+			st, err := loadState(w.statePath)
+			if err != nil {
+				return err
+			}
+			if had {
+				st.Designs[name] = before
+			} else {
+				delete(st.Designs, name)
+			}
+			return st.save(w.statePath)
+		})
+		if !wasManager {
+			_ = setManagers(w, []string{name}, false)
+		}
+	}
+	return undo, wasManager, nil
+}
+
+// tellCarried hands a project's session a prompt with its conversation
+// carried on: one that is not running is started on it, and one that
+// must start again to get its door (restart) is, unless it is open in a
+// window. It reports whether the door is still to come.
+func tellCarried(w world, cfg config, home, name, text string, restart bool) (later bool, err error) {
+	dir := filepath.Join(w.root, name)
+	err = wakeLocked(w.statePath, func() error {
+		h, running := holderIn(w.root, dir)
+		if running && restart {
+			if h.Attached {
+				later = true
+			} else if err := stopSandbox(w, h); err != nil {
+				return err
+			} else {
+				running = false
+			}
+		}
+		if running {
+			return nil
+		}
+		cmd := resumeCommand(w.projectsDir, dir, "")
+		if cmd == "" {
+			cmd = sandboxClaude + modelFlag(dir, nil)
+		}
+		_ = forgetIdled(w.statePath, name, 0)
+		if err := makeRoom(w, cfg); err != nil {
+			return err
+		}
+		started, err := start(w.root, dir, cmd)
+		if err != nil {
+			return err
+		}
+		return atPrompt(w, started)
+	})
+	if err != nil {
+		return later, err
+	}
+	return later, send(w.root, w.sessionsDir, home, name, text)
 }

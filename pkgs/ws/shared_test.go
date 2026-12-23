@@ -630,18 +630,23 @@ func TestAcceptMidTurn(t *testing.T) {
 	if _, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err == nil || !strings.Contains(err.Error(), "has worked on since") {
 		t.Fatalf("accepted after a turn that may have changed it: %v", err)
 	}
-	// The turn ws's own word of an accept set off.
+	// The turn ws's own word of an accept set off, which changed nothing.
 	st := loadStateOr(a.w.statePath)
-	st.Accepts = map[string][]acceptRec{"proj": {{Task: "t1", At: d.TurnAt - 1000, Files: 1}}}
+	st.Accepts = map[string][]acceptRec{"proj": {{Task: "t1", At: 1, Files: 1, Print: stagedPrint(t1, d, true)}}}
+	if err := st.save(a.w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	// A change in that turn: not taken.
+	a.write(filepath.Join(c1, "a.go"), "package a\n\nvar later = 1\n")
+	if _, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err == nil {
+		t.Fatal("accepted what a turn since had changed")
+	}
+	// Staged as it was when the accept was made: taken.
+	st.Accepts["proj"][0].Print = stagedPrint(t1, d, true)
 	if err := st.save(a.w.statePath); err != nil {
 		t.Fatal(err)
 	}
 	if recs, err := accept(a.w, "proj", "t1", acceptOpts{Wave: 1}, time.Now(), io.Discard); err != nil || len(recs) == 0 {
 		t.Fatalf("after the turn that answered ws's own message: %v %+v", err, recs)
-	}
-	// While that turn still runs: not yet.
-	d, _ = loadDeclared(t1)
-	if !toldAccepted(loadStateOr(a.w.statePath), "proj", "t1", d.TurnAt) || toldAccepted(st, "proj", "t1", d.TurnAt+int64(time.Hour/time.Millisecond)) {
-		t.Error("which turn is ws's own")
 	}
 }

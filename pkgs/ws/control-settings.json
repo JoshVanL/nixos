@@ -64,6 +64,7 @@
       "Bash(ws prep *)",
       "Bash(ws priority * *)",
       "Bash(ws project add *)",
+      "Bash(ws project design *)",
       "Bash(ws project drop *)",
       "Bash(ws project manage *)",
       "Bash(ws project new *)",

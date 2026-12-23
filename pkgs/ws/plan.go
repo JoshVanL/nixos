@@ -213,6 +213,10 @@ func buildPlanned(w world, cfg config, ws string, now time.Time) error {
 	}
 	if err := startFresh(w, cfg, filepath.Join(w.root, ws), buildPrompt(rec.Task)); err != nil {
 		rec.Tried = now.UnixMilli()
+		// Only when the planner was ended by this try is it done with
+		// no session.
+		_, running := holderIn(w.root, filepath.Join(w.root, ws))
+		rec.Stopped = !running
 		_ = planNote(w, ws, func(planRec, bool) (planRec, bool) { return rec, true })
 		return err
 	}

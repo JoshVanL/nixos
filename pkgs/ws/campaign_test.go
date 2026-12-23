@@ -691,14 +691,25 @@ func TestDesignExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := designExisting(w, "plain", now); err == nil || !strings.Contains(err.Error(), "not a project") {
+	if _, _, err := designExisting(w, "plain", now); err == nil || !strings.Contains(err.Error(), "not a project") {
 		t.Errorf("a workspace that is no project: %v", err)
 	}
-	if err := designExisting(w, "t1", now); err == nil {
+	if _, _, err := designExisting(w, "t1", now); err == nil {
 		t.Errorf("a task was given a design phase")
 	}
-	if err := designExisting(w, "proj", now); err != nil {
+	// What was read and agreed of an earlier design does not count for
+	// this one; the reader's workspace stays its own.
+	old := loadStateOr(w.statePath)
+	old.Designs = map[string]designRec{"proj": {Phase: phaseBuild, Agreed: "abc", ReaderDir: "dir-1", ReadID: "r1", VerdictTold: "x"}}
+	if err := old.save(w.statePath); err != nil {
 		t.Fatal(err)
+	}
+	undo, wasManager, err := designExisting(w, "proj", now)
+	if err != nil || wasManager {
+		t.Fatal(err, wasManager)
+	}
+	if rec := loadStateOr(w.statePath).Designs["proj"]; rec.Agreed != "" || rec.ReadID != "" || rec.VerdictTold != "" || rec.ReaderDir != "dir-1" {
+		t.Errorf("its record: %+v", rec)
 	}
 	st = loadStateOr(w.statePath)
 	if st.phaseOf("proj") != phaseDesign || !st.Managers["proj"] || st.Tasks["t1"] != "proj" {
@@ -719,11 +730,16 @@ func TestDesignExisting(t *testing.T) {
 			t.Errorf("%s could be pushed in the design phase", ws)
 		}
 	}
-	if err := designExisting(w, "proj", now); err == nil || !strings.Contains(err.Error(), "already") {
+	if _, _, err := designExisting(w, "proj", now); err == nil || !strings.Contains(err.Error(), "already") {
 		t.Errorf("given twice: %v", err)
 	}
 	if p := designAgainPrompt(); !strings.Contains(p, "1. "+designFile+":") || !strings.Contains(p, "done when:") || !strings.Contains(p, "under way") {
 		t.Errorf("the prompt: %s", p)
+	}
+	// Its manager could not be told: as it was before.
+	undo()
+	if st := loadStateOr(w.statePath); st.phaseOf("proj") == phaseDesign || st.Managers["proj"] || st.Designs["proj"].Agreed != "abc" {
+		t.Errorf("after the undo: %+v, manager %v", st.Designs["proj"], st.Managers["proj"])
 	}
 	// Not from the dev window, and not from within a project.
 	if ok, _ := devDoorAllows([]string{"project", "design", "proj"}); ok {

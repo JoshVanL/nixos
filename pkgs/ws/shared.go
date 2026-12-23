@@ -109,6 +109,9 @@ type acceptRec struct {
 	Reason string `json:"reason,omitempty"` // why it was let change them
 	Files  int    `json:"files,omitempty"`  // files of results copied
 	Line   string `json:"line,omitempty"`   // what the task said of it
+	// What the task had staged once this was taken (stagedPrint): while
+	// it is the same, a turn of the task since changed nothing of it.
+	Print string `json:"print,omitempty"`
 }
 
 type acceptOpts struct {
@@ -450,6 +453,7 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 		}
 		for i := range recs {
 			recs[i].Task, recs[i].Wave, recs[i].At = task, opt.Wave, now.UnixMilli()
+			recs[i].Print = stagedPrint(taskDir, d, true)
 			recs[i].Tests, recs[i].Reason, recs[i].Line = opt.Tests, opt.Reason, short(plain(oneLine(d.Line)), 200)
 		}
 		return verifyLocked(w.statePath, func() error {
@@ -500,7 +504,7 @@ func accept(w world, project, task string, opt acceptOpts, now time.Time, out io
 		// Before the design is agreed to nothing is built on: what a
 		// task found out (its results) is all that is taken.
 		work = nil
-	case len(work) > 0 && d.TurnAt > d.At && !(d.StopAt >= d.TurnAt && toldAccepted(st, project, task, d.TurnAt)):
+	case len(work) > 0 && d.TurnAt > d.At && !(d.StopAt >= d.TurnAt && toldAccepted(st, project, task, stagedPrint(taskDir, d, true))):
 		// A turn begun since it said so may have changed what it staged.
 		// Not the turn that answers ws's own word that it was accepted
 		// (a clone taken, another still to take): that one has ended and
@@ -1019,14 +1023,15 @@ func forgetShared(st *state, statePath, project string, now time.Time) bool {
 	return changed
 }
 
-// toldAccepted reports whether a task's turn that began at turn (Unix
-// milliseconds) is the one ws's own message set off, when work of the
-// task was last accepted: it began within two minutes of that.
-func toldAccepted(st state, project, task string, turn int64) bool {
+// toldAccepted reports whether what a task has staged is still what it
+// had when work of it was last accepted: a turn since (its answer to
+// ws's own word of that) then changed nothing.
+func toldAccepted(st state, project, task, print string) bool {
+	last := ""
 	for _, rec := range st.Accepts[project] {
-		if rec.Task == task && turn >= rec.At && turn-rec.At < (2*time.Minute).Milliseconds() {
-			return true
+		if rec.Task == task {
+			last = rec.Print
 		}
 	}
-	return false
+	return print != "" && last == print
 }

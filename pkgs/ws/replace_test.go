@@ -191,6 +191,8 @@ func TestOpenPRMerged(t *testing.T) {
 		switch {
 		case args[1] == "list" && strings.Contains(strings.Join(args, " "), "--state merged"):
 			return merged, nil
+		case args[0] == "repo":
+			return "main", nil
 		case args[1] == "list":
 			return "", nil
 		case args[1] == "view":
@@ -233,6 +235,13 @@ func TestOpenPRMerged(t *testing.T) {
 	spec.at = "def456"
 	if _, _ = spec.openPR(ws, "git@github.com:me/r.git", func(id, prompt string, cs ...choice) string { return "y" }, &out); !strings.Contains(ran(), "pr create") {
 		t.Errorf("new commits under an old title, ran:\n%s", ran())
+	}
+	// Merged into another branch than the repository's main one, and
+	// now asked for into that: its own.
+	calls, merged = nil, "https://github.com/o/r/pull/9\tabc123\tfeature\tFix the flaky test"
+	spec.at = "abc123"
+	if _, _ = spec.openPR(ws, "git@github.com:me/r.git", func(id, prompt string, cs ...choice) string { return "y" }, &out); !strings.Contains(ran(), "pr create") {
+		t.Errorf("merged into a feature branch, now into main, ran:\n%s", ran())
 	}
 	// New work on a branch name used before: its own pull request.
 	calls = nil

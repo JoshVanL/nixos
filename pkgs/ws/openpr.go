@@ -159,6 +159,18 @@ func (p pushSpec) openPR(workspace, url string, ask func(id, prompt string, cs .
 			// name used before are new work, under whatever title. By
 			// title only where the commit is not known.
 			if (p.at != "" && f[1] == p.at) || (p.at == "" && strings.EqualFold(strings.TrimSpace(f[3]), strings.TrimSpace(title))) {
+				// With no base= it goes to the repository's main branch:
+				// one merged into another branch is not it.
+				if p.Base == "" {
+					b, err := ghPull("repo", "view", p.Into, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name")
+					if err != nil || b == "" {
+						fmt.Fprintf(out, "%sNo pull request opened: GitHub did not say which branch of %s is its main one (%s)%s\n", red, plain(p.Into), one(plain(b), 200), reset)
+						return "", prFailed
+					}
+					if b != f[2] {
+						continue
+					}
+				}
 				fmt.Fprintf(out, "Its pull request has merged: %s\n%sNo new one is opened for work that is in. Its title and description stay; only labels it lacks are added.%s\n", plain(f[0]), dim, reset)
 				note := fmt.Sprintf("the pull request of %s %s has merged, %s: no new one was opened, and its title and description were left", p.Clone, p.Branch, plain(f[0]))
 				q := p

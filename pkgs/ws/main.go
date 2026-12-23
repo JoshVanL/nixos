@@ -402,6 +402,11 @@ passed to claude as they are:
 					args[0] = h.Workspace
 				}
 			}
+			// The lookout is ws's own (lookout.go): a session neither
+			// makes a workspace of its name nor prompts it.
+			if strings.TrimRight(args[0], "/") == lookoutName && fromSession() {
+				return fmt.Errorf("%s is the session ws starts by itself to read what is done on GitHub: choose another name", lookoutName)
+			}
 			// Through a project's door, a workspace that is there already
 			// must be that project's task: the door judged the name as
 			// typed, which may have been a sandbox's.
@@ -2048,20 +2053,20 @@ it was not.
 			if p := os.Getenv(fromProjectEnv); p != "" {
 				return fmt.Errorf("a project's design phase is given by the user or the control session, not from within a project")
 			}
-			if err := designExisting(w, name, time.Now()); err != nil {
-				return err
-			}
-			self, err := os.Executable()
+			undo, wasManager, err := designExisting(w, name, time.Now())
 			if err != nil {
 				return err
 			}
+			later, err := tellCarried(w, cfg, home, name, "[ws] "+designAgainPrompt(), !wasManager)
+			if err != nil {
+				undo()
+				return fmt.Errorf("%s was not given a design phase, since its manager could not be told: %w", name, err)
+			}
 			fmt.Fprintf(os.Stderr, "%s is in its design phase. Its manager writes the design now; it comes to your Inbox, read by a second session first, for you to agree to. Nothing more of it or its tasks is pushed until then.\n", name)
-			cmd := exec.Command(self, "start", name, "-p", designAgainPrompt())
-			cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
-				return strings.HasPrefix(kv, fromProjectEnv+"=") || strings.HasPrefix(kv, viaDoorEnv+"=")
-			})
-			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-			return cmd.Run()
+			if later {
+				fmt.Fprintf(os.Stderr, "Its session is open in a window and was not a manager before: it reaches ws for its tasks once it has been started again (ws reload %s).\n", name)
+			}
+			return nil
 		},
 	}
 	limitCmd := &cobra.Command{
