@@ -73,7 +73,7 @@ func (w world) latest(now time.Time) (snapshot, bool) {
 		if h, ok := st.Handled[handledKey(r)]; ok && handledKey(r) != "" && needsUser(r.Level) && r.State != "waiting" && !r.Raised && !r.Back && r.Stage != "Claude has a question" && !h.isNew(r.Cause) {
 			r.Level, r.HandledAt = quiet, time.UnixMilli(h.At)
 		}
-		if until, ok := st.Snoozed[r.Name()]; ok && now.UnixMilli() < until && r.SnoozedUntil.IsZero() {
+		if until, ok := snoozedTill(st, r, now); ok && r.SnoozedUntil.IsZero() {
 			r.Level, r.SnoozedUntil = quiet, time.UnixMilli(until)
 		}
 		rs = append(rs, r)

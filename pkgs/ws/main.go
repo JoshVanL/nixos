@@ -4829,7 +4829,7 @@ func classify(rs []row, st state, now time.Time, facts ...priFacts) {
 			rs[i].Level, rs[i].Note, rs[i].Waits = waiting, waitNote(since, now), true
 		}
 		settleRow(&rs[i], rs, st, now)
-		if until, ok := st.Snoozed[rs[i].Name()]; ok && now.UnixMilli() < until {
+		if until, ok := snoozedTill(st, rs[i], now); ok {
 			rs[i].Level, rs[i].SnoozedUntil = quiet, time.UnixMilli(until)
 		}
 	}

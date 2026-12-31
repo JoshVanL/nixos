@@ -100,7 +100,7 @@ func ownMarks(rs []row, st state, now time.Time) []row {
 		if at, ok := st.Parked[key]; ok && r.Kind != "job" && r.Kind != "reminder" && !r.Since.After(time.UnixMilli(at)) {
 			continue
 		}
-		if until, ok := st.Snoozed[r.Name()]; ok && now.UnixMilli() < until && r.SnoozedUntil.IsZero() {
+		if until, ok := snoozedTill(st, r, now); ok && r.SnoozedUntil.IsZero() {
 			r.Level, r.SnoozedUntil = quiet, time.UnixMilli(until)
 		}
 		// A priority set since: on the row, else on its project.
@@ -122,4 +122,17 @@ func ownMarks(rs []row, st state, now time.Time) []row {
 		out = append(out, r)
 	}
 	return out
+}
+
+// snoozedTill is until when a row is snoozed: by its own name, or with
+// its project, whose snooze quiets its tasks and its pull requests too.
+// The later of them when both are.
+func snoozedTill(st state, r row, now time.Time) (int64, bool) {
+	var till int64
+	for _, name := range []string{r.Name(), r.TaskOf, r.Project} {
+		if until := st.Snoozed[name]; name != "" && until > now.UnixMilli() && until > till {
+			till = until
+		}
+	}
+	return till, till != 0
 }

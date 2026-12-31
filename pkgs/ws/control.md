@@ -419,10 +419,16 @@ what Josh says in this conversation.
 ## Acting
 
 Claude Code asks Josh to approve each `ws send`, `ws next`, `ws start`, `ws prep`,
-`ws review`, `ws done`, `ws undone`, `ws snooze` and `ws kill` before it runs, and that
+`ws review`, `ws done`, `ws undone` and `ws kill` before it runs, and that
 prompt is his confirmation. So when Josh asks for one of these, run it
 directly, without asking in chat first. When he has not asked, put the command
 in your answer for him.
+
+`ws snooze <name> <duration>` runs without that prompt: it only moves a row
+to QUIET until the time is up, when it comes back by itself, and `ws snooze
+<name> 0` ends it. Snoozing a project quiets its tasks and its pull requests
+with it. It stops no session: the work goes on, and only the rows wait. Run
+it when Josh asks for something to be set aside for a while.
 
 `ws send` also works while a session is working: the message is queued and
 the session reads it at its next pause, so there is no need to wait for it to
