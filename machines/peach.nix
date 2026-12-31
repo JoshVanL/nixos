@@ -42,6 +42,11 @@
       readKeyFile = "/persist/etc/linear/read";
       writeKeyFile = "/persist/etc/linear/write";
     };
+    # Notion, for ws to read the pages its integration was added to.
+    shell.cdgo.sources.notion = {
+      enable = true;
+      readKeyFile = "/persist/etc/notion/read";
+    };
     # The ws list and its notifications on the phone, over Tailscale.
     shell.cdgo.phone = {
       enable = true;

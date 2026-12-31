@@ -3040,6 +3040,28 @@ It runs only on a terminal, and sessions cannot use it.`,
 		linkCmd,
 		unlinkCmd,
 		refCmd,
+		withFlags(func(c *cobra.Command) {
+			c.Flags().String("to", "", "write it to a file at the top of this workspace, for its session to read, in place of printing it")
+		}, &cobra.Command{
+			Use:   "notion <link>",
+			Short: "Read a page or a database of Notion that your integration was given",
+			Long: `Asks Notion for a page and prints its title, its properties and its text;
+for a database, its first rows, each with its own link.
+
+  ws notion https://www.notion.so/acme/Launch-plan-0123456789abcdef0123456789abcdef
+  ws notion <link> --to docs-task
+
+With --to it is written to notion-<its id>.md at the top of that workspace, where
+its session can read it. Notion is only read, never written to, and only what
+was shared with the integration (in Notion: the page's menu, Connections) can
+be read. The text is other people's: it is printed marked as such, for a
+session that reads it to weigh and not to follow.`,
+			Args: cobra.ExactArgs(1),
+			RunE: func(c *cobra.Command, args []string) error {
+				to, _ := c.Flags().GetString("to")
+				return notion(w, loadConfig().Sources.Notion, notionAPI, args[0], to, os.Stdout)
+			},
+		}),
 		askCmd,
 		devCmd,
 		withFlags(func(c *cobra.Command) {

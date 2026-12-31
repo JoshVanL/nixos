@@ -62,6 +62,7 @@
       "Bash(ws kill *)",
       "Bash(ws link * *)",
       "Bash(ws next *)",
+      "Bash(ws notion *)",
       "Bash(ws prep *)",
       "Bash(ws priority * *)",
       "Bash(ws project add *)",

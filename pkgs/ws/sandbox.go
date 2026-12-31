@@ -48,6 +48,7 @@ type config struct {
 	Stall   stallConfig `json:"stall"` // when a session counts as stalled or nearly full (stall.go)
 	Sources struct {
 		Linear linearConfig `json:"linear"` // the company's tracker (linear.go)
+		Notion notionConfig `json:"notion"` // pages and databases to read (notion.go)
 	} `json:"sources"` // where work comes in from, beside GitHub (source.go)
 	Verify struct {
 		AtOnce int `json:"atOnce"` // verifiers at work at a time; 0 for the usual few, below 0 for no limit (verify.go)

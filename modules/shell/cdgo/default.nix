@@ -17,6 +17,7 @@ let
     inbox = { inherit (cfg.inbox) groups answerMenus; };
     newWork = { inherit (cfg.newWork) enable run; };
     sources.linear = { inherit (cfg.sources.linear) enable workspaceFile readKeyFile writeKeyFile states projects pollMinutes; };
+    sources.notion = { inherit (cfg.sources.notion) enable readKeyFile; };
     inherit (cfg.sandbox) tokens;
     sandbox = cfg.sandbox.enable;
     inherit (cfg.sandbox) extraRoBinds;
@@ -258,6 +259,26 @@ in {
         alone: what its session needs to see of the machine it changes, such
         as the journal. Paths that do not exist are skipped.
       '';
+    };
+
+    # Notion, to read (pkgs/ws notion.go).
+    sources.notion = {
+      enable = mkEnableOption ''
+        Notion for `ws`: `ws notion <link>` reads a page or a database that
+        the integration was given
+      '';
+
+      readKeyFile = mkOption {
+        type = types.str;
+        default = "";
+        example = "/persist/etc/notion/read";
+        description = ''
+          A file holding the secret of an internal integration that may only
+          read content. `ws notion` reads it at each use; it never enters
+          the store or a sandbox. The integration sees only the pages it was
+          added to in Notion.
+        '';
+      };
     };
 
     # Where work comes in from, beside GitHub (pkgs/ws source.go).

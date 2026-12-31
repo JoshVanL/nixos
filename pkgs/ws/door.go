@@ -39,7 +39,7 @@ func doorPath(home string) string {
 // first word. "" is ws alone, which prints the list.
 var doorCommands = []string{
 	"", "--json", "-1", "-w", "-a", "-s", "-p", "--refresh",
-	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "source", "gc",
+	"log", "peek", "view", "diff", "project", "help", "progress", "found", "intake", "link", "ref", "notion", "source", "gc",
 	"send", "start", "prep", "review", "done", "undone", "snooze", "wait", "priority", "kill", "next", "idle",
 	"reload", "watch-prs", "resume", "stop", "account", "backup", "remind", "restate",
 }
