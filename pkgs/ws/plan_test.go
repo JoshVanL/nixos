@@ -13,12 +13,12 @@ func TestPlanFirst(t *testing.T) {
 	root := filepath.Join(home, "sandbox", "workspace")
 	w := world{root: root, statePath: statePathOf(root)}
 	_ = os.MkdirAll(filepath.Dir(w.statePath), 0o755)
-	for _, d := range []string{"task", "proj", "ptask", "task-verify", "planned"} {
+	for _, d := range []string{"task", "proj", "ptask", "pcode/repo/.git", "task-verify", "planned"} {
 		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
 	}
 	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# Goal\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(root, "planned", planFile), []byte("# Plan\n"), 0o644)
-	st := state{Managers: map[string]bool{"proj": true}, Tasks: map[string]string{"ptask": "proj"}}
+	st := state{Managers: map[string]bool{"proj": true}, Tasks: map[string]string{"ptask": "proj", "pcode": "proj"}}
 	if err := st.save(w.statePath); err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,8 @@ func TestPlanFirst(t *testing.T) {
 		{"task", config{Models: map[string]string{"task": "opus"}}, nil, false}, // no model for planning
 		{"task", cfg, []string{"--model", "sonnet"}, false},                     // the user's own choice
 		{"proj", cfg, nil, false},                                               // a manager plans for itself
-		{"ptask", cfg, nil, false},                                              // its manager's brief is its plan
+		{"ptask", cfg, nil, false},                                              // a project's task with no repository: it changes no code
+		{"pcode", cfg, nil, true},                                               // a project's task with a repository is planned first
 		{"task-verify", cfg, nil, false},
 		{"planned", cfg, nil, false}, // planned before
 	} {
@@ -45,6 +46,15 @@ func TestPlanFirst(t *testing.T) {
 		}
 	}
 
+	// In its project's design phase a task finds things out: not planned.
+	design := st
+	design.Designs = map[string]designRec{"proj": {Phase: phaseDesign}}
+	if got, why := planFirst(w, cfg, design, filepath.Join(root, "pcode"), "fix the thing", nil); got || !strings.Contains(why, "design phase") {
+		t.Errorf("a task of a project in its design phase is planned (%s)", why)
+	}
+	if p := planPrompt("fix the thing", "proj"); !strings.Contains(p, "task of the project proj") || strings.Contains(p, "Ask the user only") {
+		t.Errorf("a project's planner is not told whose task it is: %s", p)
+	}
 	// A command of Claude Code's is not wrapped in a plan's prompt.
 	if got, _ := planFirst(w, cfg, st, filepath.Join(root, "task"), " /check-pr https://example.com/1", nil); got {
 		t.Error("a prompt that is a command is planned")
@@ -132,10 +142,10 @@ func TestPlanFirst(t *testing.T) {
 	}
 
 	// Each prompt names the plan, and the builder is given the task as asked.
-	if p := buildPrompt("fix the thing"); !strings.Contains(p, planFile) || !strings.Contains(p, "fix the thing") || !strings.Contains(p, "Departures") {
+	if p := buildPrompt("fix the thing", "", nil); !strings.Contains(p, planFile) || !strings.Contains(p, "fix the thing") || !strings.Contains(p, "Departures") {
 		t.Errorf("the builder's prompt: %s", p)
 	}
-	if p := planPrompt("fix the thing"); !strings.Contains(p, "Do not write the change yourself") || !strings.Contains(p, "fix the thing") {
+	if p := planPrompt("fix the thing", ""); !strings.Contains(p, "Do not write the change yourself") || !strings.Contains(p, "fix the thing") {
 		t.Errorf("the planner's prompt: %s", p)
 	}
 	// A hand-over is one run's: a task that is not being planned, or is
@@ -165,5 +175,53 @@ func TestPlanFirst(t *testing.T) {
 	}
 	if _, ok := loadStateOr(w.statePath).Plans["task"]; ok {
 		t.Error("a removed workspace is still being planned")
+	}
+}
+
+// A project's task keeps its plan through the watcher's round, so that
+// its builder follows; it is held while its project is in its design
+// phase; and its builder is told whose task it is and what was sent to
+// the planner meanwhile.
+func TestPlanProjectTask(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: statePathOf(root)}
+	_ = os.MkdirAll(filepath.Dir(w.statePath), 0o755)
+	for _, d := range []string{"proj", "pcode/repo/.git"} {
+		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(root, "proj", "PROJECT.md"), []byte("# Goal\n"), 0o644)
+	st := state{Managers: map[string]bool{"proj": true}, Tasks: map[string]string{"pcode": "proj"},
+		TaskDirs: map[string]string{"pcode": dirID(filepath.Join(root, "pcode"))},
+		Plans:    map[string]planRec{"pcode": {Phase: phasePlan, At: time.Now().UnixMilli(), Task: "fix the thing"}}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// No plan written yet: nothing is started, and the record stays.
+	if _, err := planRound(w, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadStateOr(w.statePath).Plans["pcode"]; got.Phase != phasePlan || got.Task != "fix the thing" {
+		t.Fatalf("the watcher dropped a project task's plan: %+v", got)
+	}
+	// Held while its project is in its design phase.
+	st = loadStateOr(w.statePath)
+	st.Designs = map[string]designRec{"proj": {Phase: phaseDesign}}
+	_ = st.save(w.statePath)
+	if err := buildPlanned(w, config{}, "pcode", now); err == nil || !strings.Contains(err.Error(), "design phase") {
+		t.Errorf("built in its project's design phase: %v", err)
+	}
+	if got := loadStateOr(w.statePath).Plans["pcode"]; got.Phase != phasePlan {
+		t.Errorf("its plan is gone after the refusal: %+v", got)
+	}
+	p := buildPrompt("fix the thing", "proj", []string{"use the new flag, not the old one"})
+	for _, want := range []string{"task of the project proj", "use the new flag, not the old one", "what was sent last holds", planFile} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the builder's prompt lacks %q", want)
+		}
+	}
+	if p := buildPrompt("fix the thing", "", nil); strings.Contains(p, "task of the project") || strings.Contains(p, "was sent to the session") {
+		t.Errorf("a task of its own is told of a project: %s", p)
 	}
 }

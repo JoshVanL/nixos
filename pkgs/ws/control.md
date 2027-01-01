@@ -176,9 +176,11 @@ and directs them; you talk to the manager, never to its tasks:
   stops, and `ws` then starts another, on the model for tasks, that builds
   from it. Nothing for you to do in between. Give the task in full, as
   you would to the one who builds it. Use `--no-plan` for what needs no
-  plan (a rename, a one-line fix, a question). Work on a pull request
-  that exists (`ws prep`, `ws review`) and a project's tasks are not
-  planned this way.
+  plan (a rename, a one-line fix, a question). A project's task is planned
+  the same way when its manager starts it with a repository, once the
+  project's design is agreed. Work on a pull request that exists (`ws
+  prep`, `ws review`), and a project's task with no repository, are not
+  planned.
 - Within a project, tasks pass work to each other on disk: its manager
   accepts a task's staged work (`ws accept`, the manager's alone), which
   commits it locally and copies it to the project's own repositories, and

@@ -227,8 +227,8 @@ func setLimits(w world, project string, waiting *int, tokens *float64, models []
 	set := map[string]string{}
 	for _, m := range models {
 		kind, model, ok := strings.Cut(m, "=")
-		if !ok || !slices.Contains([]string{"manager", "task", "verifier"}, kind) {
-			return fmt.Errorf("%q: a model is given as manager=<model>, task=<model> or verifier=<model>", m)
+		if !ok || !slices.Contains([]string{"manager", "planner", "task", "verifier"}, kind) {
+			return fmt.Errorf("%q: a model is given as manager=<model>, planner=<model>, task=<model> or verifier=<model>", m)
 		}
 		if model != "" && !modelRE.MatchString(model) {
 			return fmt.Errorf("%q is not a model's name", model)

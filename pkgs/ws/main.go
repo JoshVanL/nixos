@@ -458,7 +458,7 @@ passed to claude as they are:
 							return err
 						}
 						planned = true
-						prompt = planPrompt(task)
+						prompt = planPrompt(task, planProject(w, st, filepath.Base(dir)))
 						fmt.Fprintf(os.Stderr, "%s is planned first (%s), then built by a session of its own. --no-plan starts it building at once.\n", filepath.Base(dir), planFile)
 					}
 				}
@@ -2098,7 +2098,8 @@ tokens today (in millions, as ws weighs them: written 5, cache written
 1.25, sent 1, cache read 0.1). Tasks that exist carry on. 0 is no limit.
 
 --model sets the model for one kind of the project's sessions, used when a
-session next starts: manager=<model>, task=<model> or verifier=<model>.
+session next starts: manager=<model>, planner=<model>, task=<model> or
+verifier=<model>.
 
   ws project limit payload-encryption --waiting 4 --tokens 150 --model task=sonnet`,
 		Args:              cobra.ExactArgs(1),

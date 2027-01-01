@@ -635,6 +635,20 @@ func send(root, sessionsDir, home, name, text string) error {
 			return fmt.Errorf("sent, but %s is now showing a menu or question and is stuck until it is answered: ws open %s%.0w", name, name, errStuck)
 		}
 	}
+	// What a task is told while it is planned goes to its builder too,
+	// which starts on a conversation of its own (plan.go).
+	if ws := parkKey(root, name); plainWorkspace(ws) {
+		w := world{root: root, statePath: statePathOf(root)}
+		_ = planNote(w, ws, func(r planRec, ok bool) (planRec, bool) {
+			if !ok || r.Phase != phasePlan || strings.HasPrefix(text, "[ws] ") {
+				return r, ok
+			}
+			if r.Said = append(r.Said, short(text, planSaidMost)); len(r.Said) > planSaidKept {
+				r.Said = r.Said[len(r.Said)-planSaidKept:]
+			}
+			return r, true
+		})
+	}
 	if busy {
 		fmt.Fprintf(os.Stderr, "%s is working: the message is queued, and it reads it at its next pause\n", name)
 	}

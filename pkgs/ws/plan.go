@@ -17,8 +17,9 @@ import (
 // session on the model named for planning, and built by another on the
 // model named for tasks. The plan is a file in the workspace: the second
 // conversation starts from it and from nothing else the first one thought.
-// Only where a model is named for planning ("planner" in models), and not
-// for a project's tasks, whose plan is their manager's brief, nor for work
+// Only where a model is named for planning ("planner" in models). A
+// project's task is planned the same way when it is to change code: it
+// has a repository, and its project is past its design. Not planned: work
 // on a pull request that exists (ws prep, ws review).
 
 const (
@@ -40,13 +41,21 @@ type planRec struct {
 	// ws itself ended the planner, to start the builder: with no session
 	// it is done all the same.
 	Stopped bool `json:"stopped,omitempty"`
+	// What was sent to the planner after it was started (by the user, or
+	// by its project's manager): the builder starts on a conversation of
+	// its own, and is given these with the plan.
+	Said []string `json:"said,omitempty"`
 }
 
 // planning reports whether a workspace's session is the one that plans.
 func planning(st state, ws string) bool { return st.Plans[ws].Phase == phasePlan }
 
 // planPrompt is what the session that plans a task is started on.
-func planPrompt(task string) string {
+func planPrompt(task, project string) string {
+	ask := `Ask the user only what the task leaves open and the code cannot answer (ws status asking "...").`
+	if project != "" {
+		ask = `You are a task of the project ` + project + `: its manager gave you this task, and answers what it leaves open and the code cannot answer (ws status asking "..." reaches it). Read what the project handed you ($WS_PROJECT_FILES: its design, its notes, what other tasks handed back) before the code, and plan within it: the design's choices and the project's acceptance tests are not yours to change.`
+	}
 	return `You plan this task; another session, started after you with a fresh conversation, builds it from your plan. It will know only what you write down. Do not write the change yourself.
 
 The task:
@@ -62,16 +71,23 @@ Read what the task touches until you know how it should be done: the code, its t
 - What proves it done: the exact commands to run, and what they show.
 - What you are not sure of, and how the builder finds out.
 
-Ask the user only what the task leaves open and the code cannot answer (ws status asking "..."). When the plan is written, say ws status working "plan written: <its approach in a few words>" and stop: ws starts the builder by itself.`
+` + ask + ` When the plan is written, say ws status working "plan written: <its approach in a few words>" and stop: ws starts the builder by itself.`
 }
 
 // buildPrompt is what the session that builds a planned task is started on.
-func buildPrompt(task string) string {
+func buildPrompt(task, project string, said []string) string {
+	more := ""
+	if project != "" {
+		more += "\n\nYou are a task of the project " + project + ": its manager gave you this task and answers what the plan and the code leave open (ws status asking \"...\" reaches it). What the project handed its tasks is in $WS_PROJECT_FILES. The design's choices and the project's acceptance tests are not yours to change."
+	}
+	if len(said) > 0 {
+		more += "\n\nWhile it was planned, this was sent to the session that planned it. It may be newer than the plan: where the two differ, what was sent last holds.\n\n- " + strings.Join(said, "\n- ")
+	}
 	return `Build what ` + planFile + ` at the top of your workspace ($CDGO_WORKSPACE) describes. It was written for you by a session that read the code for this task and wrote nothing else; you start from it.
 
 The task, as it was asked:
 
-` + task + `
+` + task + more + `
 
 Read the plan whole, then the code it names, before you change anything. Write the tests it names first. Where the plan is wrong about the code, the code is right: do what the task needs, and note under a heading "Departures" at the end of ` + planFile + ` what you did otherwise and why. Leave the rest of the plan as it is: what you built is checked against it.`
 }
@@ -113,10 +129,20 @@ func planFirst(w world, cfg config, st state, dir, prompt string, claudeArgs []s
 		return false, "no model is named for planning"
 	case len(claudeArgs) > 0 || chosenModel(dir) != "":
 		return false, "it was started with options of its own"
-	case os.Getenv(fromProjectEnv) != "" || st.Tasks[name] != "" || managerOf(w.root, name, readProjects(w.root), st) != "":
-		return false, "a project's task is planned by its manager"
 	case readProjects(w.root)[name].Name != "" || wsMadeName(st, name) || st.Verifies[name].Task != "" || strings.HasSuffix(name, verifySuffix):
 		return false, "it is not a task"
+	}
+	// A project's task is planned when it is to change code: it has a
+	// repository to change, and its project is past its design, whose
+	// tasks only find things out.
+	if p := planProject(w, st, name); p != "" {
+		if st.phaseOf(p) == phaseDesign {
+			return false, "its project is in its design phase, where tasks find things out and change nothing"
+		}
+		// Unless its folders could not be read: then it is planned.
+		if clones, err := clonesIn(dir); err == nil && len(clones) == 0 {
+			return false, "it has no repository to change"
+		}
 	}
 	if _, running := holderIn(w.root, dir); running {
 		return false, "its session is running already"
@@ -190,6 +216,11 @@ func buildPlanned(w world, cfg config, ws string, now time.Time) error {
 	if !plainWorkspace(ws) || st.Plans[ws].Phase != phasePlan {
 		return fmt.Errorf("%s is not being planned", ws)
 	}
+	// A project put back into its design phase builds nothing meanwhile.
+	project := managerOf(w.root, ws, readProjects(w.root), st)
+	if project != "" && st.phaseOf(project) == phaseDesign {
+		return fmt.Errorf("%s is in its design phase: %s is built once its design is agreed", project, ws)
+	}
 	if !planReady(w, ws, now) {
 		return fmt.Errorf("%s has no finished %s yet, or its planner is still at work", ws, planFile)
 	}
@@ -211,7 +242,7 @@ func buildPlanned(w world, cfg config, ws string, now time.Time) error {
 	if rec.Phase != phasePlan {
 		return fmt.Errorf("%s is being handed to its builder already", ws)
 	}
-	if err := startFresh(w, cfg, filepath.Join(w.root, ws), buildPrompt(rec.Task)); err != nil {
+	if err := startFresh(w, cfg, filepath.Join(w.root, ws), buildPrompt(rec.Task, project, rec.Said)); err != nil {
 		rec.Tried = now.UnixMilli()
 		// Only when the planner was ended by this try is it done with
 		// no session.
@@ -241,8 +272,9 @@ func planRound(w world, now time.Time) (string, error) {
 			_ = planNote(w, ws, func(planRec, bool) (planRec, bool) { return planRec{}, false })
 			continue
 		}
-		// A workspace made a project or one's task since is theirs.
-		if readProjects(w.root)[ws].Name != "" || st.Tasks[ws] != "" {
+		// A workspace made a project since is its own. A project's task
+		// keeps its plan: it is built from it as any other.
+		if readProjects(w.root)[ws].Name != "" {
 			_ = planNote(w, ws, func(planRec, bool) (planRec, bool) { return planRec{}, false })
 			continue
 		}
@@ -255,6 +287,9 @@ func planRound(w world, now time.Time) (string, error) {
 				return r, ok && !running
 			})
 			continue
+		}
+		if p := managerOf(w.root, ws, readProjects(w.root), st); p != "" && st.phaseOf(p) == phaseDesign {
+			continue // built once its project's design is agreed
 		}
 		if rec.Phase != phasePlan || now.Sub(time.UnixMilli(rec.Tried)) < planRetry || !planReady(w, ws, now) {
 			continue
@@ -288,3 +323,19 @@ var watching = func(w world) bool {
 	fi, err := os.Stat(snapshotPath())
 	return err == nil && time.Since(fi.ModTime()) < 3*time.Minute
 }
+
+// planProject is the project a workspace is a task of, as far as is known
+// when it is started: its manager starting it now, or the project it was
+// given to. "" for a task of its own.
+func planProject(w world, st state, name string) string {
+	if p := os.Getenv(fromProjectEnv); p != "" {
+		return p
+	}
+	return managerOf(w.root, name, readProjects(w.root), st)
+}
+
+// How much of what a planner was sent is kept for its builder.
+const (
+	planSaidMost = 4000
+	planSaidKept = 12
+)
