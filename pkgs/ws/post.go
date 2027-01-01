@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // `ws post <pr>` posts what a session drafted for a pull request: replies to
@@ -41,6 +43,15 @@ type draft struct {
 	File    string
 	Context string // filled in when posting: who said what, where
 	Skip    string // filled in when posting: why it is not offered
+	// Filled in when posting: what the user already said in that place
+	// that reads nearly like this (a draft edited after it was posted, or
+	// a second reply much like the first). Such a draft is offered with
+	// that beside it, by itself and never among "all".
+	Like string
+	// The thread as the draft names it, when that is a reply within a
+	// thread: it is posted to the thread's first comment, and remembered
+	// as it was drafted.
+	drafted int64
 	// The session says its pushed change settles the thread: ws resolves
 	// it after the push (resolve.go). Written as "resolve: on push" on
 	// the line after the link.
@@ -203,7 +214,7 @@ func postedPath(dir string) string { return filepath.Join(dir, ".ws", "posted.js
 
 // key names a draft by what it says and where it goes.
 func (d draft) key() string {
-	sum := sha256.Sum256([]byte(strings.ToLower(d.PR) + "\x00" + strconv.FormatInt(d.Thread, 10) + "\x00" + strings.TrimSpace(d.Body)))
+	sum := sha256.Sum256([]byte(strings.ToLower(d.PR) + "\x00" + strconv.FormatInt(cmp.Or(d.drafted, d.Thread), 10) + "\x00" + strings.TrimSpace(d.Body)))
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -313,7 +324,7 @@ func annotate(ds []draft, comments []reviewComment, me string) {
 			continue
 		}
 		if c.InReplyTo != 0 { // replies attach to the thread's first comment
-			d.Thread = c.InReplyTo
+			d.drafted, d.Thread = d.Thread, c.InReplyTo
 			c = byID[d.Thread]
 		}
 		where := c.Path
@@ -324,6 +335,18 @@ func annotate(ds []draft, comments []reviewComment, me string) {
 		// Skipped only when this very reply is already there. A new reply
 		// under the user's own comment is a follow-up (a re-review saying
 		// a point is still open), and is offered with a note.
+		// What the user already said in the thread that reads nearly like
+		// this, below the comment it answers: a draft edited after it was
+		// posted would be a second reply. Shown, and the user says which.
+		for _, said := range comments {
+			if root := cmp.Or(said.InReplyTo, said.ID); root == d.Thread && said.ID != c.ID && strings.EqualFold(said.User.Login, me) && sameSaid(said.Body, d.Body) {
+				d.Like = said.Body
+				break
+			}
+		}
+		if d.Skip != "" {
+			continue
+		}
 		if l := last[d.Thread]; strings.EqualFold(l.User.Login, me) {
 			if strings.TrimSpace(l.Body) == strings.TrimSpace(d.Body) {
 				d.Skip = "this reply is already posted in the thread"
@@ -547,6 +570,8 @@ func post(w world, name string, sc *script, from ...string) error {
 					for _, c := range page {
 						if ds[i].Thread == 0 && strings.EqualFold(c.User.Login, me.Login) && strings.TrimSpace(c.Body) == strings.TrimSpace(ds[i].Body) {
 							ds[i].Skip = "this comment is already on the pull request"
+						} else if ds[i].Thread == 0 && ds[i].Like == "" && strings.EqualFold(c.User.Login, me.Login) && sameSaid(c.Body, ds[i].Body) {
+							ds[i].Like = c.Body
 						}
 					}
 				}
@@ -575,7 +600,7 @@ func post(w world, name string, sc *script, from ...string) error {
 	// together, so those are posted without a question each.
 	all := false
 	for i, d := range ds {
-		if all && d.Skip == "" {
+		if all && d.Skip == "" && d.Like == "" {
 			fmt.Printf("%s[%d/%d]%s %s  ", bold, i+1, len(ds), reset, d.Label)
 		} else {
 			show(i)
@@ -587,21 +612,30 @@ func post(w world, name string, sc *script, from ...string) error {
 		// Those after this one that would be posted too.
 		var left []int
 		for j := i + 1; j < len(ds); j++ {
-			if ds[j].Skip == "" {
+			if ds[j].Skip == "" && ds[j].Like == "" {
 				left = append(left, j)
 			}
+		}
+		// One much like what is there already: said, and asked for by
+		// itself whatever was said of the others.
+		if d.Like != "" {
+			fmt.Printf("%sYou already said nearly this there:%s\n%s\n%sPosted, it is a second comment beside that one. ws does not change a comment: edit it on GitHub if that is what is wanted.%s\n\n", red, reset, indent(quote(d.Like, 12)), dim, reset)
 		}
 	answer:
 		for {
 			a := "y"
-			if !all {
+			if !all || d.Like != "" {
 				// Together only at the terminal: from the phone each is
 				// answered by itself.
 				together := ""
-				if len(left) > 0 && sc == nil {
+				if len(left) > 0 && sc == nil && d.Like == "" {
 					together = fmt.Sprintf("[a]ll %d  ", len(left)+1)
 				}
-				a = q("Post this publicly now as @"+me.Login+"? [y]es  "+together+"[n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login})
+				if d.Like != "" {
+					a = q("Post it as a second comment, as @"+me.Login+"? [y]es  [d]one: it is the one already there, do not offer it again  [n]o  [e]dit  [o]pen session  [q]uit: ", "again-"+ds[i].key(), choice{"d", "It is the one already there: do not offer it again"}, choice{"y", "Post it as a second comment, as @" + me.Login})
+				} else {
+					a = q("Post this publicly now as @"+me.Login+"? [y]es  "+together+"[n]o  [e]dit  [o]pen session  [w]ait for GitHub  [q]uit: ", "reply-"+ds[i].key(), choice{"y", "Post publicly as @" + me.Login})
+				}
 				if (a == "a" || a == "all") && together != "" {
 					// Nothing is posted that was not shown before the yes.
 					for _, j := range left {
@@ -653,6 +687,16 @@ func post(w world, name string, sc *script, from ...string) error {
 				// file still holds that, and must not offer it again.
 				if err := markPosted(wsDir, ds[i]); err != nil {
 					fmt.Printf("%sNot remembered as posted (%s): ws post may offer it again; answer n.%s\n", dim, err, reset)
+				}
+				break answer
+			case "d", "done":
+				if d.Like == "" {
+					continue
+				}
+				if err := markPosted(wsDir, ds[i]); err != nil {
+					fmt.Printf("%sNot remembered (%s): ws post may offer it again.%s\n", dim, err, reset)
+				} else {
+					fmt.Println("Not posted, and not offered again.")
 				}
 				break answer
 			case "n", "no", "":
@@ -1152,4 +1196,32 @@ func prBranch(pr string) string {
 		return ""
 	}
 	return strings.ToLower(is.Head.Repo.FullName + ":" + is.Head.Ref)
+}
+
+// sameSaid reports whether a draft reads like what the user already said on
+// GitHub: the same text, or that text edited (a draft changed after it
+// was posted). Most of the words of each must be in the other; a few
+// words are the same only when they are the same words.
+func sameSaid(posted, draft string) bool {
+	words := func(s string) map[string]bool {
+		out := map[string]bool{}
+		for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+			out[w] = true
+		}
+		return out
+	}
+	a, b := words(posted), words(draft)
+	if len(a) == 0 || len(b) == 0 {
+		return strings.TrimSpace(posted) == strings.TrimSpace(draft)
+	}
+	both := 0
+	for w := range a {
+		if b[w] {
+			both++
+		}
+	}
+	if min(len(a), len(b)) < 8 {
+		return both == len(a) && both == len(b)
+	}
+	return float64(both) >= 0.8*float64(len(a)+len(b)-both)
 }
