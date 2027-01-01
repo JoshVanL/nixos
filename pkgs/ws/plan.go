@@ -18,8 +18,9 @@ import (
 // model named for tasks. The plan is a file in the workspace: the second
 // conversation starts from it and from nothing else the first one thought.
 // Only where a model is named for planning ("planner" in models). A
-// project's task is planned the same way when it is to change code: it
-// has a repository, and its project is past its design. Not planned: work
+// project's task is planned the same way once its project is past its
+// design; a planner that finds a task changes no code hands it on at
+// once (planNone). Not planned: work
 // on a pull request that exists (ws prep, ws review).
 
 const (
@@ -62,7 +63,9 @@ The task:
 
 ` + task + `
 
-Read what the task touches until you know how it should be done: the code, its tests, how the repository does such things elsewhere. Then write ` + planFile + ` at the top of your workspace ($CDGO_WORKSPACE), specific enough to build from without repeating your reading:
+First: if the task asks for no change to any repository (a review, a hunt, research, a measurement, a report: reading only), there is nothing to plan. Then write the single line "` + planNone + ` this task changes no code." to ` + planFile + ` at the top of your workspace ($CDGO_WORKSPACE), say ws status working "no plan needed: reading only", and stop at once without reading anything more: ws starts the session that does the task.
+
+Otherwise read what the task touches until you know how it should be done: the code, its tests, how the repository does such things elsewhere. Then write ` + planFile + ` at the top of your workspace ($CDGO_WORKSPACE), specific enough to build from without repeating your reading:
 
 - The goal, and what is out of scope.
 - What is wrong or missing now, with file and line.
@@ -132,16 +135,13 @@ func planFirst(w world, cfg config, st state, dir, prompt string, claudeArgs []s
 	case readProjects(w.root)[name].Name != "" || wsMadeName(st, name) || st.Verifies[name].Task != "" || strings.HasSuffix(name, verifySuffix):
 		return false, "it is not a task"
 	}
-	// A project's task is planned when it is to change code: it has a
-	// repository to change, and its project is past its design, whose
-	// tasks only find things out.
+	// A project's task is planned once its project is past its design,
+	// whose tasks only find things out. Whether it is to change code is
+	// not known here (a task clones what it needs itself): its planner
+	// says so when it is not (planNone), and it then starts at once.
 	if p := planProject(w, st, name); p != "" {
 		if st.phaseOf(p) == phaseDesign {
 			return false, "its project is in its design phase, where tasks find things out and change nothing"
-		}
-		// Unless its folders could not be read: then it is planned.
-		if clones, err := clonesIn(dir); err == nil && len(clones) == 0 {
-			return false, "it has no repository to change"
 		}
 	}
 	if _, running := holderIn(w.root, dir); running {
@@ -170,10 +170,10 @@ func planFirst(w world, cfg config, st state, dir, prompt string, claudeArgs []s
 func planReady(w world, ws string, now time.Time) bool {
 	dir := filepath.Join(w.root, ws)
 	b, err := readOwn(filepath.Join(dir, planFile), planMax)
-	if err != nil || len(strings.Fields(string(b))) < planWords {
+	if err != nil || (len(strings.Fields(string(b))) < planWords && !noPlan(b)) {
 		return false
 	}
-	if fi, err := os.Lstat(filepath.Join(dir, planFile)); err != nil || now.Sub(fi.ModTime()) < planSettle {
+	if fi, err := os.Lstat(filepath.Join(dir, planFile)); err != nil || (now.Sub(fi.ModTime()) < planSettle && !noPlan(b)) {
 		return false
 	}
 	// What it put to the user is answered into the conversation that asked.
@@ -242,7 +242,21 @@ func buildPlanned(w world, cfg config, ws string, now time.Time) error {
 	if rec.Phase != phasePlan {
 		return fmt.Errorf("%s is being handed to its builder already", ws)
 	}
-	if err := startFresh(w, cfg, filepath.Join(w.root, ws), buildPrompt(rec.Task, project, rec.Said)); err != nil {
+	// One its planner found to change no code is started on the task as
+	// it was asked: there is no plan to build from, and none is left in
+	// its workspace for a verifier to check it against.
+	prompt := buildPrompt(rec.Task, project, rec.Said)
+	if b, err := readOwn(filepath.Join(w.root, ws, planFile), planMax); err == nil && noPlan(b) {
+		prompt = rec.Task
+		if len(rec.Said) > 0 {
+			prompt += "\n\nSince this was asked, this was also sent to you:\n\n- " + strings.Join(rec.Said, "\n- ")
+		}
+		if top, err := os.OpenRoot(filepath.Join(w.root, ws)); err == nil {
+			_ = top.Remove(planFile)
+			top.Close()
+		}
+	}
+	if err := startFresh(w, cfg, filepath.Join(w.root, ws), prompt); err != nil {
 		rec.Tried = now.UnixMilli()
 		// Only when the planner was ended by this try is it done with
 		// no session.
@@ -339,3 +353,12 @@ const (
 	planSaidMost = 4000
 	planSaidKept = 12
 )
+
+// planNone is how a planner's PLAN.md begins when the task changes no
+// code, so that there is nothing to plan.
+const planNone = "No plan:"
+
+// noPlan reports whether a plan file says there is nothing to plan.
+func noPlan(b []byte) bool {
+	return strings.HasPrefix(strings.TrimSpace(string(b)), planNone)
+}

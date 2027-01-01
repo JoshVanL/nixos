@@ -36,7 +36,7 @@ func TestPlanFirst(t *testing.T) {
 		{"task", config{Models: map[string]string{"task": "opus"}}, nil, false}, // no model for planning
 		{"task", cfg, []string{"--model", "sonnet"}, false},                     // the user's own choice
 		{"proj", cfg, nil, false},                                               // a manager plans for itself
-		{"ptask", cfg, nil, false},                                              // a project's task with no repository: it changes no code
+		{"ptask", cfg, nil, true},                                               // a project's task clones what it needs itself: planned, with or without a repository yet
 		{"pcode", cfg, nil, true},                                               // a project's task with a repository is planned first
 		{"task-verify", cfg, nil, false},
 		{"planned", cfg, nil, false}, // planned before
@@ -223,5 +223,34 @@ func TestPlanProjectTask(t *testing.T) {
 	}
 	if p := buildPrompt("fix the thing", "", nil); strings.Contains(p, "task of the project") || strings.Contains(p, "was sent to the session") {
 		t.Errorf("a task of its own is told of a project: %s", p)
+	}
+}
+
+// A planner that finds nothing to plan says so in one line: that is a
+// finished plan at once, and the task is then started as it was asked.
+func TestNoPlanNeeded(t *testing.T) {
+	if !noPlan([]byte("\n"+planNone+" this task changes no code.\n")) || noPlan([]byte("# Plan\n\nNo plan: was considered.\n")) {
+		t.Error("the line that says there is nothing to plan is not told from a plan")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, "sandbox", "workspace")
+	w := world{root: root, statePath: statePathOf(root)}
+	_ = os.MkdirAll(filepath.Join(root, "hunt"), 0o755)
+	_ = os.MkdirAll(filepath.Dir(w.statePath), 0o755)
+	st := state{Plans: map[string]planRec{"hunt": {Phase: phasePlan, Task: "read the code and report", Stopped: true}}}
+	if err := st.save(w.statePath); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(root, "hunt", planFile), []byte("short\n"), 0o644)
+	if planReady(w, "hunt", time.Now()) {
+		t.Error("a few words are taken for a finished plan")
+	}
+	// Just written, and far under a plan's length: ready all the same.
+	_ = os.WriteFile(filepath.Join(root, "hunt", planFile), []byte(planNone+" this task changes no code.\n"), 0o644)
+	if !planReady(w, "hunt", time.Now()) {
+		t.Error("a task with nothing to plan waits as if its plan were being written")
+	}
+	if p := planPrompt("read the code and report", ""); !strings.Contains(p, planNone) || !strings.Contains(p, "no plan needed") {
+		t.Errorf("the planner is not told what to do with a task that changes no code: %s", p)
 	}
 }
