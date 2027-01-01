@@ -876,6 +876,18 @@ func post(w world, name string, sc *script, from ...string) error {
 		pending = false
 	}
 
+	// A next round written into the folder of a review that was already
+	// created on GitHub is kept back by that folder's mark: said, so that
+	// it is neither lost nor an older copy posted in its place.
+	if !hasStaged && wsDir != "" {
+		if dir := restagedUnder(wsDir, num); dir != "" {
+			fmt.Printf("%s%s was created on GitHub before, and comments were written into it since: they are not posted.%s\nA new round goes into a new folder of that name: move the whole old folder away (for example to %s-round1, which ws never posts), then write %s again.\n", red, filepath.Base(dir), reset, filepath.Base(dir), filepath.Base(dir))
+			stepLeft("a new round of the review is in a folder already posted")
+			if len(ds) == 0 && !pending {
+				return nil
+			}
+		}
+	}
 	if len(ds) == 0 && !pending && !hasStaged && already > 0 {
 		fmt.Printf("Nothing left to post for %s: everything drafted for it is already posted.\n", pr)
 		if sc == nil || !sc.dry {

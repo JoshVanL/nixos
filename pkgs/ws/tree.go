@@ -448,7 +448,7 @@ func stagedForGitHub(dir string) bool {
 		if len(openDrafts(dir, "")) > 0 {
 			return true
 		}
-		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
+		reviews := reviewDirsAny(dir)
 		for _, d := range reviews {
 			if fi, err := os.Stat(d); err == nil && fi.IsDir() && !reviewSettled(d) {
 				return true

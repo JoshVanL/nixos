@@ -104,7 +104,7 @@ func stagedStamp(dir string) stagedMark {
 				m.At = fi.ModTime()
 			}
 		}
-		reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
+		reviews := reviewDirsAny(dir)
 		slices.Sort(reviews)
 		for _, d := range reviews {
 			if !realDir(d) || reviewSettled(d) {

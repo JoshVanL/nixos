@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A staged review is what a session's draft-pr-review skill writes for a
@@ -44,9 +46,7 @@ var stagedTarget = regexp.MustCompile(`^(\S.*):(\d+)(?:-(\d+))?$`)
 // findStagedReview reads the review staged for pull request num in a
 // workspace, if there is one that has not been created yet.
 func findStagedReview(workspace, num string) (stagedReview, bool) {
-	dirs, _ := filepath.Glob(filepath.Join(workspace, "pr*"+num+"*review*"))
-	slices.Sort(dirs)
-	for _, dir := range dirs {
+	for _, dir := range reviewDirs(workspace, num) {
 		// A folder of the workspace itself: a link would have what it
 		// points to read, and marked, in its place.
 		if reviewSettled(dir) || !realDir(dir) {
@@ -191,5 +191,55 @@ func misplaced(comments []stagedComment, repo, num string) []string {
 			out = append(out, fmt.Sprintf("%s: the range starts at line %d, which is outside what it changes", at, c.StartLine))
 		}
 	}
+	return out
+}
+
+// reviewDirs are the folders of a workspace that hold the review staged
+// for a pull request: the one named for it, pr<number>-review, and no
+// other. A folder with more to its name (pr12-review-round1, a copy put
+// aside) is an archive of what was posted, and is never posted again.
+func reviewDirs(workspace, num string) []string {
+	var out []string
+	es, _ := os.ReadDir(workspace)
+	for _, e := range es {
+		if m := reviewDirName.FindStringSubmatch(e.Name()); m != nil && m[1] == num {
+			out = append(out, filepath.Join(workspace, e.Name()))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+var reviewDirName = regexp.MustCompile(`^(?i:pr)[-_]?(\d+)[-_](?i:review)$`)
+
+// restagedUnder reports a review folder that was created on GitHub and
+// has had a comment written into it since: a next round written into the
+// folder of the last, which its mark keeps from being offered. "" for none.
+func restagedUnder(workspace, num string) string {
+	for _, dir := range reviewDirs(workspace, num) {
+		mark, err := os.Lstat(filepath.Join(dir, createdMark))
+		if err != nil {
+			continue
+		}
+		files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
+		for _, f := range files {
+			if fi, err := os.Lstat(f); err == nil && fi.ModTime().After(mark.ModTime().Add(time.Minute)) {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+// reviewDirsAny is reviewDirs for every pull request of a workspace.
+func reviewDirsAny(workspace string) []string {
+	var out []string
+	es, _ := os.ReadDir(workspace)
+	for _, e := range es {
+		if reviewDirName.MatchString(e.Name()) {
+			out = append(out, filepath.Join(workspace, e.Name()))
+		}
+	}
+	slices.Sort(out)
 	return out
 }

@@ -3625,6 +3625,30 @@ func TestFindStagedReview(t *testing.T) {
 	if _, ok := findStagedReview(ws, "4723"); ok {
 		t.Error("a review already created on GitHub is offered again")
 	}
+	// A copy put aside under another name is an archive: never offered,
+	// whatever is in the folder named for the pull request.
+	old := filepath.Join(ws, "pr4723-review-round1")
+	_ = os.MkdirAll(old, 0o755)
+	_ = os.WriteFile(filepath.Join(old, "01-x.md"), []byte("pkg/a.go:3\n\nAn old comment.\n"), 0o644)
+	if rv, ok := findStagedReview(ws, "4723"); ok {
+		t.Errorf("an archive of a posted review is offered as staged: %s", rv.Dir)
+	}
+	if d := reviewDirsAny(ws); len(d) != 1 || filepath.Base(d[0]) != "pr4723-review" {
+		t.Errorf("the review folders of the workspace: %v", d)
+	}
+	// A next round written into the posted folder is said, not posted.
+	if restagedUnder(ws, "4723") != "" {
+		t.Error("a posted review with nothing new is taken for a new round")
+	}
+	later := time.Now().Add(time.Hour)
+	_ = os.WriteFile(filepath.Join(dir, "09-new.md"), []byte("pkg/z.go:1\n\nRound two.\n"), 0o644)
+	_ = os.Chtimes(filepath.Join(dir, "09-new.md"), later, later)
+	if restagedUnder(ws, "4723") != dir {
+		t.Error("a new round written into a posted folder goes unnoticed")
+	}
+	if _, ok := findStagedReview(ws, "4723"); ok {
+		t.Error("a folder marked as posted is posted again")
+	}
 }
 
 // R on a pull request hands it to ws review, which finds or starts its

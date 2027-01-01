@@ -96,7 +96,7 @@ func stagedAttribution(dir, step string, specs []pushSpec) error {
 			return err
 		}
 	}
-	reviews, _ := filepath.Glob(filepath.Join(dir, "pr*review*"))
+	reviews := reviewDirsAny(dir)
 	for _, rv := range reviews {
 		if reviewSettled(rv) {
 			continue
